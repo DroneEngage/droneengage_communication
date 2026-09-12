@@ -53,6 +53,7 @@ static const std::unordered_map<int, uint32_t> s_permissionMap = {
     // ── Tracking / AI ───────────────────────────────────────────────
     {TYPE_AndruavMessage_TrackingTarget_ACTION,   PERMISSION_ALLOW_TRACKING},
     {TYPE_AndruavMessage_AI_Recognition_ACTION,    PERMISSION_ALLOW_TRACKING},
+    {TYPE_AndruavMessage_PRECLAND_ACTION,          PERMISSION_ALLOW_TRACKING},
 
     // ── Geofence ────────────────────────────────────────────────────
     {TYPE_AndruavMessage_GeoFence,                 PERMISSION_ALLOW_GEOFENCE},

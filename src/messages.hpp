@@ -427,6 +427,35 @@
  */
 #define TYPE_AndruavMessage_MODULE_HEALTH_STATUS                6535
 
+/**
+ * @brief GCS or de_mavlink commands to the precision-landing module
+ * (de_precland): disable/enable, select target_num from the layout file,
+ * or run selftest.
+ * fields: a int REQUIRED (PRECLAND_ACTION_* code); b int OPTIONAL
+ *  (target_num for PRECLAND_ACTION_SET_TARGET)
+ */
+#define TYPE_AndruavMessage_PRECLAND_ACTION                     6536
+/**
+ * @brief Fused multi-tag precision-landing pose in body frame (FRD), metres.
+ *  de_precland -> de_mavlink; de_mavlink converts it into MAVLink
+ *  LANDING_TARGET behind a safety gate. Intermodule only.
+ * fields: x/y/z double REQUIRED (forward/right/down metres);
+ *  ax/ay double REQUIRED (LOS angles rad); n int REQUIRED (tags fused);
+ *  e double REQUIRED (reprojection RMSE px); t int64 REQUIRED (capture
+ *  timestamp usec monotonic, taken at frame grab NOT send time);
+ *  v bool REQUIRED (position_valid); tn int OPTIONAL (target_num)
+ */
+#define TYPE_AndruavMessage_PRECLAND_TARGET                     6537
+/**
+ * @brief Precision-landing state (searching/locked/degraded/error) plus
+ *  diagnostic counters for the GCS status widget.
+ * fields: a int REQUIRED (PRECLAND_STATUS_* state); b double (fps);
+ *  c double (last reprojection RMSE px); d double (slant range m);
+ *  e array<int> (tag IDs currently used); f string (last error / gate
+ *  reason, empty when nominal)
+ */
+#define TYPE_AndruavMessage_PRECLAND_STATUS                     6538
+
 
 #define TYPE_AndruavMessage_DUMMY                              9999
 
@@ -681,6 +710,20 @@
 #define TELNET_STATUS_LIST                                  3   // list of sessions
 #define TELNET_STATUS_ERROR                                 4   // error (see "e" field)
 #define TELNET_STATUS_RESIZED                               5   // resize ack
+
+
+// TYPE_AndruavMessage_PRECLAND_ACTION
+#define PRECLAND_ACTION_DISABLE                             0
+#define PRECLAND_ACTION_ENABLE                              1
+#define PRECLAND_ACTION_SET_TARGET                          2   // uses field b (target_num)
+#define PRECLAND_ACTION_SELFTEST                            3   // validate camera.yaml + layout, report via STATUS
+
+// TYPE_AndruavMessage_PRECLAND_STATUS
+#define PRECLAND_STATUS_DISABLED                            0
+#define PRECLAND_STATUS_SEARCHING                           1
+#define PRECLAND_STATUS_LOCKED                              2
+#define PRECLAND_STATUS_DEGRADED                            3   // detecting, but gated (RMSE/stale)
+#define PRECLAND_STATUS_ERROR                               4   // no camera / no camera.yaml / bad layout
 
 
 // TYPE_AndruavMessage_MODULE_HEALTH_STATUS

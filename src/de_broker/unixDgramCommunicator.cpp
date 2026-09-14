@@ -1,6 +1,6 @@
 #include "unixDgramCommunicator.hpp"
-#include "common/chunk_protocol.hpp"
-#include "../helpers/colors.hpp"
+#include "../de_common/de_databus/chunk_protocol.hpp"
+#include "../de_common/helpers/colors.hpp"
 #include <cstring>
 #include <unistd.h>
 #include <sys/socket.h>

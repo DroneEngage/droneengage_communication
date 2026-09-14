@@ -3,9 +3,9 @@
 #include <openssl/ssl.h> // Include the OpenSSL header for SSL/TLS functions
 #include <openssl/err.h>
 #include "../global.hpp"
-#include "../helpers/colors.hpp"
+#include "../de_common/helpers/colors.hpp"
 #include "andruav_comm_ws.hpp"
-#include "../helpers/json_nlohmann.hpp"
+#include "../de_common/helpers/json_nlohmann.hpp"
 #include <boost/beast/websocket.hpp>
 #include <boost/asio.hpp>
 

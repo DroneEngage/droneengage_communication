@@ -1,6 +1,7 @@
 
 file(GLOB folder_src "./*.cpp")
-file(GLOB folder_helpers "./helpers/*.cpp")
+file(GLOB folder_helpers "./de_common/helpers/*.cpp")
+file(GLOB folder_de_common "./de_common/de_databus/*.cpp")
 file(GLOB folder_common "./comm_server/*.cpp")
 file(GLOB folder_hal "./hal/*.cpp")
 file(GLOB folder_hal_linux "./hal_linux/*.cpp")
@@ -9,7 +10,7 @@ file(GLOB folder_uavos "./de_broker/*.cpp")
 file(GLOB folder_uavos_common "./de_broker/common/*.cpp")
 file(GLOB folder_general_mission_planner "./de_general_mission_planner/*.cpp")
 
-set(files ${folder_src} ${folder_common} ${folder_helpers}
+set(files ${folder_src} ${folder_common} ${folder_helpers} ${folder_de_common}
 ${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner})
 
 

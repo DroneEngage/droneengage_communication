@@ -20,21 +20,21 @@
 #include "status.hpp"
 
 #include "version.h"
-#include "./helpers/colors.hpp"
-#include "./helpers/helpers.hpp"
-#include "./helpers/util_rpi.hpp"
-#include "./helpers/getopt_cpp.hpp"
+#include "./de_common/helpers/colors.hpp"
+#include "./de_common/helpers/helpers.hpp"
+#include "./de_common/helpers/util_rpi.hpp"
+#include "./de_common/helpers/getopt_cpp.hpp"
 
 #include "global.hpp"
-#include "messages.hpp"
-#include "configFile.hpp"
-#include "localConfigFile.hpp"
+#include "./de_common/de_databus/messages.hpp"
+#include "./de_common/de_databus/configFile.hpp"
+#include "./de_common/de_databus/localConfigFile.hpp"
 
 #include "./comm_server/andruav_unit.hpp"
 #include "./comm_server/andruav_comm_server_manager.hpp"
 #include "./comm_server/andruav_facade.hpp"
 #include "./de_broker/de_modules_manager.hpp"
-#include "./de_broker/common/de_module_health.hpp"
+#include "./de_common/de_databus/de_module_health.hpp"
 #include "./hal/gpio.hpp"
 #include "./notification_module/leds.hpp"
 #include "./notification_module/buzzer.hpp"
@@ -555,7 +555,7 @@ void init (int argc, char *argv[])
 	
     
     cConfigFile.initConfigFile (configName.c_str());
-    cLocalConfigFile.initConfigFile (localConfigName.c_str());
+    cLocalConfigFile.InitConfigFile (localConfigName.c_str());
 
     // Apply device-specific overrides from the gitignored *.local file on top
     // of the published config, in memory only. The published file stays clean.

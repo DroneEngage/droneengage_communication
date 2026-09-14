@@ -13,22 +13,22 @@
 #include <plog/Log.h> 
 #include "plog/Initializers/RollingFileInitializer.h"
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
 
 
-#include "../messages.hpp"
+#include "../de_common/de_databus/messages.hpp"
 #include "./udpCommunicator.hpp"
 #include "./unixDgramCommunicator.hpp"
-#include "../configFile.hpp"
-#include "../localConfigFile.hpp"
+#include "../de_common/de_databus/configFile.hpp"
+#include "../de_common/de_databus/localConfigFile.hpp"
 #include "../comm_server/andruav_unit.hpp"
 #include "../comm_server/andruav_comm_server_manager.hpp"
 #include "../comm_server/andruav_facade.hpp"
 #include "../comm_server/andruav_auth.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
-#include "../sync_fire_events.hpp"
+#include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
 
 
@@ -417,7 +417,7 @@ void de::comm::CUavosModulesManager::updateCameraList(const std::string& module_
     auto& camera_entry_list = *camera_module->second;
 
     // List of camera devices in a camera module recieved by intermodule message.
-    const uint64_t now_time = get_time_usec();
+    const uint64_t now_time = get_time_usec_monotonic();
     
     // Check if camera list is available
     if (msg_cmd.contains("m"))
@@ -626,7 +626,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
 
     bool updated = false;
 
-    const uint64_t &now = get_time_usec();
+    const uint64_t &now = get_time_usec_monotonic();
             
     // array of message IDs
     
@@ -816,7 +816,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
 
     bool updated = false;
 
-    const uint64_t &now = get_time_usec();
+    const uint64_t &now = get_time_usec_monotonic();
             
     MODULE_ITEM_TYPE * module_item;
     const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>()); 
@@ -1166,7 +1166,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             location_info.altitude_relative             = ms.contains("r")?ms["r"].get<int>():0;
             location_info.h_acc                         = ms.contains("ha")?ms["ha"].get<int>():0;
             location_info.yaw                           = ms.contains("y")?ms["y"].get<int>():0;
-            location_info.last_access_time              = get_time_usec();
+            location_info.last_access_time              = get_time_usec_monotonic();
             location_info.is_new                        = true;
             location_info.is_valid                      = true;
         
@@ -1503,7 +1503,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             location_info.altitude_relative             = ms.contains("r")?ms["r"].get<int>():0;
             location_info.h_acc                         = ms.contains("ha")?ms["ha"].get<int>():0;
             location_info.yaw                           = ms.contains("y")?ms["y"].get<int>():0;
-            location_info.last_access_time              = get_time_usec();
+            location_info.last_access_time              = get_time_usec_monotonic();
             location_info.is_new                        = true;
             location_info.is_valid                      = true;
         
@@ -1830,7 +1830,7 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
     
     bool dead_found = false;
 
-    const uint64_t now = get_time_usec();
+    const uint64_t now = get_time_usec_monotonic();
     
     MODULE_ITEM_LIST::iterator it;
     

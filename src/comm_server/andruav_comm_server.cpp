@@ -11,11 +11,11 @@
 #include "plog/Initializers/RollingFileInitializer.h"
 
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
-#include "../helpers/util_rpi.hpp"
-#include "../messages.hpp"
-#include "../configFile.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
+#include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/configFile.hpp"
 #include "andruav_auth.hpp"
 #include "andruav_unit.hpp"
 #include "../de_broker/de_modules_manager.hpp"
@@ -65,10 +65,10 @@ void CAndruavCommServer::startWatchDogThread()
 
     reconnect_rate = (reconnect_rate < MIN_RECONNECT_RATE_US)?MIN_RECONNECT_RATE_US:reconnect_rate;
   
-    m_lasttime_access = get_time_usec();
+    m_lasttime_access = get_time_usec_monotonic();
     while (!m_exit)
     {
-        const uint64_t diff =  get_time_usec() - m_lasttime_access;
+        const uint64_t diff =  get_time_usec_monotonic() - m_lasttime_access;
         
         if (m_status == SOCKET_STATUS_REGISTERED)
         {
@@ -87,7 +87,7 @@ void CAndruavCommServer::startWatchDogThread()
         if (diff > reconnect_rate)
         {          
             off_count++;
-            m_lasttime_access = get_time_usec();
+            m_lasttime_access = get_time_usec_monotonic();
             std::cout << "BOFT:" << diff << std::endl;
             if (_cwsa_session) 
             {
@@ -139,7 +139,7 @@ void CAndruavCommServer::connect ()
             return ;
         }
 
-        const uint64_t now_time = get_time_usec();
+        const uint64_t now_time = get_time_usec_monotonic();
         
         
         
@@ -216,7 +216,7 @@ void CAndruavCommServer::connectToCommServer (const std::string& server_ip, cons
         _cwsa_session = _cwsa_proxy.run1(m_host.c_str(), m_port.c_str(), m_url_param.c_str(), m_key, m_party_id, "d", *this);
         
         // To delay the auto retry
-        m_lasttime_access = get_time_usec();
+        m_lasttime_access = get_time_usec_monotonic();
 
         #ifdef DEBUG
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: connectToCommServer" << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -268,7 +268,7 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
 {
     try
     {
-        m_lasttime_access = get_time_usec();
+        m_lasttime_access = get_time_usec_monotonic();
 
         #ifdef DEBUG
             std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: onBinaryMessageRecieved " << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -351,7 +351,7 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
  */
 void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
 {
-    m_lasttime_access = get_time_usec();
+    m_lasttime_access = get_time_usec_monotonic();
 
     #if defined(DDEBUG) || defined(DDEBUG_PARSER)
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: onMessageRecieved " << jsonMessage << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -378,7 +378,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
     { // if not OK then TYPE_AndruavSystem_ConnectedCommServer will have not OK and will set it back. 
         std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << "Communication Server ReConnected: Success "  << _NORMAL_CONSOLE_TEXT_ << std::endl;
         m_status = SOCKET_STATUS_REGISTERED;
-        m_lasttime_access = get_time_usec();
+        m_lasttime_access = get_time_usec_monotonic();
         de::comm::CUavosModulesManager::getInstance().handleOnAndruavServerConnection (m_status);
     }
 
@@ -399,7 +399,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
                     PLOG(plog::info) << "Communication Server Connected: Success ";
                     
                     m_status = SOCKET_STATUS_REGISTERED;
-                    m_lasttime_access = get_time_usec();
+                    m_lasttime_access = get_time_usec_monotonic();
                     CAndruavFacade::getInstance().API_requestID(std::string());
                 }
                 else

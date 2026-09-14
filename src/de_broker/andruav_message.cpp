@@ -2,9 +2,9 @@
 #include <string>
 #include <iostream>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
-#include "../messages.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
+#include "../de_common/de_databus/messages.hpp"
 
 
 #include "andruav_message.hpp"

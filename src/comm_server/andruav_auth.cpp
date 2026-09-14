@@ -2,10 +2,10 @@
 #include <curl/curl.h>
 
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
 #include "../de_broker/de_modules_manager.hpp"
-#include "../configFile.hpp"
+#include "../de_common/de_databus/configFile.hpp"
 #include "andruav_auth.hpp"
 
 

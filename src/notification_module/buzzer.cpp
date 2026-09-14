@@ -5,9 +5,9 @@
  * */
 #include <iostream>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/util_rpi.hpp"
-#include "../helpers/helpers.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
+#include "../de_common/helpers/helpers.hpp"
 
 #include "../hal_linux/rpi_gpio.hpp"
 
@@ -193,7 +193,7 @@ void CBuzzer::switchBuzzer(const uint8_t buzzer_index, const bool onOff, const u
 
     m_buzzer_status[buzzer_index].tone = tone;
     m_buzzer_status[buzzer_index].repeats = repeats;
-    m_buzzer_status[buzzer_index].pattern_start_time = get_time_usec() & 0xFFFFFFFF;
+    m_buzzer_status[buzzer_index].pattern_start_time = get_time_usec_monotonic() & 0xFFFFFFFF;
 
 }
 

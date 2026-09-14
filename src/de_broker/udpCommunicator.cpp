@@ -5,8 +5,8 @@
 #include <netinet/in.h> 
 #include <unistd.h>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/json_nlohmann.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/json_nlohmann.hpp"
 using Json_de = nlohmann::json;
 
 #include "udpCommunicator.hpp"

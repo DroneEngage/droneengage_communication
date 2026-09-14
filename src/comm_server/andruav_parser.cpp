@@ -4,10 +4,10 @@
 
 #include "../de_general_mission_planner/mission_manager_base.hpp"
 #include "../global.hpp"
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
-#include "../localConfigFile.hpp"
-#include "../messages.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
+#include "../de_common/de_databus/localConfigFile.hpp"
+#include "../de_common/de_databus/messages.hpp"
 #include "../status.hpp"
 #include "andruav_comm_server_manager.hpp"
 #include "andruav_facade.hpp"
@@ -142,7 +142,7 @@ void de::andruav_servers::CAndruavParser::parseCommand(
     // if is for backward compatibility
     if (command.contains("T") == true)
       unit_info.unit_sync_time = command["T"];
-    unit_info.last_access_time = get_time_usec();
+    unit_info.last_access_time = get_time_usec_monotonic();
 
     // std::string res = unit_info.is_new?"New":"OLD" ;
     // std::cout << _INFO_CONSOLE_TEXT << "TYPE_AndruavMessage_ID: " <<

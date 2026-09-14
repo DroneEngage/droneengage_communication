@@ -79,8 +79,7 @@ SET (__APP__VERSION__ "${__APP__VERSION__}")
 add_definitions( -D__APP__VERSION__="${__APP__VERSION__}")
 project(DE_COMMUNICATOR_PRO VERSION "${__APP__VERSION__}")
 
-
-
+SET(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 SET (CMAKE_C_COMPILER /usr/bin/gcc)
 SET (CMAKE_CXX_COMPILER /usr/bin/g++)

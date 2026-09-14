@@ -6,8 +6,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/util_rpi.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
 #include "rpi_gpio.hpp"
 
 using namespace hal_linux;

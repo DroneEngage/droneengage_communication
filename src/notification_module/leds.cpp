@@ -6,9 +6,9 @@
 
 #include <iostream>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/util_rpi.hpp"
-#include "../messages.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
+#include "../de_common/de_databus/messages.hpp"
 #include "../hal_linux/rpi_gpio.hpp"
 #include "leds.hpp"
 

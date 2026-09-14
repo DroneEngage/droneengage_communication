@@ -1,8 +1,8 @@
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
 #include "../global.hpp"
-#include "../messages.hpp"
+#include "../de_common/de_databus/messages.hpp"
 #include "mission_manager_base.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../comm_server/andruav_parser.hpp"

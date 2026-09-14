@@ -7,20 +7,20 @@
 #include "plog/Initializers/RollingFileInitializer.h"
 
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
-#include "../helpers/util_rpi.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
 
 #include "../version.h"
-#include "../messages.hpp"
-#include "../configFile.hpp"
+#include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/configFile.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../status.hpp"
 
 #include "andruav_comm_server_manager.hpp"
 #include "andruav_facade.hpp"
 
-#include "../de_broker/common/de_module_health.hpp"
+#include "../de_common/de_databus/de_module_health.hpp"
 
 using namespace de::andruav_servers;
 
@@ -98,12 +98,12 @@ void CAndruavFacade::API_sendID (const std::string& target_party_id) const
         jMsg["y"] = unit_info.is_whisling;    // is whisling
     }
     
-    if (unit_info.swarm_follower_formation != FORMATION_NO_SWARM) // NO Formation
+    if (unit_info.swarm_follower_formation != TASHKEEL_SERB_NO_SWARM) // NO Formation
     {
         jMsg["n"] = unit_info.swarm_follower_formation;    
     }
 
-    if (unit_info.swarm_leader_formation != FORMATION_NO_SWARM) // NO Formation
+    if (unit_info.swarm_leader_formation != TASHKEEL_SERB_NO_SWARM) // NO Formation
     {
         jMsg["o"] = unit_info.swarm_leader_formation;    
     }
@@ -337,12 +337,12 @@ void CAndruavFacade::API_sendPrepherals (const std::string& target_party_id) con
     {
         jMsg["y"] = unit_info.is_whisling;    // is whisling
     }
-    if (unit_info.swarm_follower_formation != FORMATION_NO_SWARM) // NO Formation
+    if (unit_info.swarm_follower_formation != TASHKEEL_SERB_NO_SWARM) // NO Formation
     {
         jMsg["n"] = unit_info.swarm_follower_formation;    
     }
 
-    if (unit_info.swarm_leader_formation != FORMATION_NO_SWARM) // NO Formation
+    if (unit_info.swarm_leader_formation != TASHKEEL_SERB_NO_SWARM) // NO Formation
     {
         jMsg["o"] = unit_info.swarm_leader_formation;    
     }

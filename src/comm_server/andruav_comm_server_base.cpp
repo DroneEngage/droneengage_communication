@@ -2,17 +2,17 @@
 
 
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
-#include "../helpers/util_rpi.hpp"
-#include "../messages.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
+#include "../de_common/helpers/util_rpi.hpp"
+#include "../de_common/de_databus/messages.hpp"
 
 
 #include "andruav_comm_server_base.hpp"
 
 #include "andruav_facade.hpp"
 #include "andruav_comm_server_manager.hpp"
-#include "../sync_fire_events.hpp"
+#include "../de_common/de_databus/sync_fire_events.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
 
 using namespace de::andruav_servers;

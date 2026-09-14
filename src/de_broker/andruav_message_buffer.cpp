@@ -1,8 +1,8 @@
 #include <memory>
 #include <utility>
 
-#include "../helpers/colors.hpp"
-#include "../helpers/helpers.hpp"
+#include "../de_common/helpers/colors.hpp"
+#include "../de_common/helpers/helpers.hpp"
 
 #include "andruav_message_buffer.hpp"
 

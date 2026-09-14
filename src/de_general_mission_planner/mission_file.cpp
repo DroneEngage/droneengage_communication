@@ -4,7 +4,7 @@
 #include <filesystem> // For C++17 and later
 #include <iostream>
 
-#include "../helpers/colors.hpp"
+#include "../de_common/helpers/colors.hpp"
 
 #include "mission_file.hpp"
 

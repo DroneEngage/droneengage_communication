@@ -253,6 +253,8 @@
 #define TYPE_AndruavMessage_Viewlink_STATUS                    1080
 #define TYPE_AndruavMessage_DEPilot_Control                    1081
 
+#define TYPE_AndruavMessage_RemoteExecute_Result               1084
+
 
 
 //Binary Starts with 2000

@@ -576,6 +576,7 @@ void CAndruavCommServer::API_sendCMD (const std::string& target_name, const int 
 
     Json_de json_msg  = m_andruav_message.generateJSONMessage (message_routing, m_party_id, target_name, command_type, msg);
     _cwsa_session.get()->writeText(json_msg.dump());
+    m_last_send_time.store(get_time_usec_monotonic());
 
 }
 
@@ -648,6 +649,7 @@ void CAndruavCommServer::API_sendBinaryCMD (const std::string& target_party_id, 
     if (_cwsa_session) 
     {
         _cwsa_session.get()->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length);
+        m_last_send_time.store(get_time_usec_monotonic());
     }
 
     delete[] msg_ptr;

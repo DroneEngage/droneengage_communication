@@ -108,7 +108,6 @@ void scheduler ()
 {
     const int every_sec_1  =  10;
     const int every_sec_5  =  50;
-    const int every_sec_10 = 100;
     const int every_sec_15 = 150;
 
     de::andruav_servers::CAndruavFacade& andruav_facade = de::andruav_servers::CAndruavFacade::getInstance();
@@ -137,6 +136,18 @@ void scheduler ()
                 else
                 {
                     
+                }
+            }
+
+            // Send ID keepalive only when the link has been quiet — any other
+            // outbound traffic already proves liveness. WebClient marks a unit
+            // offline after 20 seconds of silence, so keep the gap well below that.
+            if (status.is_online())
+            {
+                const uint64_t idle_usec = get_time_usec_monotonic() - de::andruav_servers::CAndruavCommServer::getInstance().getLastSendTime();
+                if (idle_usec >= 10000000)
+                {
+                    andruav_facade.API_sendID("");
                 }
             }
 
@@ -186,17 +197,6 @@ void scheduler ()
                     std::cout  << "get_throttled:" << "NOT RPI" << std::endl;
                 #endif
             }
-            
-        }
-
-        if (hz_10 % every_sec_10 == 0)
-        {
-            // Leave thie the last part in this code block.
-            if (status.is_online())
-            {
-                andruav_facade.API_sendID("");
-            }
-            
             
         }
 

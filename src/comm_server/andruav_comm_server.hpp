@@ -1,6 +1,8 @@
 #ifndef ANDRUAV_COMM_SERVER_H_
 #define ANDRUAV_COMM_SERVER_H_
 
+#include <atomic>
+
 #include "andruav_unit.hpp"
 #include "andruav_comm_ws.hpp"
 #include "andruav_comm_server_base.hpp" // Include the base class header
@@ -47,7 +49,12 @@ namespace andruav_servers
         void API_sendBinaryCMD(const std::string& target_party_id, const int command_type, const char* bmsg, const uint64_t bmsg_length, const Json_de& message_cmd) override;
         void sendMessageToCommunicationServer(const char* full_message, const std::size_t full_message_length, const bool& is_system, const bool& is_binary, const std::string& target_id, const int msg_type, const Json_de& msg_cmd) override;
 
-
+    public:
+        /**
+         * @brief monotonic timestamp (usec) of the last comm message written to the server.
+         * Used by the scheduler to send the ID keepalive only when the link is idle.
+         */
+        uint64_t getLastSendTime() const { return m_last_send_time.load(); }
 
     private:
         void startWatchDogThread() override;
@@ -59,6 +66,7 @@ namespace andruav_servers
 
         CAndruavUnits& m_andruav_units = CAndruavUnits::getInstance();
         de::comm::CAndruavMessage& m_andruav_message = de::comm::CAndruavMessage::getInstance();
+        std::atomic<uint64_t> m_last_send_time {0};
     };
 }
 }

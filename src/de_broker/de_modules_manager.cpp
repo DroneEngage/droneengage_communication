@@ -1121,7 +1121,27 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
                 {
                     // string droneengage event format.
-                    mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                    const std::string d = cmd["d"].get<std::string>();
+
+                    // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
+                    // dispatch "tr": "reached" module items. d_f_ms received via
+                    // the server path (andruav_parser) never reaches this code.
+                    if ((d == DRONE_MISSION_STARTED)
+                        && cmd.contains("m") && cmd["m"].is_object()
+                        && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                    {
+                        mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
+                            std::to_string(cmd["m"]["sequence"].get<int>()));
+                    }
+
+                    if (cmd.contains("m") && cmd["m"].is_object())
+                    {
+                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                    }
+                    else
+                    {
+                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                    }
                 }
             }
             
@@ -1474,7 +1494,27 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
                 {
                     // string droneengage event format.
-                    mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                    const std::string d = cmd["d"].get<std::string>();
+
+                    // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
+                    // dispatch "tr": "reached" module items. d_f_ms received via
+                    // the server path (andruav_parser) never reaches this code.
+                    if ((d == DRONE_MISSION_STARTED)
+                        && cmd.contains("m") && cmd["m"].is_object()
+                        && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                    {
+                        mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
+                            std::to_string(cmd["m"]["sequence"].get<int>()));
+                    }
+
+                    if (cmd.contains("m") && cmd["m"].is_object())
+                    {
+                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                    }
+                    else
+                    {
+                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                    }
                 }
             }
             

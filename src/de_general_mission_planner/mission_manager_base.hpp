@@ -8,6 +8,9 @@
 #include <string>
 using Json_de = nlohmann::json;
 
+// top-level field on a dispatched module command carrying the event payload
+#define EVENT_DATA "ed"
+
 namespace de
 {
 namespace mission
@@ -79,7 +82,30 @@ namespace mission
              */
             virtual bool acceptExternalEvent (const Json_de& cmd, const std::string& sender);
 
+            /**
+             * @brief called when the LOCAL de_mavlink reports
+             *  MISSION_ITEM_REACHED ("d_f_ms" with m.sequence on the
+             *  intermodule bus). Dispatches module commands whose module item
+             *  carries "tr": "reached" and ls == seq. De-duplicated by
+             *  m_last_reached_mission_id; a repeat of the same seq is ignored.
+             * 
+             * @param seq reached FC mission item seq as string (ls key format)
+             */
+            virtual void onMavlinkMissionItemReached (const std::string seq);
+
         protected:
+
+            /**
+             * @brief shared dispatch loop: runs each command through the
+             *  comm parser and forwards it to local modules. When event_data
+             *  is a non-empty object each dispatched command is a COPY with
+             *  top-level "ed" = event_data ("ms" untouched); otherwise the
+             *  command is dispatched unchanged.
+             * 
+             * @param cmds stored module commands
+             * @param event_data optional Sync_EventFire "m" payload
+             */
+            void dispatchModuleCommands (const std::vector<Json_de>& cmds, const Json_de& event_data);
 
             inline void addModuleMissionItem(std::string id, Json_de item) {
                 // Move the unique_ptr into the map
@@ -106,8 +132,11 @@ namespace mission
 
             std::map <std::string, std::vector<Json_de>> m_module_missions; // = std::map <int, std::unique_ptr<Json_de>> (new std::map <int, std::unique_ptr<Json_de>>);
             std::map <std::string, std::vector<Json_de>> m_module_missions_by_de_events;
+            // module items with "tr": "reached" - fire on MISSION_ITEM_REACHED(ls)
+            std::map <std::string, std::vector<Json_de>> m_module_missions_on_reached;
 
             std::string m_last_executed_mission_id = "";
+            std::string m_last_reached_mission_id = "";
             std::set<std::string> m_events_being_fired;
 
             // optional plan scope (de_mission.event_scope): filters incoming events

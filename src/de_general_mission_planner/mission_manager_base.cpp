@@ -31,9 +31,11 @@ static std::string fn_makeEventNonce ()
 void CMissionManagerBase::clearModuleMissionItems ()
 {
     m_last_executed_mission_id = "";
+    m_last_reached_mission_id = "";
     m_events_being_fired.clear();
     m_module_missions.clear();
     m_module_missions_by_de_events.clear();
+    m_module_missions_on_reached.clear();
     m_event_scope.clear();
     CMissionFile::getInstance().deleteMissionFile(CMissionFile::getInstance().getMissionFilePath());
 }
@@ -52,6 +54,7 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 {
     std::map <std::string, std::vector<Json_de>> new_module_missions;
     std::map <std::string, std::vector<Json_de>> new_module_missions_by_de_events;
+    std::map <std::string, std::vector<Json_de>> new_module_missions_on_reached;
     std::string new_event_scope;
     bool is_de_plan = false;
 
@@ -116,7 +119,20 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 
                             if (ls_avail)
                             {
-                                new_module_missions[module_linked].push_back(module_mission_item_single_command); 
+                                // "tr": "reached" items fire on MISSION_ITEM_REACHED(ls)
+                                // instead of at leg start (Mission_Item_Sequence s == ls).
+                                const bool on_reached =
+                                    validateField(module_mission_item, "tr", Json_de::value_t::string)
+                                    && (module_mission_item["tr"].get<std::string>() == "reached");
+
+                                if (on_reached)
+                                {
+                                    new_module_missions_on_reached[module_linked].push_back(module_mission_item_single_command);
+                                }
+                                else
+                                {
+                                    new_module_missions[module_linked].push_back(module_mission_item_single_command); 
+                                }
                             }
                         }   
                     }
@@ -143,9 +159,11 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 
     // parse succeeded: swap into live state (same reset as clearModuleMissionItems)
     m_last_executed_mission_id = "";
+    m_last_reached_mission_id = "";
     m_events_being_fired.clear();
     m_module_missions = std::move(new_module_missions);
     m_module_missions_by_de_events = std::move(new_module_missions_by_de_events);
+    m_module_missions_on_reached = std::move(new_module_missions_on_reached);
     m_event_scope = std::move(new_event_scope);
 
     #ifdef DDEBUG
@@ -166,52 +184,78 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 
 }
 
+/**
+ * @brief shared dispatch loop for stored module commands: each command goes
+ *  through the comm parser and is forwarded to local modules. When
+ *  event_data is a non-empty object each dispatched command is a COPY with
+ *  top-level "ed" = event_data ("ms" untouched, so existing parsers are
+ *  unaffected); otherwise the command is dispatched unchanged.
+ * 
+ * @param cmds stored module commands
+ * @param event_data optional Sync_EventFire "m" payload (default empty)
+ */
+void CMissionManagerBase::dispatchModuleCommands (const std::vector<Json_de>& cmds, const Json_de& event_data)
+{
+    const bool has_event_data = event_data.is_object() && (event_data.empty() == false);
+
+    // execute each command by sending it to comm-parser and other modules.
+    for (const auto& stored_cmd : cmds)
+    {
+        const Json_de cmd = has_event_data
+            ? [&]() { Json_de copy = stored_cmd; copy[EVENT_DATA] = event_data; return copy; }()
+            : stored_cmd;
+
+        const int command_type = cmd[ANDRUAV_PROTOCOL_MESSAGE_TYPE].get<int>();
+        
+        
+        const std::string sender = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+        
+        
+        #ifdef DEBUG
+        std::cout << _LOG_CONSOLE_TEXT << "fireWaitingCommands:" << cmd.dump() << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        #endif
+
+        const std::string cmd_text = cmd.dump();
+
+        
+        // here we process the internal commands waiting for the fired event.
+        // not the fired event itself.
+        // the fired event is forwarded to module in the andruav_parser... not here.
+        switch (command_type)
+        {
+            case TYPE_AndruavMessage_RemoteExecute:
+            {
+                de::andruav_servers::CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, cmd);
+            }
+            break;
+
+            default:
+            {
+                de::andruav_servers::CAndruavParser::getInstance().parseCommand(sender, command_type, cmd);
+            }
+            break;
+        }
+        
+        // here we forward the internal commands waiting for the fired event.
+        // not the fired event itself.
+        // the fired event is forwarded to module in the andruav_parser... not here.
+        de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type, cmd_text.c_str(), cmd_text.length(), std::string());
+    }
+}
+
 void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid)
+{
+    fireWaitingCommands(de_event_sid, Json_de());
+}
+
+void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, const Json_de& event_data)
 {
     // get list of commands std::vector that are attached to this event if exists
     if (m_module_missions_by_de_events.find(de_event_sid) != m_module_missions_by_de_events.end()) 
     {
-        std::vector<Json_de> cmds = m_module_missions_by_de_events[de_event_sid];
-        
-        // execute each command by sending it to comm-parser and other modules.
-        for (const auto cmd : cmds)
-        {
-            const int command_type = cmd[ANDRUAV_PROTOCOL_MESSAGE_TYPE].get<int>();
-            
-            
-            const std::string sender = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
-            
-            
-            #ifdef DEBUG
-            std::cout << _LOG_CONSOLE_TEXT << "fireWaitingCommands:" << cmd.dump() << _NORMAL_CONSOLE_TEXT_ << std::endl;
-            #endif
+        const std::vector<Json_de> cmds = m_module_missions_by_de_events[de_event_sid];
 
-            const std::string cmd_text = cmd.dump();
-
-            
-            // here we process the internal commands waiting for the fired event.
-            // not the fired event itself.
-            // the fired event is forwarded to module in the andruav_parser... not here.
-            switch (command_type)
-            {
-                case TYPE_AndruavMessage_RemoteExecute:
-                {
-                    de::andruav_servers::CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, cmd);
-                }
-                break;
-
-                default:
-                {
-                    de::andruav_servers::CAndruavParser::getInstance().parseCommand(sender, command_type, cmd);
-                }
-                break;
-            }
-            
-            // here we forward the internal commands waiting for the fired event.
-            // not the fired event itself.
-            // the fired event is forwarded to module in the andruav_parser... not here.
-            de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type, cmd_text.c_str(), cmd_text.length(), std::string());
-        }
+        dispatchModuleCommands(cmds, event_data);
 
         // Fire ef (eventFire) events chained from executed commands.
         // This enables logical waypoints with ef to trigger other logical waypoints waiting on that event.
@@ -248,14 +292,6 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid)
     }
 
     return ; 
-}
-
-void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, const Json_de& event_data)
-{
-    // Store the event data for potential use by mission commands
-    // For now, delegate to the original method
-    // Future enhancement: make event_data available to commands that need it
-    fireWaitingCommands(de_event_sid);
 }
 
 /**
@@ -309,10 +345,40 @@ bool CMissionManagerBase::acceptExternalEvent (const Json_de& cmd, const std::st
 void CMissionManagerBase::onMavlinkMissionRestart()
 {
     m_last_executed_mission_id = "";
+    m_last_reached_mission_id = "";
 
     #ifdef DDEBUG
     std::cout << _LOG_CONSOLE_TEXT << "onMavlinkMissionRestart: seq de-dup reset" << _NORMAL_CONSOLE_TEXT_ << std::endl;
     #endif
+}
+
+
+/**
+ * @brief called when the LOCAL de_mavlink reports MISSION_ITEM_REACHED
+ *  ("d_f_ms" Sync_EventFire with m.sequence on the intermodule bus).
+ *  Dispatches module commands whose module item carries "tr": "reached"
+ *  and ls == seq. De-duplicated by m_last_reached_mission_id: a repeat of
+ *  the same seq is ignored; cleared on mission restart and plan upload.
+ * 
+ * @param mission_i reached FC mission item seq as string (ls key format)
+ */
+void CMissionManagerBase::onMavlinkMissionItemReached (const std::string mission_i)
+{
+    if (mission_i == m_last_reached_mission_id) return ;
+
+    m_last_reached_mission_id = "";
+    if (m_module_missions_on_reached.find(mission_i) != m_module_missions_on_reached.end())
+    {
+        m_last_reached_mission_id = mission_i;
+
+        #ifdef DEBUG
+        std::cout << _LOG_CONSOLE_TEXT << "onMavlinkMissionItemReached:" << mission_i << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        #endif
+
+        dispatchModuleCommands(m_module_missions_on_reached[mission_i], Json_de());
+    }
+
+    return ;
 }
 
 
@@ -326,50 +392,8 @@ void CMissionManagerBase::getCommandsAttachedToMavlinkMission(const std::string 
     if (m_module_missions.find(mission_i) != m_module_missions.end()) 
     {
         m_last_executed_mission_id = mission_i;
-        std::vector<Json_de> cmds = m_module_missions[mission_i];
         
-        // execute each command by sending it to comm-parser and other modules.
-        for (const auto cmd : cmds)
-        {
-            const int command_type = cmd[ANDRUAV_PROTOCOL_MESSAGE_TYPE].get<int>();
-            
-            
-            const std::string sender = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
-            
-            
-            #ifdef DEBUG
-            std::cout << _LOG_CONSOLE_TEXT << "fireWaitingCommands:" << cmd.dump() << _NORMAL_CONSOLE_TEXT_ << std::endl;
-            #endif
-
-            const std::string cmd_text = cmd.dump();
-
-            
-            
-            
-            // here we process the internal commands waiting for the fired event.
-            // not the fired event itself.
-            // the fired event is forwarded to module in the andruav_parser... not here.
-            switch (command_type)
-            {
-                case TYPE_AndruavMessage_RemoteExecute:
-                {
-                    de::andruav_servers::CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, cmd);
-                }
-                break;
-
-                default:
-                {
-                    de::andruav_servers::CAndruavParser::getInstance().parseCommand(sender, command_type, cmd);
-                }
-                break;
-            }
-            
-            
-            // here we forward the internal commands waiting for the fired event.
-            // not the fired event itself.
-            // the fired event is forwarded to module in the andruav_parser... not here.
-            de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type, cmd_text.c_str(), cmd_text.length(), std::string());
-        }
+        dispatchModuleCommands(m_module_missions[mission_i], Json_de());
     }
 
     return ; 

@@ -54,7 +54,29 @@ namespace mission
 
         public:
 
-            virtual void extractPlanModule (const Json_de& plan); 
+            /**
+             * @brief extract a DE plan's module items. 
+             * @return true when a de_plan was parsed and applied successfully
+             */
+            virtual bool extractPlanModule (const Json_de& plan); 
+
+            /**
+             * @brief consumes the pending plan-applied report: returns true
+             *  once per applied plan that carried a plan_hash. Uploads report
+             *  immediately via the parser; a boot reload of de_plan.json is
+             *  reported on the first server registration.
+             * 
+             * @param plan_hash out: applied plan's hash
+             * @param items_count out: number of module items in the plan
+             */
+            inline bool takePendingPlanReport (std::string& plan_hash, int& items_count)
+            {
+                if (m_plan_report_pending == false) return false;
+                m_plan_report_pending = false;
+                plan_hash = m_applied_plan_hash;
+                items_count = m_applied_plan_items;
+                return true;
+            }
         
             
             //virtual void mavlinkMissionItemStartedEvent (const int mission_id);
@@ -138,6 +160,12 @@ namespace mission
             std::string m_last_executed_mission_id = "";
             std::string m_last_reached_mission_id = "";
             std::set<std::string> m_events_being_fired;
+
+            // plan_hash of the applied plan + a pending-report flag for the
+            // once-per-plan GCS echo (survives until the server link is up)
+            std::string m_applied_plan_hash;
+            int  m_applied_plan_items = 0;
+            bool m_plan_report_pending = false;
 
             // optional plan scope (de_mission.event_scope): filters incoming events
             std::string m_event_scope;

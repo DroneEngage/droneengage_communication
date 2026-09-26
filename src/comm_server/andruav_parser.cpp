@@ -427,8 +427,18 @@ void de::andruav_servers::CAndruavParser::parseCommand(
 
     const Json_de plan_object = command["j"];
 
-    de::mission::CMissionManagerBase::getInstance().extractPlanModule(
-        plan_object);
+    if (de::mission::CMissionManagerBase::getInstance().extractPlanModule(
+        plan_object) == true)
+    {
+      // echo the applied plan_hash back to the GCS (TASK-16 consistency check)
+      std::string plan_hash;
+      int items_count = 0;
+      if (de::mission::CMissionManagerBase::getInstance().takePendingPlanReport(plan_hash, items_count) == true)
+      {
+        andruav_servers::CAndruavFacade::getInstance().API_sendPlanApplied(
+            std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS), plan_hash, items_count);
+      }
+    }
 
 #ifdef DDEBUG
     std::cout << _INFO_CONSOLE_BOLD_TEXT

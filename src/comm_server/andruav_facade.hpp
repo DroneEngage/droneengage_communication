@@ -50,6 +50,14 @@ namespace andruav_servers
             void API_requestID (const std::string& target_party_id) const ;
             void API_sendCameraList (const bool reply, const std::string& target_party_id) const ;
             void API_sendErrorMessage (const std::string& target_party_id, const int& error_number, const int& info_type, const int& notification_type, const std::string& description) const ;
+
+            /**
+             * @brief TYPE_AndruavMessage_Error INFO report that a DE plan's
+             *  module part was applied, echoing its plan_hash ("ph") with
+             *  source "comm" ("pm") so the GCS can verify consistency with
+             *  the FC-side upload.
+             */
+            void API_sendPlanApplied (const std::string& target_party_id, const std::string& plan_hash, const int& items_count) const ;
      
             void API_loadTasksByScope (const ENUM_TASK_SCOPE scope, const int task_type) const;
             void API_loadTasksByScopeGlobal (const int task_type) const;

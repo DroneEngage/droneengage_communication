@@ -37,6 +37,9 @@ void CMissionManagerBase::clearModuleMissionItems ()
     m_module_missions_by_de_events.clear();
     m_module_missions_on_reached.clear();
     m_event_scope.clear();
+    m_applied_plan_hash.clear();
+    m_applied_plan_items = 0;
+    m_plan_report_pending = false;
     CMissionFile::getInstance().deleteMissionFile(CMissionFile::getInstance().getMissionFilePath());
 }
 
@@ -50,12 +53,13 @@ void CMissionManagerBase::clearModuleMissionItems ()
  * but does not discard the parsed plan.
  * @param plan Plan as JSON object.
  */
-void CMissionManagerBase::extractPlanModule (const Json_de& plan)
+bool CMissionManagerBase::extractPlanModule (const Json_de& plan)
 {
     std::map <std::string, std::vector<Json_de>> new_module_missions;
     std::map <std::string, std::vector<Json_de>> new_module_missions_by_de_events;
     std::map <std::string, std::vector<Json_de>> new_module_missions_on_reached;
     std::string new_event_scope;
+    int new_items_count = 0;
     bool is_de_plan = false;
 
     try
@@ -80,6 +84,8 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
                     const Json_de modules = de_mission["modules"];
                     
                     for (const auto& module_mission_item : modules) {
+                        
+                        ++new_items_count;
                         
                         #ifdef DDEBUG
                         std::cout << "module_mission_item:" << module_mission_item << std::endl; 
@@ -147,14 +153,14 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
         PLOG(plog::error) << "extractPlanModule: " << e.what();
         std::cerr << "extractPlanModule: " << e.what() << '\n';
         de::andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_ERROR, std::string("DE plan (modules) rejected: ") + e.what());
-        return ;
+        return false;
     }
 
     if (is_de_plan == false)
     {
         // a non-DE plan replaces the mission: the previous module plan no longer applies
         clearModuleMissionItems();
-        return ;
+        return false;
     }
 
     // parse succeeded: swap into live state (same reset as clearModuleMissionItems)
@@ -165,6 +171,14 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
     m_module_missions_by_de_events = std::move(new_module_missions_by_de_events);
     m_module_missions_on_reached = std::move(new_module_missions_on_reached);
     m_event_scope = std::move(new_event_scope);
+
+    // remember the applied plan_hash for the GCS consistency echo: uploads
+    // report right away via takePendingPlanReport(); a boot reload reports on
+    // the first server registration. No hash -> no report.
+    m_applied_plan_items = new_items_count;
+    m_applied_plan_hash = validateField(plan, "plan_hash", Json_de::value_t::string)
+        ? plan["plan_hash"].get<std::string>() : "";
+    m_plan_report_pending = (m_applied_plan_hash.empty() == false);
 
     #ifdef DDEBUG
     std::cout << "m_module_missions:" << m_module_missions.size() << "  m_module_missions_by_de_events:" << m_module_missions_by_de_events.size() << std::endl;
@@ -182,6 +196,7 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
         de::andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_ERROR, std::string("DE plan (modules) saved but could not persist mission file: ") + e.what());
     }
 
+    return true;
 }
 
 /**

@@ -2012,6 +2012,17 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
     if (status == SOCKET_STATUS_REGISTERED)
     {
         event_sid = DRONE_COMM_LINE_ONLINE;
+
+        // a plan reloaded from de_plan.json at boot could not be reported
+        // while offline: echo its plan_hash on the first registration so the
+        // GCS can detect it differs from the plan it last uploaded.
+        std::string plan_hash;
+        int items_count = 0;
+        if (mission::CMissionManagerBase::getInstance().takePendingPlanReport(plan_hash, items_count) == true)
+        {
+            de::andruav_servers::CAndruavFacade::getInstance().API_sendPlanApplied(
+                std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS), plan_hash, items_count);
+        }
     }
     else if (status == SOCKET_STATUS_ERROR)
     {

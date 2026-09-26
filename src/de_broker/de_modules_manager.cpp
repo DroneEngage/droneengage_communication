@@ -1111,8 +1111,18 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
 
             if (validateField(cmd, "d", Json_de::value_t::string))
             {
-                // string droneengage event format.
-                mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+                std::string sender;
+                if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
+                {
+                    sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
+                }
+
+                if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
+                {
+                    // string droneengage event format.
+                    mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                }
             }
             
             if (!intermodule_msg)
@@ -1454,8 +1464,18 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
 
             if (validateField(cmd, "d", Json_de::value_t::string))
             {
-                // string droneengage event format.
-                mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+                std::string sender;
+                if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
+                {
+                    sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
+                }
+
+                if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
+                {
+                    // string droneengage event format.
+                    mission::CMissionManagerBase::getInstance().fireWaitingCommands(cmd["d"].get<std::string>());
+                }
             }
             
             if (!intermodule_msg)

@@ -318,17 +318,20 @@ void de::andruav_servers::CAndruavParser::parseCommand(
 
     if (validateField(cmd, "d", Json_de::value_t::string)) {
       // string droneengage event format.
-      std::string event_id = cmd["d"].get<std::string>();
+      // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+      if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender_party_id)) {
+        std::string event_id = cmd["d"].get<std::string>();
       
-      // Check if there's additional message data
-      if (validateField(cmd, "m", Json_de::value_t::object)) {
-        // Fire event with message data
-        mission::CMissionManagerBase::getInstance().fireWaitingCommands(
-            event_id, cmd["m"]);
-      } else {
-        // Fire event without message data
-        mission::CMissionManagerBase::getInstance().fireWaitingCommands(
-            event_id);
+        // Check if there's additional message data
+        if (validateField(cmd, "m", Json_de::value_t::object)) {
+          // Fire event with message data
+          mission::CMissionManagerBase::getInstance().fireWaitingCommands(
+              event_id, cmd["m"]);
+        } else {
+          // Fire event without message data
+          mission::CMissionManagerBase::getInstance().fireWaitingCommands(
+              event_id);
+        }
       }
     }
   } break;

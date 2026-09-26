@@ -4,6 +4,8 @@
 
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include <set>
+#include <deque>
+#include <string>
 using Json_de = nlohmann::json;
 
 namespace de
@@ -64,6 +66,19 @@ namespace mission
              */
             virtual void onMavlinkMissionRestart();
 
+            /**
+             * @brief E4/E5 hygiene for an incoming Sync_EventFire before
+             *  fireWaitingCommands: drops duplicate deliveries (bounded FIFO
+             *  of sender|d|n keys; events without "n" are always accepted)
+             *  and events whose "sc" differs from this unit's plan scope
+             *  (when both are non-empty).
+             * 
+             * @param cmd message "ms" object
+             * @param sender ANDRUAV_PROTOCOL_SENDER value, "" if unknown
+             * @return true when the event should be processed
+             */
+            virtual bool acceptExternalEvent (const Json_de& cmd, const std::string& sender);
+
         protected:
 
             inline void addModuleMissionItem(std::string id, Json_de item) {
@@ -94,6 +109,12 @@ namespace mission
 
             std::string m_last_executed_mission_id = "";
             std::set<std::string> m_events_being_fired;
+
+            // optional plan scope (de_mission.event_scope): filters incoming events
+            std::string m_event_scope;
+            // bounded FIFO of seen (sender|event|nonce) keys for duplicate drops
+            std::deque<std::string>  m_received_event_keys_fifo;
+            std::set<std::string>    m_received_event_keys;
     };
 
 }

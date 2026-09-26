@@ -1,5 +1,6 @@
 
 #include <plog/Log.h>
+#include <chrono>
 
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
@@ -14,6 +15,18 @@
 
 using namespace de::mission;
 
+/**
+ * @brief fresh nonce for a new Sync_EventFire occurrence:
+ * "<ms-since-epoch>-<counter>".
+ */
+static std::string fn_makeEventNonce ()
+{
+    static uint64_t s_counter = 0;
+    const uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return std::to_string(ms) + "-" + std::to_string(++s_counter);
+}
+
 
 void CMissionManagerBase::clearModuleMissionItems ()
 {
@@ -21,6 +34,7 @@ void CMissionManagerBase::clearModuleMissionItems ()
     m_events_being_fired.clear();
     m_module_missions.clear();
     m_module_missions_by_de_events.clear();
+    m_event_scope.clear();
     CMissionFile::getInstance().deleteMissionFile(CMissionFile::getInstance().getMissionFilePath());
 }
 
@@ -38,6 +52,7 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 {
     std::map <std::string, std::vector<Json_de>> new_module_missions;
     std::map <std::string, std::vector<Json_de>> new_module_missions_by_de_events;
+    std::string new_event_scope;
     bool is_de_plan = false;
 
     try
@@ -49,6 +64,12 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
             {
                 // there is a waypoint data
                 const Json_de de_mission = plan["de_mission"];
+
+                // optional event scope of this plan ("de_mission.event_scope")
+                if (validateField(de_mission, "event_scope", Json_de::value_t::string))
+                {
+                    new_event_scope = de_mission["event_scope"].get<std::string>();
+                }
 
                 Json_de modules;
                 if (validateField(de_mission, "modules",Json_de::value_t::array))
@@ -125,6 +146,7 @@ void CMissionManagerBase::extractPlanModule (const Json_de& plan)
     m_events_being_fired.clear();
     m_module_missions = std::move(new_module_missions);
     m_module_missions_by_de_events = std::move(new_module_missions_by_de_events);
+    m_event_scope = std::move(new_event_scope);
 
     #ifdef DDEBUG
     std::cout << "m_module_missions:" << m_module_missions.size() << "  m_module_missions_by_de_events:" << m_module_missions_by_de_events.size() << std::endl;
@@ -208,7 +230,13 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid)
                 m_events_being_fired.insert(ef);
 
                 // Broadcast to other units so they can trigger their own waiting logical waypoints.
-                Json_de event_msg = {{"d", ef}};
+                // "n" is a fresh nonce so receivers can drop duplicate deliveries;
+                // "sc" carries the plan event scope when one is set.
+                Json_de event_msg = {{"d", ef}, {"n", fn_makeEventNonce()}};
+                if (m_event_scope.empty() == false)
+                {
+                    event_msg["sc"] = m_event_scope;
+                }
                 de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
                     std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
 
@@ -229,6 +257,49 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, c
     // Future enhancement: make event_data available to commands that need it
     fireWaitingCommands(de_event_sid);
 }
+
+/**
+ * @brief E4/E5 hygiene for an incoming Sync_EventFire before
+ *  fireWaitingCommands: drops duplicate deliveries (bounded FIFO of
+ *  sender|d|n keys; events without "n" are always accepted) and events whose
+ *  "sc" differs from this unit's plan scope (when both are non-empty).
+ * 
+ * @param cmd message "ms" object
+ * @param sender ANDRUAV_PROTOCOL_SENDER value, "" if unknown
+ * @return true when the event should be processed
+ */
+bool CMissionManagerBase::acceptExternalEvent (const Json_de& cmd, const std::string& sender)
+{
+    // scope filter: drop only when both sides carry a scope and they differ.
+    // events without "sc" (e.g. from the GCS) are accepted by all.
+    if ((m_event_scope.empty() == false)
+        && validateField(cmd, "sc", Json_de::value_t::string)
+        && (cmd["sc"].get<std::string>() != m_event_scope))
+    {
+        return false;
+    }
+
+    // nonce de-dup: drop a duplicated delivery of the same fire.
+    if (validateField(cmd, "d", Json_de::value_t::string)
+        && validateField(cmd, "n", Json_de::value_t::string))
+    {
+        const std::string key = sender + "|" + cmd["d"].get<std::string>() + "|" + cmd["n"].get<std::string>();
+        if (m_received_event_keys.find(key) != m_received_event_keys.end())
+        {
+            return false; // duplicate delivery
+        }
+        m_received_event_keys.insert(key);
+        m_received_event_keys_fifo.push_back(key);
+        while (m_received_event_keys_fifo.size() > 64)
+        {
+            m_received_event_keys.erase(m_received_event_keys_fifo.front());
+            m_received_event_keys_fifo.pop_front();
+        }
+    }
+
+    return true;
+}
+
 
 /**
  * @brief called when de_mavlink reports a mission restart/rewind

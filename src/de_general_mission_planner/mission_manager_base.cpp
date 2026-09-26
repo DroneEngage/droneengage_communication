@@ -91,8 +91,13 @@ bool CMissionManagerBase::extractPlanModule (const Json_de& plan)
                         std::cout << "module_mission_item:" << module_mission_item << std::endl; 
                         #endif
                         
+                        // const operator[] on a missing key is undefined behaviour: validate first
+                        if (validateField(module_mission_item, "c", Json_de::value_t::array) == false)
+                        {
+                            throw std::runtime_error("module item " + std::to_string(new_items_count) + ": expected 'c' array");
+                        }
                         Json_de module_mission_item_commands = module_mission_item["c"];
-                        
+
                         std::string module_linked = "";
                         
                         
@@ -104,6 +109,14 @@ bool CMissionManagerBase::extractPlanModule (const Json_de& plan)
                         }
 
                         for (auto& module_mission_item_single_command : module_mission_item_commands) {
+
+                            // dispatch reads "mt" as int during flight: reject bad commands at upload
+                            if ((module_mission_item_single_command.is_object() == false)
+                                || (validateField(module_mission_item_single_command, ANDRUAV_PROTOCOL_MESSAGE_TYPE, Json_de::value_t::number_unsigned) == false
+                                    && validateField(module_mission_item_single_command, ANDRUAV_PROTOCOL_MESSAGE_TYPE, Json_de::value_t::number_integer) == false))
+                            {
+                                throw std::runtime_error("module item " + std::to_string(new_items_count) + ": command without integer 'mt'");
+                            }
 
                             /// module_mission_item_single_command[LINKED_TO_STEP] = module_linked;
                             module_mission_item_single_command[INTERMODULE_ROUTING_TYPE] = CMD_TYPE_INTERMODULE; 

@@ -28,6 +28,14 @@ public:
     std::string readMissionFile(const std::string& file_name);
     void writeMissionFile(const std::string& file_name, const std::string& file_content);
     void deleteMissionFile(const std::string& file_name);
+
+public:
+    // path of the persisted plan file ("de_plan_file" config key, default "de_plan.json")
+    void setMissionFilePath(const std::string& file_path) { m_mission_file_path = file_path; }
+    const std::string& getMissionFilePath() const { return m_mission_file_path; }
+
+private:
+    std::string m_mission_file_path = "de_plan.json";
 };
 
 } // namespace mission

@@ -1,4 +1,6 @@
 
+#include <plog/Log.h>
+
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
 #include "../global.hpp"
@@ -6,6 +8,7 @@
 #include "mission_manager_base.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../comm_server/andruav_parser.hpp"
+#include "../comm_server/andruav_facade.hpp"
 #include "../comm_server/andruav_comm_server_manager.hpp"
 #include "./mission_file.hpp"
 
@@ -18,26 +21,30 @@ void CMissionManagerBase::clearModuleMissionItems ()
     m_events_being_fired.clear();
     m_module_missions.clear();
     m_module_missions_by_de_events.clear();
-    CMissionFile::getInstance().deleteMissionFile("de_plan.json");
+    CMissionFile::getInstance().deleteMissionFile(CMissionFile::getInstance().getMissionFilePath());
 }
 
 
 /**
  * @brief Read plan file as JSON object and extract DE mission items from it.
  * You need to read DE-Mission and link them with Mavlink Mission Item if exists.
+ * The plan is parsed into local maps first and only swapped into the live
+ * state on full success, so a bad plan keeps the previous module plan.
+ * The file is written after a successful parse; a write failure is reported
+ * but does not discard the parsed plan.
  * @param plan Plan as JSON object.
  */
 void CMissionManagerBase::extractPlanModule (const Json_de& plan)
 {
+    std::map <std::string, std::vector<Json_de>> new_module_missions;
+    std::map <std::string, std::vector<Json_de>> new_module_missions_by_de_events;
+    bool is_de_plan = false;
 
-try
+    try
     {
-        clearModuleMissionItems();
-        
         if (std::string(plan["fileType"]).find("de_plan") != std::string::npos)
         {
-            CMissionFile::getInstance().writeMissionFile("de_plan.json", plan.dump());
-            
+            is_de_plan = true;
             if (plan.contains("de_mission"))
             {
                 // there is a waypoint data
@@ -74,7 +81,7 @@ try
                             if (validateField(module_mission_item,WAITING_EVENT,Json_de::value_t::string))
                             {
                                 std::string de_event_id = module_mission_item[WAITING_EVENT].get<std::string>();
-                                addModuleMissionItemByEvent (de_event_id, module_mission_item_single_command);
+                                new_module_missions_by_de_events[de_event_id].push_back(module_mission_item_single_command);
                             }
 
                             if (validateField(module_mission_item, FIRE_EVENT, Json_de::value_t::string))
@@ -88,15 +95,10 @@ try
 
                             if (ls_avail)
                             {
-                                addModuleMissionItem(module_linked, module_mission_item_single_command); 
+                                new_module_missions[module_linked].push_back(module_mission_item_single_command); 
                             }
                         }   
                     }
-
-
-                    #ifdef DDEBUG
-                    std::cout << "m_module_missions:" << m_module_missions.size() << "  m_module_missions_by_de_events:" << m_module_missions_by_de_events.size() << std::endl;
-                    #endif
                 }
             }
         }
@@ -104,7 +106,40 @@ try
     }
     catch(const std::exception& e)
     {
-        std::cerr << "ss" << e.what() << '\n';
+        // keep the previous module plan in memory
+        PLOG(plog::error) << "extractPlanModule: " << e.what();
+        std::cerr << "extractPlanModule: " << e.what() << '\n';
+        de::andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_ERROR, std::string("DE plan (modules) rejected: ") + e.what());
+        return ;
+    }
+
+    if (is_de_plan == false)
+    {
+        // a non-DE plan replaces the mission: the previous module plan no longer applies
+        clearModuleMissionItems();
+        return ;
+    }
+
+    // parse succeeded: swap into live state (same reset as clearModuleMissionItems)
+    m_last_executed_mission_id = "";
+    m_events_being_fired.clear();
+    m_module_missions = std::move(new_module_missions);
+    m_module_missions_by_de_events = std::move(new_module_missions_by_de_events);
+
+    #ifdef DDEBUG
+    std::cout << "m_module_missions:" << m_module_missions.size() << "  m_module_missions_by_de_events:" << m_module_missions_by_de_events.size() << std::endl;
+    #endif
+
+    try
+    {
+        CMissionFile::getInstance().writeMissionFile(CMissionFile::getInstance().getMissionFilePath(), plan.dump());
+    }
+    catch(const std::exception& e)
+    {
+        // plan stays active in memory; only the persisted copy is missing
+        PLOG(plog::error) << "extractPlanModule: could not write mission file: " << e.what();
+        std::cerr << "extractPlanModule: could not write mission file: " << e.what() << '\n';
+        de::andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_ERROR, std::string("DE plan (modules) saved but could not persist mission file: ") + e.what());
     }
 
 }

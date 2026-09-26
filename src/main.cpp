@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <vector>
 #include <thread>
+#include <filesystem>
 
 #include <getopt.h>
 
@@ -525,11 +526,24 @@ void initArguments (int argc, char *argv[])
 
 void readSavedMission()
 {
-const std::string plan = de::mission::CMissionFile::getInstance().readMissionFile("de_plan.json");
+    const std::string mission_file_path = de::mission::CMissionFile::getInstance().getMissionFilePath();
+    const std::string plan = de::mission::CMissionFile::getInstance().readMissionFile(mission_file_path);
     if (plan != "")
     {
-        const Json_de json_plan = Json_de::parse(plan);
-        de::mission::CMissionManagerBase::getInstance().extractPlanModule(json_plan);
+        try
+        {
+            const Json_de json_plan = Json_de::parse(plan);
+            de::mission::CMissionManagerBase::getInstance().extractPlanModule(json_plan);
+        }
+        catch(const std::exception& e)
+        {
+            // a corrupt saved plan must not abort de_comm: log it and move it
+            // aside so it is not re-read on every boot.
+            PLOG(plog::error) << "readSavedMission: bad mission file " << mission_file_path << ": " << e.what();
+            std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "readSavedMission: bad mission file " << mission_file_path << ": " << e.what() << _NORMAL_CONSOLE_TEXT_ << std::endl;
+            std::error_code ec;
+            std::filesystem::rename(mission_file_path, mission_file_path + ".bad", ec);
+        }
     }   
     else
     {
@@ -576,6 +590,18 @@ void init (int argc, char *argv[])
     initScheduler();
 
     initModuleManager();
+
+    // Optional "de_plan_file" config key overrides where the uploaded plan is
+    // persisted; default stays "de_plan.json" in the process cwd.
+    {
+        const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
+        if (validateField(jsonConfig, "de_plan_file", Json_de::value_t::string))
+        {
+            de::mission::CMissionFile::getInstance().setMissionFilePath(jsonConfig["de_plan_file"].get<std::string>());
+        }
+        std::cout << _INFO_CONSOLE_TEXT << "Mission file: " << _LOG_CONSOLE_BOLD_TEXT << std::filesystem::absolute(de::mission::CMissionFile::getInstance().getMissionFilePath()) << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    }
+
     readSavedMission();
             
 }

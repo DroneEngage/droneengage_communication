@@ -47,6 +47,10 @@
     // "buzzer_pins_enabled" is optional and default value is true                           
     "buzzer_pins_enabled" : true,
     
+    // "de_plan_file" is optional; path where the uploaded DE plan is persisted.
+    // Default: "de_plan.json" in the process working directory.
+    // "de_plan_file"             : "de_plan.json",
+
     // Static location configuration
     "location": {
         "lng": 1491659260,

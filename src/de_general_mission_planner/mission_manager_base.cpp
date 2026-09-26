@@ -230,6 +230,21 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, c
     fireWaitingCommands(de_event_sid);
 }
 
+/**
+ * @brief called when de_mavlink reports a mission restart/rewind
+ *  ("rs": true on TYPE_AndruavMessage_Mission_Item_Sequence).
+ *  Resets the per-seq de-duplication so commands of a re-flown leg fire again.
+ */
+void CMissionManagerBase::onMavlinkMissionRestart()
+{
+    m_last_executed_mission_id = "";
+
+    #ifdef DDEBUG
+    std::cout << _LOG_CONSOLE_TEXT << "onMavlinkMissionRestart: seq de-dup reset" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    #endif
+}
+
+
 void CMissionManagerBase::getCommandsAttachedToMavlinkMission(const std::string mission_i)
 {
     

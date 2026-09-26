@@ -57,6 +57,13 @@ namespace mission
             virtual void fireWaitingCommands (const std::string de_event_sid, const Json_de& event_data);
             virtual void getCommandsAttachedToMavlinkMission(const std::string mission_i);
 
+            /**
+             * @brief called when de_mavlink reports a mission restart/rewind
+             *  ("rs": true on TYPE_AndruavMessage_Mission_Item_Sequence).
+             *  Resets the per-seq de-duplication so re-flown legs re-fire.
+             */
+            virtual void onMavlinkMissionRestart();
+
         protected:
 
             inline void addModuleMissionItem(std::string id, Json_de item) {

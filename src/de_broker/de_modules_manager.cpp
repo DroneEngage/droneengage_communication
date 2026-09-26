@@ -1080,6 +1080,12 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
 
+            if (validateField(cmd, "rs", Json_de::value_t::boolean) && (cmd["rs"] == true))
+            {
+                // mission restarted/rewound: reset seq de-duplication
+                mission::CMissionManagerBase::getInstance().onMavlinkMissionRestart();
+            }
+
             if (validateField(cmd, "s", Json_de::value_t::string))
             {
                 // string droneengage event format.
@@ -1416,6 +1422,12 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             // events received from other modules.
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
+
+            if (validateField(cmd, "rs", Json_de::value_t::boolean) && (cmd["rs"] == true))
+            {
+                // mission restarted/rewound: reset seq de-duplication
+                mission::CMissionManagerBase::getInstance().onMavlinkMissionRestart();
+            }
 
             if (validateField(cmd, "s", Json_de::value_t::string))
             {

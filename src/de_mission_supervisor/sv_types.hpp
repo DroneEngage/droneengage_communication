@@ -43,7 +43,9 @@ enum class SvMissionState
     NONE,
     ACTIVATING,     // activation commanded, waiting for the nav result
     ACTIVE,
-    ENDING
+    ENDING,
+    CONTINGENCY     // P2-06: gate/branch timed out into its FC contingency
+                    // (rtl/land/hold) - the FC is driving; P2-10 owns policy
 };
 
 enum class SvTriggerType
@@ -76,6 +78,7 @@ inline const char* svMissionStateName (const SvMissionState s)
         case SvMissionState::ACTIVATING: return "ACTIVATING";
         case SvMissionState::ACTIVE:     return "ACTIVE";
         case SvMissionState::ENDING:     return "ENDING";
+        case SvMissionState::CONTINGENCY: return "CONTINGENCY";
     }
     return "?";
 }

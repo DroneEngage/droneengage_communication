@@ -329,7 +329,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     else if (a == "resume")
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        cmds = m_core.onResume();
+        cmds = m_core.onResume(now);
     }
     else if (a == "activate")
     {
@@ -445,7 +445,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            cmds = m_core.onNavResult(nav_id, ok, err);
+            cmds = m_core.onNavResult(nav_id, ok, err, now);
         }
         execCommands(cmds);
         return;
@@ -787,6 +787,10 @@ void CSupervisor::sendStatus ()
             stack.push_back({{"mis", f.mission}, {"seq", f.resume_seq}});
         j["stack"] = stack;
         j["err"] = m_core.lastError();
+        // P2-06: what the vehicle is waiting on while holding at a
+        // gate/branch ({"step","event","since"}); absent otherwise
+        const Json_de wait = m_core.waitStatus(nowMs());
+        if (!wait.is_null()) j["wait"] = wait;
     }
 
     de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(

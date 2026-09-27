@@ -237,7 +237,7 @@ bool test_engine_transitions ()
     // start/pause/resume/stop before a package -> errors, stays NO_PACKAGE
     ASSERT_EQ(countKind(sv.onStart("r", 0), SvCmdKind::ERROR_CMD), 1);
     ASSERT_EQ(countKind(sv.onPause(), SvCmdKind::ERROR_CMD), 1);
-    ASSERT_EQ(countKind(sv.onResume(), SvCmdKind::ERROR_CMD), 1);
+    ASSERT_EQ(countKind(sv.onResume(0), SvCmdKind::ERROR_CMD), 1);
     ASSERT_EQ(countKind(sv.onStop(), SvCmdKind::ERROR_CMD), 1);
     ASSERT_TRUE(sv.engineState() == SvEngineState::NO_PACKAGE);
 
@@ -252,7 +252,7 @@ bool test_engine_transitions ()
 
     // pause/resume not allowed in READY
     ASSERT_EQ(countKind(sv.onPause(), SvCmdKind::ERROR_CMD), 1);
-    ASSERT_EQ(countKind(sv.onResume(), SvCmdKind::ERROR_CMD), 1);
+    ASSERT_EQ(countKind(sv.onResume(0), SvCmdKind::ERROR_CMD), 1);
 
     // start -> RUNNING, op.start latched, NavGoto to the segment start
     cmds = sv.onStart("run-1", 1000);
@@ -277,14 +277,14 @@ bool test_engine_transitions ()
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
 
     // nav result completes ACTIVATING -> ACTIVE
-    ASSERT_EQ(countKind(sv.onNavResult(nav_id + 99, true, ""), SvCmdKind::STATUS), 0);
+    ASSERT_EQ(countKind(sv.onNavResult(nav_id + 99, true, "", 0), SvCmdKind::STATUS), 0);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
 
     // pause <-> resume
     sv.onPause();  ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
-    sv.onResume(); ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    sv.onResume(0); ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
 
     // stop -> STOPPED, no FC command, mission cleared
     cmds = sv.onStop();
@@ -319,7 +319,7 @@ bool test_nav_result_failure_faults ()
         if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
     ASSERT_TRUE(nav_id > 0);
 
-    cmds = sv.onNavResult(nav_id, false, "fc refused");
+    cmds = sv.onNavResult(nav_id, false, "fc refused", 0);
     ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
     ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
     ASSERT_EQ(sv.lastError().find("fc refused") != std::string::npos, true);
@@ -372,26 +372,453 @@ bool test_event_latch ()
 }
 
 
-bool test_gate_stub ()
+// defined below with the other P2-05 helpers
+static int startRunAndGetNavId (CSupervisorCore& sv);
+
+
+bool test_p206_decide_hold ()
 {
-    std::cout << "Testing: gate release seam journals P2-06 stub..." << std::endl;
+    std::cout << "Testing: svDecideHold truth table..." << std::endl;
+
+    SvRow gate;
+    gate.seq = 3; gate.kind = "gate.hold";
+    gate.extra = {{"event", "drop.ready"}, {"release", 5}};
+
+    // not at the hold seq / event not latched -> NONE
+    ASSERT_TRUE(svDecideHold(gate, 2, true).kind == SvHoldDecision::Kind::NONE);
+    ASSERT_TRUE(svDecideHold(gate, 3, false).kind == SvHoldDecision::Kind::NONE);
+    // at the hold and latched -> RELEASE 5
+    SvHoldDecision d = svDecideHold(gate, 3, true);
+    ASSERT_TRUE(d.kind == SvHoldDecision::Kind::RELEASE);
+    ASSERT_EQ(d.seq, 5);
+
+    // missing release target -> NONE
+    gate.extra.erase("release");
+    ASSERT_TRUE(svDecideHold(gate, 3, true).kind == SvHoldDecision::Kind::NONE);
+
+    SvRow branch;
+    branch.seq = 7; branch.kind = "branch.hold";
+    branch.extra = {{"if_event", "ev.found"}, {"then", "track"}, {"then_seq", 9}};
+    ASSERT_TRUE(svDecideHold(branch, 7, false).kind == SvHoldDecision::Kind::NONE);
+    d = svDecideHold(branch, 7, true);
+    ASSERT_TRUE(d.kind == SvHoldDecision::Kind::BRANCH);
+    ASSERT_EQ(d.seq, 9);
+    ASSERT_EQ(d.mission, "track");
+
+    // a nav row never decides
+    SvRow nav; nav.seq = 1; nav.kind = "nav.wp";
+    ASSERT_TRUE(svDecideHold(nav, 1, true).kind == SvHoldDecision::Kind::NONE);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// P2-06 gate tests use TEST_PACKAGE: gate.hold at seq 3, release -> 5,
+// on_timeout "hold" with an unbounded gate.contingency at seq 4.
+bool test_p206_gate_release ()
+{
+    std::cout << "Testing: gate release - event before and at arrival..." << std::endl;
+
+    // --- event latched BEFORE arrival: release the moment current == S
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(2, 200);
+        // fire while on the approach leg (current == 2, hold at 3)
+        std::vector<SvCommand> cmds = sv.onEvent("drop.ready", Json::object(), "gcs", 250);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // no early release
+
+        cmds = sv.onFcCurrent(3, 300);   // arrive at the gate
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        for (const SvCommand& c : cmds)
+            if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 5);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+        // wait window closed by the release
+        ASSERT_TRUE(sv.waitStatus(400).is_null());
+    }
+
+    // --- event latched WHILE holding: release on the event
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+
+        std::vector<SvCommand> cmds = sv.onFcCurrent(3, 300);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        // wait status reports the hold while waiting
+        Json_de w = sv.waitStatus(5300);
+        ASSERT_EQ(w["step"], "g");
+        ASSERT_EQ(w["event"], "drop.ready");
+        ASSERT_EQ(w["since"], 5);
+
+        cmds = sv.onEvent("drop.ready", Json::object(), "", 400);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+
+        // a second event while still at the hold must NOT re-release
+        cmds = sv.onEvent("drop.ready", Json::object(), "", 500);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    }
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_gate_timeout_and_continue ()
+{
+    std::cout << "Testing: gate timeout contingency + continue pass-through..." << std::endl;
+
+    // on_timeout "hold": FC moves 3 -> 4 (unbounded contingency hold)
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);
+
+        std::vector<SvCommand> cmds = sv.onFcCurrent(4, 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g timed out -> hold"));
+        ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    }
+
+    // on_timeout "continue": no contingency item, FC moves 3 -> 5 directly
+    {
+        Json j = Json::parse(TEST_PACKAGE);
+        for (auto& row : j["manifest"])
+            if (row.value("kind", "") == "gate.hold") row["on_timeout"] = "continue";
+        CSupervisorCore sv;
+        sv.onPackageLoaded(svPackageFromJson(j));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+        int nav_id = -1;
+        for (const SvCommand& c : cmds)
+            if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);
+        cmds = sv.onFcCurrent(5, 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g passed (timeout/continue)"));
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    }
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_gate_release_retry ()
+{
+    std::cout << "Testing: gate release retry-once then leave FC alone..." << std::endl;
 
     CSupervisorCore sv;
-    sv.onPackageLoaded(loadTestPackage());
-    std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(3, 300);
+
+    std::vector<SvCommand> cmds = sv.onEvent("drop.ready", Json::object(), "", 400);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    int rel_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) rel_id = c.nav_id;
+
+    // first failure -> nothing immediate; retry goes out ~1 s later
+    cmds = sv.onNavResult(rel_id, false, "busy", 1000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "retrying in 1 s"));
+    cmds = sv.onTick(1500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    cmds = sv.onTick(2001);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    int retry_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) { retry_id = c.nav_id; ASSERT_EQ(c.seq, 5); }
+
+    // second failure -> journaled error, NO fault, no further retry
+    cmds = sv.onNavResult(retry_id, false, "busy", 3000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    cmds = sv.onTick(4500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_gate_paused_never_releases ()
+{
+    std::cout << "Testing: PAUSED gates never release; resume does..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(3, 300);
+
+    sv.onPause();
+    std::vector<SvCommand> cmds = sv.onEvent("drop.ready", Json::object(), "", 400);
+    ASSERT_TRUE(sv.isLatched("drop.ready"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // held while PAUSED
+
+    cmds = sv.onResume(500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);   // released on resume
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 5);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// P2-06 branch package mirrors golden branch.pkg.json: search ends in a
+// branch.hold (seq 3, else standby -> own end.hold at seq 4); track is
+// event-triggered at [7,11]; rescue is a plain manual mission [12,15]
+// used as the else target in the patched variant.
+static const char* TEST_PACKAGE_BRANCH = R"json(
+{
+  "schema": "de.package/2",
+  "op": "test_branch",
+  "role": "solo",
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [30,0,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [300,0,0,0,30.1,31.1,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.1,31.1,50] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,40.1,41.1,50] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,40.1,41.1,50] },
+    { "c": 19, "ft": 3, "mv": [300,0,0,0,40.1,41.1,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,40.1,41.1,50] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,50.1,51.1,50] },
+    { "c": 19, "ft": 3, "mv": [300,0,0,0,50.1,51.1,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,50.1,51.1,50] }
+  ],
+  "missions": {
+    "search": {
+      "trigger": { "type": "op.start" },
+      "priority": 0,
+      "segment": { "start": 1, "end": 6 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "track": {
+      "trigger": { "type": "event", "event": "ev.found" },
+      "priority": 0,
+      "segment": { "start": 7, "end": 11 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "rescue": {
+      "trigger": { "type": "manual" },
+      "priority": 0,
+      "segment": { "start": 12, "end": 15 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "search", "step": "t", "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "search", "step": "w", "kind": "nav.wp" },
+    { "seq": 3, "mission": "search", "step": "b", "kind": "branch.hold",
+      "if_event": "ev.found", "timeout": 30, "on_timeout": "else",
+      "then": "track", "else": "standby", "then_seq": 7, "else_seq": 4 },
+    { "seq": 4, "mission": "search", "step": "end", "kind": "end.hold" },
+    { "seq": 5, "mission": "search", "step": "end", "kind": "end.contingency" },
+    { "seq": 6, "mission": "search", "step": "end", "kind": "end.guard" },
+    { "seq": 7,  "mission": "track", "step": "w",   "kind": "nav.wp" },
+    { "seq": 8,  "mission": "track", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 9,  "mission": "track", "step": "end", "kind": "end.hold" },
+    { "seq": 10, "mission": "track", "step": "end", "kind": "end.contingency" },
+    { "seq": 11, "mission": "track", "step": "end", "kind": "end.guard" },
+    { "seq": 12, "mission": "rescue", "step": "w",   "kind": "nav.wp" },
+    { "seq": 13, "mission": "rescue", "step": "end", "kind": "end.hold" },
+    { "seq": 14, "mission": "rescue", "step": "end", "kind": "end.contingency" },
+    { "seq": 15, "mission": "rescue", "step": "end", "kind": "end.guard" }
+  ],
+  "events": { "ev.found": {} },
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static int startBranchRunAndGetNavId (CSupervisorCore& sv, const Json& pkg_json)
+{
+    sv.onPackageLoaded(svPackageFromJson(pkg_json));
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
     int nav_id = -1;
     for (const SvCommand& c : cmds)
         if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
-    sv.onNavResult(nav_id, true, "");
+    return nav_id;
+}
 
-    // hold at seq 3 (gate.hold): an unrelated event produces no gate journal
-    sv.onFcCurrent(3, 100);
-    cmds = sv.onEvent("unrelated", Json::object(), "", 105);
-    ASSERT_FALSE(hasJournalContaining(cmds, "(P2-06)"));
 
-    // latching the gate event does -> stub journal
-    cmds = sv.onEvent("drop.ready", Json::object(), "", 110);
-    ASSERT_TRUE(hasJournalContaining(cmds, "(P2-06)"));
+bool test_p206_branch_then ()
+{
+    std::cout << "Testing: branch if_event -> goto then_seq + activate then..." << std::endl;
+
+    CSupervisorCore sv;
+    const Json pkg_json = Json::parse(TEST_PACKAGE_BRANCH);
+    const int nav_id = startBranchRunAndGetNavId(sv, pkg_json);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    // fire early on the approach leg - no branch yet
+    std::vector<SvCommand> cmds = sv.onEvent("ev.found", Json::object(), "gcs", 250);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    // arriving at the branch hold -> goto then_seq + activation of "track"
+    cmds = sv.onFcCurrent(3, 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "branch b -> mission track (ev.found)"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    int then_nav = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) then_nav = c.nav_id;
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    ASSERT_EQ(sv.activeMissionId(), "track");
+    ASSERT_EQ(sv.activationNo(), 2);          // branch = new activation
+    ASSERT_TRUE(sv.stack().empty());         // replaces, never pushes
+
+    // the goto ack + current == then_seq confirm the new activation
+    sv.onNavResult(then_nav, true, "", 400);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    cmds = sv.onFcCurrent(7, 500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed: current == segment start 7"));
+    ASSERT_EQ(sv.currentStep(), "w");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_branch_same_mission ()
+{
+    std::cout << "Testing: branch then == same mission -> re-activation..." << std::endl;
+
+    CSupervisorCore sv;
+    Json pkg_json = Json::parse(TEST_PACKAGE_BRANCH);
+    for (Json& row : pkg_json["manifest"])
+    {
+        if (row.value("kind", "") == "branch.hold")
+        {
+            row["then"] = "search";
+            row["then_seq"] = 1;
+        }
+    }
+    const int nav_id = startBranchRunAndGetNavId(sv, pkg_json);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    sv.onFcCurrent(3, 300);                 // holding at the branch
+
+    const std::vector<SvCommand> cmds = sv.onEvent("ev.found", Json::object(), "gcs", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "branch b -> mission search (ev.found)"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 1);
+    ASSERT_EQ(sv.activeMissionId(), "search");
+    ASSERT_EQ(sv.activationNo(), 2);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_branch_else_standby ()
+{
+    std::cout << "Testing: branch timeout + else standby -> normal end..." << std::endl;
+
+    CSupervisorCore sv;
+    const Json pkg_json = Json::parse(TEST_PACKAGE_BRANCH);
+    const int nav_id = startBranchRunAndGetNavId(sv, pkg_json);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(3, 300);
+
+    // hold expires: FC falls through to the own end.hold (seq 4) - the
+    // mission completes normally, nothing is jumped or activated
+    std::vector<SvCommand> cmds = sv.onFcCurrent(4, 31000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission search completed"));
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(sv.activeMissionId().empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_branch_else_mission ()
+{
+    std::cout << "Testing: branch timeout + else mission -> goto + activate..." << std::endl;
+
+    // else = "rescue" (real mission, else_seq 12 - not the own end.hold)
+    Json pkg_json = Json::parse(TEST_PACKAGE_BRANCH);
+    for (auto& row : pkg_json["manifest"])
+        if (row.value("kind", "") == "branch.hold")
+        {
+            row["else"] = "rescue";
+            row["else_seq"] = 12;
+        }
+
+    CSupervisorCore sv;
+    const int nav_id = startBranchRunAndGetNavId(sv, pkg_json);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(3, 300);
+
+    std::vector<SvCommand> cmds = sv.onFcCurrent(4, 31000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "branch b timed out - else -> mission rescue"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 12);   // rescue seg_start
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    ASSERT_EQ(sv.activeMissionId(), "rescue");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p206_branch_rtl_contingency ()
+{
+    std::cout << "Testing: branch timeout + on_timeout rtl -> CONTINGENCY..." << std::endl;
+
+    // on_timeout "rtl": a real branch.contingency item at S+1 (seq 4),
+    // no else jump
+    Json pkg_json = Json::parse(TEST_PACKAGE_BRANCH);
+    for (auto& row : pkg_json["manifest"])
+    {
+        if (row.value("kind", "") == "branch.hold")
+        {
+            row["on_timeout"] = "rtl";
+            row.erase("else");
+            row.erase("else_seq");
+        }
+        if (row.value("kind", "") == "end.hold" && row.value("seq", 0) == 4)
+            row["kind"] = "branch.contingency";
+    }
+
+    CSupervisorCore sv;
+    const int nav_id = startBranchRunAndGetNavId(sv, pkg_json);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(3, 300);
+
+    std::vector<SvCommand> cmds = sv.onFcCurrent(4, 31000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "branch b timed out -> rtl"));
+    ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -471,7 +898,7 @@ bool test_p205_step_tracking ()
     ASSERT_TRUE(nav_id > 0);
 
     // goto ack -> ACTIVE
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
 
     // fc current = 1 (takeoff): no anchored rows; step updates
@@ -518,7 +945,7 @@ bool test_p205_end_hold_and_out_of_segment ()
 
     CSupervisorCore sv;
     const int nav_id = startRunAndGetNavId(sv);
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
 
     // jump mid-segment then out
     sv.onFcCurrent(2, 2000);
@@ -551,7 +978,7 @@ bool test_p205_activation_deadline ()
     ASSERT_TRUE(nav_id > 0);
 
     // result arrives ok but the FC never reports current == 1 within 5 s
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
 
     std::vector<SvCommand> cmds = sv.onTick(1000 + 4000);   // 4 s - still fine
@@ -574,7 +1001,7 @@ bool test_p205_activation_confirmed_by_current ()
 
     CSupervisorCore sv;
     const int nav_id = startRunAndGetNavId(sv);
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
 
     // FC reports current == segment start (1) before the deadline
     std::vector<SvCommand> cmds = sv.onFcCurrent(1, 2000);
@@ -596,7 +1023,7 @@ bool test_p205_reactivation_refires_rows ()
 
     CSupervisorCore sv;
     int nav_id = startRunAndGetNavId(sv);
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
 
     // fire the start-anchored action on seq 2
     std::vector<SvCommand> cmds = sv.onFcCurrent(2, 2000);
@@ -612,7 +1039,7 @@ bool test_p205_reactivation_refires_rows ()
     for (const SvCommand& c : cmds)
         if (c.kind == SvCmdKind::NAV_GOTO) nav2 = c.nav_id;
     ASSERT_TRUE(nav2 > nav_id);
-    sv.onNavResult(nav2, true, "");
+    sv.onNavResult(nav2, true, "", 0);
 
     // seq 2 again: the action fires a second time (new activation)
     cmds = sv.onFcCurrent(2, 5000);
@@ -629,7 +1056,7 @@ bool test_p205_disarm_completes_run ()
 
     CSupervisorCore sv;
     const int nav_id = startRunAndGetNavId(sv);
-    sv.onNavResult(nav_id, true, "");
+    sv.onNavResult(nav_id, true, "", 0);
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
 
     std::vector<SvCommand> cmds = sv.onVehicleDisarmed(9000);
@@ -661,7 +1088,16 @@ int main ()
     if (!test_engine_transitions())        return 1;
     if (!test_nav_result_failure_faults()) return 1;
     if (!test_event_latch())               return 1;
-    if (!test_gate_stub())                 return 1;
+    if (!test_p206_decide_hold())               return 1;
+    if (!test_p206_gate_release())              return 1;
+    if (!test_p206_gate_timeout_and_continue()) return 1;
+    if (!test_p206_gate_release_retry())        return 1;
+    if (!test_p206_gate_paused_never_releases()) return 1;
+    if (!test_p206_branch_then())               return 1;
+    if (!test_p206_branch_same_mission())       return 1;
+    if (!test_p206_branch_else_standby())       return 1;
+    if (!test_p206_branch_else_mission())       return 1;
+    if (!test_p206_branch_rtl_contingency())    return 1;
     if (!test_preemption_stack())          return 1;
     if (!test_action_id_and_serialization()) return 1;
     if (!test_p205_step_tracking())              return 1;

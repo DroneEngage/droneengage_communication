@@ -33,6 +33,24 @@ namespace de
 namespace mission_supervisor
 {
 
+/**
+ * @brief P2-06 pure hold decision: while MISSION_CURRENT == row.seq.
+ *  NONE    - keep waiting (event not latched, or not at the hold)
+ *  RELEASE - gate.hold -> NavGoto{seq} (the compiled release target)
+ *  BRANCH  - branch.hold -> NavGoto{seq} + activate mission `mission`
+ *            (row.then_seq / row.then for the if_event path; the else
+ *            path comes from the FC timeout transition, not decideHold)
+ */
+struct SvHoldDecision
+{
+    enum class Kind { NONE, RELEASE, BRANCH } kind = Kind::NONE;
+    int seq = -1;
+    std::string mission;
+};
+
+SvHoldDecision svDecideHold (const SvRow& row, int cur_seq, bool event_latched);
+
+
 class CSupervisorCore
 {
     public:
@@ -59,7 +77,7 @@ class CSupervisorCore
         std::vector<SvCommand> onStop ();
 
         std::vector<SvCommand> onPause ();      // RUNNING -> PAUSED
-        std::vector<SvCommand> onResume ();     // PAUSED -> RUNNING
+        std::vector<SvCommand> onResume (const int64_t now_ms);   // PAUSED -> RUNNING
 
         /// latch the event for the rest of the run (D5); evaluate triggers
         /// and gates while RUNNING
@@ -68,7 +86,8 @@ class CSupervisorCore
 
         std::vector<SvCommand> onFcCurrent (const int seq, const int64_t now_ms);
         std::vector<SvCommand> onFcReached (const int seq, const int64_t now_ms);
-        std::vector<SvCommand> onNavResult (const int nav_id, const bool ok, const std::string& err);
+        std::vector<SvCommand> onNavResult (const int nav_id, const bool ok, const std::string& err,
+                                            const int64_t now_ms);
         std::vector<SvCommand> onTick (const int64_t now_ms);
 
         /// mode status edge: a disarm during a run -> COMPLETED (P2-05)
@@ -96,6 +115,10 @@ class CSupervisorCore
 
         bool isLatched (const std::string& name) const;
 
+        /// P2-06: {"step","event","since"} while holding at a gate/branch,
+        /// null otherwise (status 1087 "wait" field)
+        Json_de waitStatus (const int64_t now_ms) const;
+
         /// run_id:activation_no:row_index (idempotent actions, P2-11)
         std::string makeActionId (const int row_index) const;
 
@@ -110,9 +133,19 @@ class CSupervisorCore
 
         void evaluateTriggers (const std::string& event, const int64_t now_ms,
                                std::vector<SvCommand>& cmds);
-        void evaluateGates (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// P2-06: if current sits on a not-yet-acted hold row and its event
+        /// is latched, release (gate) or branch-then (branch)
+        void evaluateHolds (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// P2-06: current moved off a hold row without our release = the FC
+        /// hold timer expired (timeout) or someone else jumped it
+        void onHoldDeparted (const SvRow& row, const int new_seq,
+                             const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// branch (then|else) -> activation of the target mission
+        void activateMissionById (const std::string& mission_id, const char* reason,
+                                  const int64_t now_ms, std::vector<SvCommand>& cmds);
         void beginActivation (const SvMission& mission, const int64_t now_ms,
-                              std::vector<SvCommand>& cmds);
+                              std::vector<SvCommand>& cmds,
+                              const char* reason = nullptr);
         /// run every not-yet-fired emit/action row anchored at seq (P2-05)
         void dispatchAnchored (const int seq, const std::string& on,
                                std::vector<SvCommand>& cmds);
@@ -142,6 +175,21 @@ class CSupervisorCore
         // P2-05: manifest row indices already dispatched this activation;
         // cleared by beginActivation so a re-activation fires them again.
         std::set<int>   m_fired_rows;
+
+        // P2-06: hold rows (by seq) already released/branched this
+        // activation - a second latched event must not send a second goto
+        // while the FC is still moving off the hold.
+        std::set<int>   m_hold_acted;
+        int64_t         m_hold_since_ms = -1;   // current became a hold seq
+
+        // P2-06: in-flight gate release goto + retry-once state. The
+        // retry re-issues the goto 1 s after a failed nav result; a second
+        // failure is journaled and the FC is left to its own backstop.
+        int             m_release_nav_id = -1;
+        int             m_release_seq = -1;
+        std::string     m_release_step;
+        int64_t         m_release_retry_at_ms = -1;
+        bool            m_release_retried = false;
 
         // P2-05: after NAV_GOTO the FC must report current == segment start
         // before this deadline or the activation is a FAULT.

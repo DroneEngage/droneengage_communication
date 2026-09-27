@@ -7,6 +7,9 @@
 
 using namespace de::mission_supervisor;
 
+static bool svIsHoldKind (const std::string& kind);
+static bool svIsContingencyKind (const std::string& kind);
+
 
 CSupervisorCore::CSupervisorCore()
 {
@@ -60,6 +63,10 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_current_step.clear();
     m_last_reached_seq = -1;
     m_fired_rows.clear();
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     m_active_mission.clear();
@@ -102,6 +109,10 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_current_step.clear();
     m_last_reached_seq = -1;
     m_fired_rows.clear();
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
 
@@ -135,6 +146,10 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_current_step.clear();
     m_last_reached_seq = -1;
     m_fired_rows.clear();
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     m_active_mission.clear();
@@ -176,6 +191,10 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     m_stack.clear();
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
 
     cmds.push_back(SvCommand::journal("run " + run + " stopped by operator"));
     engineTransition(SvEngineState::STOPPED, cmds);
@@ -198,7 +217,7 @@ std::vector<SvCommand> CSupervisorCore::onPause ()
 }
 
 
-std::vector<SvCommand> CSupervisorCore::onResume ()
+std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
     if (m_engine != SvEngineState::PAUSED)
@@ -209,6 +228,8 @@ std::vector<SvCommand> CSupervisorCore::onResume ()
     }
     cmds.push_back(SvCommand::journal("resumed"));
     engineTransition(SvEngineState::RUNNING, cmds);
+    // an event latched while PAUSED releases a hold as soon as we resume
+    evaluateHolds(now_ms, cmds);
     return cmds;
 }
 
@@ -233,7 +254,7 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
     if (m_engine == SvEngineState::RUNNING)
     {
         evaluateTriggers(name, now_ms, cmds);
-        evaluateGates(now_ms, cmds);
+        evaluateHolds(now_ms, cmds);
     }
     return cmds;
 }
@@ -243,11 +264,27 @@ std::vector<SvCommand> CSupervisorCore::onFcCurrent (const int seq, const int64_
 {
     std::vector<SvCommand> cmds;
 
-    (void) now_ms;
     if (seq == m_current_seq) return cmds;
+    const int prev_seq = m_current_seq;
     m_current_seq = seq;
 
-    if (m_engine != SvEngineState::RUNNING) return cmds;
+    if (m_engine != SvEngineState::RUNNING)
+    {
+        m_hold_since_ms = -1;
+        return cmds;
+    }
+
+    // P2-06: the FC moved off an un-acted hold row on its own = the hold
+    // timer expired (gate/branch timeout) or someone else jumped it.
+    if (prev_seq >= 0)
+    {
+        const SvRow* left = m_pkg.rowBySeq(prev_seq);
+        if (left != nullptr && svIsHoldKind(left->kind) &&
+            left->mission == m_active_mission)
+        {
+            onHoldDeparted(*left, seq, now_ms, cmds);
+        }
+    }
 
     // activation progress: the FC reporting current == segment start
     // confirms the goto took effect; the deadline is cleared.
@@ -265,6 +302,22 @@ std::vector<SvCommand> CSupervisorCore::onFcCurrent (const int seq, const int64_
     {
         m_current_step = step;
         cmds.push_back(SvCommand::status());
+    }
+
+    // P2-06: arriving at a hold row starts the wait window; an event
+    // already latched releases it immediately (R2 - either order works).
+    if (row != nullptr && svIsHoldKind(row->kind) &&
+        row->mission == m_active_mission &&
+        m_mission_state == SvMissionState::ACTIVE &&
+        m_hold_acted.find(row->seq) == m_hold_acted.end())
+    {
+        m_hold_since_ms = now_ms;
+        cmds.push_back(SvCommand::status());
+        evaluateHolds(now_ms, cmds);
+    }
+    else if (!svIsHoldKind(row != nullptr ? row->kind : ""))
+    {
+        m_hold_since_ms = -1;
     }
 
     // "start"-anchored emit/action rows fire when the FC starts the leg
@@ -376,6 +429,10 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_pending_nav_id = -1;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
 
     cmds.push_back(SvCommand::journal("vehicle disarmed - run " + run + " completed"));
     engineTransition(SvEngineState::COMPLETED, cmds);
@@ -384,7 +441,8 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
 
 
 std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const bool ok,
-                                                   const std::string& err)
+                                                   const std::string& err,
+                                                   const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
 
@@ -411,6 +469,29 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
             fault("activation of mission " + m_active_mission +
                   " failed: " + err, cmds);
         }
+        return cmds;
+    }
+
+    // P2-06: gate release goto - retry once after 1 s on failure; a second
+    // failure is journaled and the FC is left to its own backstop.
+    if (nav_id == m_release_nav_id)
+    {
+        m_release_nav_id = -1;
+        if (ok) return cmds;
+        if (!m_release_retried)
+        {
+            m_release_retried = true;
+            m_release_retry_at_ms = now_ms + 1000;
+            cmds.push_back(SvCommand::journal("gate " + m_release_step +
+                                              " release failed (" + err +
+                                              ") - retrying in 1 s"));
+            return cmds;
+        }
+        cmds.push_back(SvCommand::journal("gate " + m_release_step +
+                                          " release failed twice (" + err +
+                                          ") - FC backstop applies"));
+        cmds.push_back(SvCommand::error("gate " + m_release_step +
+                                        " release failed: " + err));
         return cmds;
     }
 
@@ -441,7 +522,24 @@ std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
               " never reached seq " + std::to_string(seq), cmds);
     }
 
-    // gate/branch timers (on_timeout:else) land in P2-06
+    // P2-06: retry a failed gate release once, 1 s later. Stays pending
+    // while PAUSED - the engine never issues a release while paused.
+    if (m_engine == SvEngineState::RUNNING &&
+        m_release_retry_at_ms >= 0 && now_ms >= m_release_retry_at_ms)
+    {
+        m_release_retry_at_ms = -1;
+        SvCommand go;
+        go.kind = SvCmdKind::NAV_GOTO;
+        go.nav_id = nextNavId();
+        go.seq = m_release_seq;
+        go.auto_mode = true;
+        m_pending_nav_id = go.nav_id;
+        m_release_nav_id = go.nav_id;
+        cmds.push_back(go);
+        cmds.push_back(SvCommand::journal("retrying gate " + m_release_step +
+                                          " release to seq " +
+                                          std::to_string(m_release_seq)));
+    }
     return cmds;
 }
 
@@ -509,37 +607,195 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
 }
 
 
-void CSupervisorCore::evaluateGates (const int64_t now_ms, std::vector<SvCommand>& cmds)
+SvHoldDecision de::mission_supervisor::svDecideHold (const SvRow& row, const int cur_seq, const bool event_latched)
+{
+    SvHoldDecision d;
+    if (row.seq != cur_seq) return d;          // only while CURRENT == S
+    if (!event_latched) return d;
+
+    if (row.kind == "gate.hold")
+    {
+        const int release = (int) row.extraInt("release", -1);
+        if (release < 1) return d;
+        d.kind = SvHoldDecision::Kind::RELEASE;
+        d.seq = release;
+        return d;
+    }
+
+    if (row.kind == "branch.hold")
+    {
+        const int then_seq = (int) row.extraInt("then_seq", -1);
+        const std::string then = row.extraString("then");
+        if (then_seq < 1 || then.empty()) return d;
+        d.kind = SvHoldDecision::Kind::BRANCH;
+        d.seq = then_seq;
+        d.mission = then;
+        return d;
+    }
+    return d;
+}
+
+
+static bool svIsHoldKind (const std::string& kind)
+{
+    return kind == "gate.hold" || kind == "branch.hold";
+}
+
+static bool svIsContingencyKind (const std::string& kind)
+{
+    return kind == "gate.contingency" || kind == "branch.contingency";
+}
+
+
+void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand>& cmds)
 {
     (void) now_ms;
-    // P2-06: release the current gate/branch hold when its event is latched
-    const SvRow* row = m_pkg.rowBySeq(m_current_seq);
-    if (row == nullptr) return;
-    if ((row->kind != "gate.hold" && row->kind != "branch.hold")) return;
+    if (m_engine != SvEngineState::RUNNING) return;   // PAUSED never releases
+    if (m_mission_state != SvMissionState::ACTIVE) return;
 
-    const std::string ev = row->kind == "gate.hold"
+    const SvRow* row = m_pkg.rowBySeq(m_current_seq);
+    if (row == nullptr || !svIsHoldKind(row->kind)) return;
+    if (row->mission != m_active_mission) return;
+    if (m_hold_acted.find(row->seq) != m_hold_acted.end()) return;
+
+    const std::string ev = (row->kind == "gate.hold")
                          ? row->extraString("event")
                          : row->extraString("if_event");
-    if (!ev.empty() && isLatched(ev))
-        cmds.push_back(SvCommand::journal("gate " + row->step + " at seq " +
-                                          std::to_string(m_current_seq) +
-                                          " release not implemented (P2-06)"));
+    const SvHoldDecision d = svDecideHold(*row, m_current_seq, isLatched(ev));
+    if (d.kind == SvHoldDecision::Kind::NONE) return;
+
+    m_hold_acted.insert(row->seq);
+    m_hold_since_ms = -1;            // no longer "waiting" for the event
+
+    if (d.kind == SvHoldDecision::Kind::RELEASE)
+    {
+        SvCommand go;
+        go.kind = SvCmdKind::NAV_GOTO;
+        go.nav_id = nextNavId();
+        go.seq = d.seq;
+        go.auto_mode = true;
+        m_pending_nav_id = go.nav_id;
+        m_release_nav_id = go.nav_id;
+        m_release_seq = d.seq;
+        m_release_step = row->step;
+        m_release_retry_at_ms = -1;
+        m_release_retried = false;
+        cmds.push_back(go);
+        cmds.push_back(SvCommand::journal("gate " + row->step +
+                                          " released by " + ev));
+        cmds.push_back(SvCommand::status());
+        return;
+    }
+
+    // BRANCH: replaces the active mission (no preemption stack push)
+    cmds.push_back(SvCommand::journal("branch " + row->step + " -> mission " +
+                                      d.mission + " (" + ev + ")"));
+    activateMissionById(d.mission, "branch", now_ms, cmds);
+}
+
+
+void CSupervisorCore::onHoldDeparted (const SvRow& row, const int new_seq,
+                                      const int64_t now_ms, std::vector<SvCommand>& cmds)
+{
+    // A release/branch we commanded is expected to move the FC off the
+    // hold row - the timeout/contingency checks below apply only when the
+    // hold ended on its own.
+    if (m_hold_acted.find(row.seq) != m_hold_acted.end()) return;
+
+    m_hold_since_ms = -1;
+    const std::string on_timeout = row.extraString("on_timeout");
+    const SvRow* arrived = m_pkg.rowBySeq(new_seq);
+
+    if (row.kind == "gate.hold")
+    {
+        if (arrived != nullptr && svIsContingencyKind(arrived->kind))
+        {
+            m_last_error.clear();
+            cmds.push_back(SvCommand::journal("gate " + row.step +
+                                              " timed out -> " + on_timeout));
+            m_mission_state = SvMissionState::CONTINGENCY;
+            cmds.push_back(SvCommand::status());
+            return;
+        }
+        if (new_seq == (int) row.extraInt("release", -1) ||
+            on_timeout == "continue")
+        {
+            cmds.push_back(SvCommand::journal("gate " + row.step +
+                                              " passed (timeout/continue)"));
+            return;
+        }
+        cmds.push_back(SvCommand::journal("gate " + row.step +
+                                          " left hold to seq " +
+                                          std::to_string(new_seq)));
+        return;
+    }
+
+    // branch.hold
+    if (on_timeout == "else")
+    {
+        const std::string els = row.extraString("else");
+        const int else_seq = (int) row.extraInt("else_seq", -1);
+        if (els.empty() || els == "standby" || else_seq == row.seq + 1)
+        {
+            // FC fell through to the mission's own end.hold - the normal
+            // end-of-mission path completes it.
+            return;
+        }
+        cmds.push_back(SvCommand::journal("branch " + row.step +
+                                          " timed out - else -> mission " + els));
+        activateMissionById(els, "branch-else", now_ms, cmds);
+        return;
+    }
+    if (arrived != nullptr && svIsContingencyKind(arrived->kind))
+    {
+        cmds.push_back(SvCommand::journal("branch " + row.step +
+                                          " timed out -> " + on_timeout));
+        m_mission_state = SvMissionState::CONTINGENCY;
+        cmds.push_back(SvCommand::status());
+        return;
+    }
+    cmds.push_back(SvCommand::journal("branch " + row.step +
+                                      " left hold to seq " +
+                                      std::to_string(new_seq)));
+}
+
+
+void CSupervisorCore::activateMissionById (const std::string& mission_id,
+                                           const char* reason,
+                                           const int64_t now_ms,
+                                           std::vector<SvCommand>& cmds)
+{
+    const auto it = m_pkg.missions.find(mission_id);
+    if (it == m_pkg.missions.end())
+    {
+        cmds.push_back(SvCommand::journal("branch target mission '" +
+                                          mission_id + "' not in package"));
+        return;
+    }
+    beginActivation(it->second, now_ms, cmds, reason);
 }
 
 
 void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t now_ms,
-                                       std::vector<SvCommand>& cmds)
+                                       std::vector<SvCommand>& cmds,
+                                       const char* reason)
 {
     m_active_mission = mission.id;
     m_mission_state = SvMissionState::ACTIVATING;
     ++m_activation_no;
 
-    // a fresh activation re-arms the anchored rows (exactly once per
-    // activation, not once per run)
+    // a fresh activation re-arms the anchored rows and hold rows (exactly
+    // once per activation, not once per run)
     m_fired_rows.clear();
+    m_hold_acted.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
 
     cmds.push_back(SvCommand::journal("activating mission " + mission.id +
-                                      " (activation " + std::to_string(m_activation_no) + ")"));
+                                      " (activation " + std::to_string(m_activation_no) +
+                                      (reason != nullptr ? std::string(", ") + reason : "") +
+                                      ")"));
 
     if (!mission.hasSegment())
     {
@@ -600,6 +856,22 @@ std::string CSupervisorCore::makeActionId (const int row_index) const
 bool CSupervisorCore::isLatched (const std::string& name) const
 {
     return m_latched.find(name) != m_latched.end();
+}
+
+
+Json_de CSupervisorCore::waitStatus (const int64_t now_ms) const
+{
+    if (m_hold_since_ms < 0) return Json_de();
+    const SvRow* row = m_pkg.rowBySeq(m_current_seq);
+    if (row == nullptr || !svIsHoldKind(row->kind)) return Json_de();
+    if (m_hold_acted.find(row->seq) != m_hold_acted.end()) return Json_de();
+
+    Json_de j;
+    j["step"] = row->step;
+    j["event"] = (row->kind == "gate.hold") ? row->extraString("event")
+                                          : row->extraString("if_event");
+    j["since"] = (now_ms - m_hold_since_ms) / 1000;
+    return j;
 }
 
 

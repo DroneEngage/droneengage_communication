@@ -1753,6 +1753,16 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
     #endif
     #endif
 
+    // TASK-P2-04: NAV_ADAPTER_ACTION/STATUS (6540/6541) are intermodule-only.
+    // A server-sourced copy (no sender module key) must never reach a
+    // subscribed module - a GCS cannot drive the nav adapter or inject status.
+    if (sender_module_key.empty()
+        && ((message_type == TYPE_AndruavMessage_NAV_ADAPTER_ACTION)
+            || (message_type == TYPE_AndruavMessage_NAV_ADAPTER_STATUS)))
+    {
+        return;
+    }
+
     // Defense-in-depth: a view-mode sender (bit 29 AND no category/action
     // bits) may only send ID messages.  fn_checkMessagePermission already
     // enforces this at the comm-server gate, but if a message somehow

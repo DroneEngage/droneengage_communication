@@ -9,9 +9,10 @@ file(GLOB notification_module "./notification_module/*.cpp")
 file(GLOB folder_uavos "./de_broker/*.cpp")
 file(GLOB folder_uavos_common "./de_broker/common/*.cpp")
 file(GLOB folder_general_mission_planner "./de_general_mission_planner/*.cpp")
+file(GLOB folder_mission_supervisor "./de_mission_supervisor/*.cpp")
 
 set(files ${folder_src} ${folder_common} ${folder_helpers} ${folder_de_common}
-${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner})
+${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner} ${folder_mission_supervisor})
 
 
 add_executable( OUTPUT_BINARY ${files})

@@ -17,3 +17,7 @@ local/
 wiki/local_wiki
 .version
 .code-workspace
+
+# standalone test build outputs
+src/test/test_sv_core
+src/test/*.o

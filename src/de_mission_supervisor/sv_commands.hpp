@@ -1,0 +1,80 @@
+#ifndef SV_COMMANDS_H_
+#define SV_COMMANDS_H_
+
+/**
+ * @file sv_commands.hpp
+ * @brief commands returned by CSupervisorCore inputs (P2-02).
+ *
+ * The core never executes anything: every input method returns a
+ * vector<SvCommand> and the IO layer (P2-03/05+) executes them - nav
+ * commands become NAV_ADAPTER_ACTION intermodule messages (PROTOCOL.md),
+ * DispatchAction runs the legacy action bridge (D8), EmitEvent goes out
+ * as Sync_EventFire (D9), Journal/Status/Error are self-explanatory.
+ */
+
+#include <string>
+#include <vector>
+
+#include "sv_types.hpp"
+
+namespace de
+{
+namespace mission_supervisor
+{
+
+enum class SvCmdKind
+{
+    NAV_LOAD,           // upload fc_items (whole package segment table)
+    NAV_GOTO,           // jump to seq; auto_mode=true also asks for AUTO
+    NAV_HOLD,           // hold at current position
+    NAV_UPLOAD_START,   // P2-08: upload items then start at start_seq
+    NAV_GUIDED,         // P2-09: guided goto/orbit, params in payload
+    NAV_UNLOAD,         // drop the v2 package from the nav adapter (to v1)
+    DISPATCH_ACTION,    // run manifest "action" row via the legacy bridge
+    EMIT_EVENT,         // Sync_EventFire with package scope + nonce
+    JOURNAL,            // append text to the run journal
+    STATUS,             // emit a supervisor status report (1087)
+    ERROR_CMD           // report text to the GCS (Error message)
+};
+
+struct SvCommand
+{
+    SvCmdKind kind = SvCmdKind::JOURNAL;
+
+    int         nav_id = 0;                 // NAV_* correlation id
+    int         seq = -1;                   // NAV_GOTO target seq
+    bool        auto_mode = false;          // NAV_GOTO: also request AUTO
+    std::vector<SvFcItem> items;            // NAV_LOAD / NAV_UPLOAD_START
+    std::string hash;                       // NAV_LOAD package hash
+    int         start_seq = 1;              // NAV_UPLOAD_START
+
+    int         row_index = -1;             // DISPATCH_ACTION manifest row
+    std::string action_id;                  // DISPATCH_ACTION idempotency id
+
+    std::string name;                       // EMIT_EVENT event name
+    Json_de     payload;                    // EMIT_EVENT / NAV_GUIDED params
+    std::string nonce;                      // EMIT_EVENT dedupe nonce
+
+    std::string text;                       // JOURNAL / ERROR_CMD text
+
+
+    static SvCommand journal (const std::string& text)
+    {
+        SvCommand c; c.kind = SvCmdKind::JOURNAL; c.text = text; return c;
+    }
+
+    static SvCommand status ()
+    {
+        SvCommand c; c.kind = SvCmdKind::STATUS; return c;
+    }
+
+    static SvCommand error (const std::string& text)
+    {
+        SvCommand c; c.kind = SvCmdKind::ERROR_CMD; c.text = text; return c;
+    }
+};
+
+}
+}
+
+#endif

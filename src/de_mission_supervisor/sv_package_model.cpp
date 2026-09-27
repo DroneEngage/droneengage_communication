@@ -1,0 +1,275 @@
+/**
+ * @file sv_package_model.cpp
+ * @brief Json_de -> SvPackage loader (de.package/2). Pure - no IO.
+ *
+ * Throws std::invalid_argument with a path-like message on a bad shape;
+ * P2-03 turns that into an error report to the GCS.
+ */
+
+#include <stdexcept>
+#include <algorithm>
+
+#include "sv_types.hpp"
+#include "sv_package_model.hpp"
+
+using namespace de::mission_supervisor;
+
+
+namespace
+{
+
+void fail (const std::string& path, const std::string& what)
+{
+    throw std::invalid_argument(path + ": " + what);
+}
+
+std::string reqString (const Json_de& j, const char* path, const char* key)
+{
+    if (!j.contains(key) || !j[key].is_string())
+        fail(path, std::string("missing string '") + key + "'");
+    return j[key].get<std::string>();
+}
+
+int reqInt (const Json_de& j, const char* path, const char* key)
+{
+    if (!j.contains(key) || !j[key].is_number_integer())
+        fail(path, std::string("missing integer '") + key + "'");
+    return j[key].get<int>();
+}
+
+int optInt (const Json_de& j, const char* key, const int dflt)
+{
+    if (!j.contains(key) || !j[key].is_number_integer()) return dflt;
+    return j[key].get<int>();
+}
+
+} // namespace
+
+
+void SvPackage::buildIndexes()
+{
+    m_row_by_seq.clear();
+    m_anchored_start.clear();
+    m_anchored_reached.clear();
+    m_segments.clear();
+
+    for (int i = 0; i < (int) rows.size(); ++i)
+    {
+        const SvRow& r = rows[i];
+        if (r.seq >= 1)
+            m_row_by_seq[r.seq].push_back(i);
+        else if (r.at_seq >= 1)
+        {
+            if (r.on == "reached")
+                m_anchored_reached[r.at_seq].push_back(i);
+            else
+                m_anchored_start[r.at_seq].push_back(i);
+        }
+    }
+
+    // keep segment order stable: missions is a std::map (sorted by id),
+    // segments never overlap, so order is irrelevant for lookup anyway
+    for (auto& kv : missions)
+        if (kv.second.hasSegment())
+            m_segments.push_back(&kv.second);
+}
+
+const SvRow* SvPackage::rowBySeq (const int seq) const
+{
+    const auto it = m_row_by_seq.find(seq);
+    if (it == m_row_by_seq.end() || it->second.empty()) return nullptr;
+    return &rows[it->second.front()];
+}
+
+std::vector<int> SvPackage::rowsAnchoredAt (const int seq, const std::string& on) const
+{
+    const auto& m = (on == "reached") ? m_anchored_reached : m_anchored_start;
+    const auto it = m.find(seq);
+    if (it == m.end()) return {};
+    return it->second;
+}
+
+const SvMission* SvPackage::missionOfSeq (const int seq) const
+{
+    for (const SvMission* m : m_segments)
+        if (seq >= m->seg_start && seq <= m->seg_end) return m;
+    return nullptr;
+}
+
+const SvRow* SvPackage::rowAt (const int index) const
+{
+    if (index < 0 || index >= (int) rows.size()) return nullptr;
+    return &rows[index];
+}
+
+
+// --------------------------------------------------------------------
+
+static SvTrigger parseTrigger (const Json_de& j, const std::string& path)
+{
+    SvTrigger t;
+    const std::string type = reqString(j, path.c_str(), "type");
+    if (type == "op.start")
+        t.type = SvTriggerType::OP_START;
+    else if (type == "manual")
+        t.type = SvTriggerType::MANUAL;
+    else if (type == "event")
+    {
+        t.type = SvTriggerType::EVENT;
+        t.event = reqString(j, path.c_str(), "event");
+    }
+    else
+        fail(path, "unknown trigger type '" + type + "'");
+    return t;
+}
+
+static SvFcItem parseFcItem (const Json_de& j, const std::string& path)
+{
+    SvFcItem it;
+    it.c  = reqInt(j, path.c_str(), "c");
+    it.ft = reqInt(j, path.c_str(), "ft");
+    if (!j.contains("mv") || !j["mv"].is_array() || j["mv"].size() != 7)
+        fail(path, "'mv' must be an array of 7 numbers");
+    for (int i = 0; i < 7; ++i)
+    {
+        if (!j["mv"][i].is_number()) fail(path, "'mv' must be an array of 7 numbers");
+        it.mv[i] = j["mv"][i].get<double>();
+    }
+    return it;
+}
+
+static SvRow parseRow (const Json_de& j, const int index)
+{
+    const std::string path = "manifest[" + std::to_string(index) + "]";
+    SvRow r;
+    const bool has_seq   = j.contains("seq");
+    const bool has_atseq = j.contains("at_seq");
+    if (has_seq == has_atseq)
+        fail(path, "exactly one of 'seq' / 'at_seq' is required");
+    if (has_seq)
+    {
+        r.seq = reqInt(j, path.c_str(), "seq");
+        if (r.seq < 1) fail(path, "'seq' must be >= 1");
+    }
+    else
+    {
+        r.at_seq = reqInt(j, path.c_str(), "at_seq");
+        if (r.at_seq < 1) fail(path, "'at_seq' must be >= 1");
+        r.on = reqString(j, path.c_str(), "on");
+        if (r.on != "start" && r.on != "reached")
+            fail(path, "'on' must be 'start' or 'reached'");
+    }
+    r.mission = reqString(j, path.c_str(), "mission");
+    r.step    = reqString(j, path.c_str(), "step");
+    r.kind    = reqString(j, path.c_str(), "kind");
+    r.extra   = j;
+    return r;
+}
+
+static SvMission parseMission (const Json_de& j, const std::string& id)
+{
+    const std::string path = "missions." + id;
+    SvMission m;
+    m.id = id;
+    if (!j.contains("trigger") || !j["trigger"].is_object())
+        fail(path, "missing object 'trigger'");
+    m.trigger = parseTrigger(j["trigger"], path + ".trigger");
+    m.priority = optInt(j, "priority", 0);
+    if (j.contains("segment") && j["segment"].is_object())
+    {
+        const Json_de& s = j["segment"];
+        m.seg_start = reqInt(s, (path + ".segment").c_str(), "start");
+        m.seg_end   = reqInt(s, (path + ".segment").c_str(), "end");
+        if (m.seg_start < 1 || m.seg_end < m.seg_start)
+            fail(path + ".segment", "bad range");
+    }
+    m.end_state = reqString(j, path.c_str(), "end_state");
+    if (m.end_state != "hold" && m.end_state != "rtl" && m.end_state != "land")
+        fail(path, "unknown end_state '" + m.end_state + "'");
+    if (j.contains("end_backstop") && j["end_backstop"].is_object())
+    {
+        const Json_de& b = j["end_backstop"];
+        m.backstop_timeout = optInt(b, "timeout", 300);
+        if (b.contains("then") && b["then"].is_string())
+            m.backstop_then = b["then"].get<std::string>();
+        if (m.backstop_then != "rtl" && m.backstop_then != "land")
+            fail(path + ".end_backstop", "unknown then '" + m.backstop_then + "'");
+    }
+    return m;
+}
+
+
+SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
+{
+    if (!j.is_object()) fail("$", "package must be an object");
+
+    const std::string schema = reqString(j, "$", "schema");
+    if (schema != "de.package/2")
+        fail("$.schema", "expected 'de.package/2', got '" + schema + "'");
+
+    SvPackage pkg;
+    pkg.op   = reqString(j, "$", "op");
+    pkg.role = reqString(j, "$", "role");
+    if (j.contains("hash") && j["hash"].is_string())
+        pkg.hash = j["hash"].get<std::string>();
+
+    if (!j.contains("vehicle") || !j["vehicle"].is_object())
+        fail("$.vehicle", "missing object 'vehicle'");
+    pkg.vehicle_type = reqString(j["vehicle"], "$.vehicle", "type");
+
+    if (j.contains("requires") && j["requires"].is_array())
+        for (const Json_de& r : j["requires"])
+            if (r.is_string()) pkg.required_caps.push_back(r.get<std::string>());
+
+    if (!j.contains("fc_items") || !j["fc_items"].is_array())
+        fail("$.fc_items", "missing array 'fc_items'");
+    int i = 0;
+    for (const Json_de& it : j["fc_items"])
+        pkg.fc_items.push_back(parseFcItem(it, "fc_items[" + std::to_string(i++) + "]"));
+
+    if (!j.contains("missions") || !j["missions"].is_object())
+        fail("$.missions", "missing object 'missions'");
+    for (auto it = j["missions"].begin(); it != j["missions"].end(); ++it)
+    {
+        if (!it.value().is_object()) fail("missions." + it.key(), "mission must be an object");
+        pkg.missions[it.key()] = parseMission(it.value(), it.key());
+    }
+
+    if (!j.contains("manifest") || !j["manifest"].is_array())
+        fail("$.manifest", "missing array 'manifest'");
+    i = 0;
+    for (const Json_de& r : j["manifest"])
+        pkg.rows.push_back(parseRow(r, i++));
+
+    // every row mission must exist; every seq must be inside fc_items
+    const int fc_count = (int) pkg.fc_items.size();
+    for (const SvRow& r : pkg.rows)
+    {
+        if (pkg.missions.find(r.mission) == pkg.missions.end())
+            fail("manifest", "row references unknown mission '" + r.mission + "'");
+        if (r.seq > fc_count || r.at_seq > fc_count)
+            fail("manifest", "row seq " + std::to_string(std::max(r.seq, r.at_seq))
+                 + " outside fc_items (" + std::to_string(fc_count) + ")");
+    }
+
+    // segment ranges must not overlap and must stay inside fc_items
+    for (const auto& kv : pkg.missions)
+    {
+        const SvMission& m = kv.second;
+        if (!m.hasSegment()) continue;
+        if (m.seg_end > fc_count)
+            fail("missions." + m.id + ".segment", "end beyond fc_items");
+        for (const auto& kv2 : pkg.missions)
+        {
+            if (kv2.first == kv.first || !kv2.second.hasSegment()) continue;
+            if (m.seg_start <= kv2.second.seg_end && kv2.second.seg_start <= m.seg_end)
+                fail("missions", "segments of '" + m.id + "' and '" + kv2.first + "' overlap");
+        }
+    }
+
+    pkg.events   = (j.contains("events")   && j["events"].is_object())   ? j["events"]   : Json_de::object();
+    pkg.handlers = (j.contains("handlers") && j["handlers"].is_object()) ? j["handlers"] : Json_de::object();
+
+    pkg.buildIndexes();
+    return pkg;
+}

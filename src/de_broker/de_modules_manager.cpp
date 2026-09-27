@@ -1847,12 +1847,12 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
 */
 void de::comm::CUavosModulesManager::forwardCommandsToModules(const int& message_type, const Json_de&  message)
 {
-    Json_de json_msg  = CAndruavMessage::getInstance().generateJSONMessage(CMD_COMM_INDIVIDUAL, std::string(""), std::string(""), TYPE_AndruavMessage_GPIO_ACTION, message);
+    Json_de json_msg  = CAndruavMessage::getInstance().generateJSONMessage(CMD_COMM_INDIVIDUAL, std::string(""), std::string(""), message_type, message);
         
     std::string cmd = json_msg.dump();
     std::cout << "cmd:" << cmd.c_str() << " ::: len:" << cmd.length() << std::endl;
 
-    de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(std::string(""), TYPE_AndruavMessage_GPIO_ACTION, cmd.c_str(), cmd.length(), std::string(""));
+    de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(std::string(""), message_type, cmd.c_str(), cmd.length(), std::string(""));
 }
 
 

@@ -21,6 +21,7 @@
  */
 
 #include <cstdint>
+#include <deque>
 #include <set>
 #include <string>
 #include <vector>
@@ -49,6 +50,17 @@ struct SvHoldDecision
 };
 
 SvHoldDecision svDecideHold (const SvRow& row, int cur_seq, bool event_latched);
+
+/**
+ * @brief P2-07 resume point for a preempted mission whose FC was on
+ *  cur_seq: NAV rows resume at themselves (re-fly the leg), *.hold rows
+ *  resume at the nearest NAV item before cur_seq (the approach position),
+ *  nav.guided_flag resumes at the nav.guided item before it, DO rows
+ *  resume at the nearest NAV before cur_seq. Returns < 1 when the row is
+ *  a contingency/guard row - the mission was already ending and must
+ *  never be resumed.
+ */
+int svResumeTarget (const SvPackage& pkg, int cur_seq);
 
 
 class CSupervisorCore
@@ -131,8 +143,26 @@ class CSupervisorCore
 
     protected:
 
+        /// P2-07: resolve and apply a trigger event (activate / preempt /
+        /// suppress / pend while ACTIVATING)
         void evaluateTriggers (const std::string& event, const int64_t now_ms,
                                std::vector<SvCommand>& cmds);
+        /// highest-priority event-triggered mission matching `event`,
+        /// excluding the active mission and missions on the stack
+        const SvMission* bestTriggerCandidate (const std::string& event) const;
+        /// apply the trigger/preemption rules to a resolved candidate
+        void maybeActivate (const SvMission& cand, const std::string& cause,
+                            const bool manual, const int64_t now_ms,
+                            std::vector<SvCommand>& cmds);
+        /// the active mission ended (end.hold / branch else standby):
+        /// pop the stack and resume, or go idle when it is empty
+        void completeActiveMission (const int64_t now_ms,
+                                    std::vector<SvCommand>& cmds);
+        /// the active mission ended in a contingency (rtl/land): the
+        /// vehicle is going home - the whole stack is dropped (P2-07)
+        void clearStackForContingency (const std::string& what,
+                                       std::vector<SvCommand>& cmds);
+        bool missionOnStack (const std::string& mission_id) const;
         /// P2-06: if current sits on a not-yet-acted hold row and its event
         /// is latched, release (gate) or branch-then (branch)
         void evaluateHolds (const int64_t now_ms, std::vector<SvCommand>& cmds);
@@ -163,7 +193,9 @@ class CSupervisorCore
         std::string     m_active_mission;
 
         std::string     m_run_id;
-        int             m_activation_no = 0;    // increments per activation
+        int             m_activation_no = 0;    // activation of the ACTIVE
+                                                // mission (restored on resume)
+        int             m_activation_serial = 0; // monotonic - new activations
         int             m_nav_counter = 0;      // NAV_ADAPTER_ACTION ids
         int             m_pending_nav_id = -1;
         int             m_emit_counter = 0;
@@ -198,6 +230,21 @@ class CSupervisorCore
 
         std::set<std::string> m_latched;        // D5: latched for the run
         std::vector<SvFrame>  m_stack;          // preemption stack
+
+        // P2-07: one-slot pending trigger while a mission is ACTIVATING
+        // (evaluated after the nav result); a second event during the wait
+        // replaces it only when its candidate has higher priority.
+        bool            m_pend_valid = false;
+        bool            m_pend_manual = false;  // key is a mission id, not event
+        std::string     m_pend_key;
+        std::string     m_pend_mission;
+        int             m_pend_prio = 0;
+        int             m_pend_seg = 0;
+
+        // P2-07: trigger events latched while PAUSED are replayed FIFO on
+        // resume (max SV_PAUSED_QUEUE_MAX)
+        std::deque<std::string> m_paused_events;
+
         std::string     m_last_error;
 };
 

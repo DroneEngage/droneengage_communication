@@ -159,12 +159,24 @@ struct SvMission
 struct SvFrame
 {
     std::string mission;
-    int resume_seq = -1;            // NAV item to resume on (never a *.hold)
+    int resume_seq = -1;            // NAV item to resume on (never a *.hold);
+                                    // < 1 = the mission was already ending
+                                    // (ended_kind) and is never resumed
     int activation_no = 0;
+    // activation-scoped state restored on resume so anchored rows and
+    // decided holds do not fire twice for the same activation
+    std::set<int> fired_rows;
+    std::set<int> hold_acted;
+    int last_reached_seq = -1;      // reached-dedup is activation scoped
+    std::string ended_kind;         // manifest kind of the seq at preemption
+                                    // when resume_seq < 1
 };
 
 // max preemption depth; exceeding it is a FAULT
 constexpr int SV_STACK_MAX = 8;
+
+// max trigger events queued while PAUSED (P2-07)
+constexpr size_t SV_PAUSED_QUEUE_MAX = 16;
 
 // P2-05: max wait for an activation (nav result + current==segment.start)
 constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;

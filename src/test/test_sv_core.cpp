@@ -1078,6 +1078,632 @@ bool test_p205_disarm_completes_run ()
 }
 
 
+// ------------------------------------------------------------------ P2-07
+
+// P2-07 package: main [1,10] op.start prio 10 with a gate (hold at 5, a DO
+// row set.speed at 4 between approach 3 and the hold), an on:start action at
+// seq 2 and an end block; event missions hi [11,15] prio 20 (ev.hi),
+// mid [16,20] prio 15 (ev.mid), midb [21,25] prio 15 (ev.mid - tie-break),
+// lo [26,30] prio 5 (ev.lo) and a manual-only mission man [31,35] prio 30.
+static const char* TEST_PACKAGE_P207 = R"json(
+{
+  "schema": "de.package/2",
+  "op": "test_p207",
+  "role": "solo",
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "fc_items": [
+    { "c": 22,  "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,30.2,31.2,50] },
+    { "c": 178, "ft": 3, "mv": [2,0,0,0,0,0,0] },
+    { "c": 19,  "ft": 3, "mv": [30,0,0,0,30.3,31.3,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,30.4,31.4,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,30.4,31.4,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,30.4,31.4,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,40.1,41.1,50] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,40.1,41.1,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,40.1,41.1,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,40.1,41.1,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,50.1,51.1,50] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,50.1,51.1,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,50.1,51.1,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,50.1,51.1,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,55.1,56.1,50] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,55.1,56.1,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,55.1,56.1,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,55.1,56.1,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,60.1,61.1,50] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,60.1,61.1,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,60.1,61.1,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,60.1,61.1,50] },
+    { "c": 16,  "ft": 3, "mv": [0,5,0,0,70.1,71.1,50] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,70.1,71.1,50] },
+    { "c": 19,  "ft": 3, "mv": [300,0,0,0,70.1,71.1,50] },
+    { "c": 20,  "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17,  "ft": 3, "mv": [0,0,0,0,70.1,71.1,50] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": { "type": "op.start" },
+      "priority": 10,
+      "segment": { "start": 1, "end": 10 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "hi": {
+      "trigger": { "type": "event", "event": "ev.hi" },
+      "priority": 20,
+      "segment": { "start": 11, "end": 15 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "mid": {
+      "trigger": { "type": "event", "event": "ev.mid" },
+      "priority": 15,
+      "segment": { "start": 16, "end": 20 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "midb": {
+      "trigger": { "type": "event", "event": "ev.mid" },
+      "priority": 15,
+      "segment": { "start": 21, "end": 25 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "lo": {
+      "trigger": { "type": "event", "event": "ev.lo" },
+      "priority": 5,
+      "segment": { "start": 26, "end": 30 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    },
+    "man": {
+      "trigger": { "type": "manual" },
+      "priority": 30,
+      "segment": { "start": 31, "end": 35 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "t",  "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "main", "step": "w1", "kind": "nav.wp" },
+    { "at_seq": 2, "on": "start",   "mission": "main", "step": "w1",
+      "kind": "action", "do": "camera.capture" },
+    { "at_seq": 2, "on": "reached", "mission": "main", "step": "w1",
+      "kind": "emit", "event": "go.mark" },
+    { "seq": 3, "mission": "main", "step": "ga", "kind": "gate.approach" },
+    { "seq": 4, "mission": "main", "step": "ss", "kind": "set.speed" },
+    { "seq": 5, "mission": "main", "step": "g",  "kind": "gate.hold",
+      "event": "drop.ready", "timeout": 30, "on_timeout": "rtl", "release": 7 },
+    { "seq": 6, "mission": "main", "step": "g",   "kind": "gate.contingency" },
+    { "seq": 7, "mission": "main", "step": "w2",  "kind": "nav.wp" },
+    { "seq": 8, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 9, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 10, "mission": "main", "step": "end", "kind": "end.guard" },
+    { "seq": 11, "mission": "hi", "step": "w",   "kind": "nav.wp" },
+    { "seq": 12, "mission": "hi", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 13, "mission": "hi", "step": "end", "kind": "end.hold" },
+    { "seq": 14, "mission": "hi", "step": "end", "kind": "end.contingency" },
+    { "seq": 15, "mission": "hi", "step": "end", "kind": "end.guard" },
+    { "seq": 16, "mission": "mid", "step": "w",   "kind": "nav.wp" },
+    { "seq": 17, "mission": "mid", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 18, "mission": "mid", "step": "end", "kind": "end.hold" },
+    { "seq": 19, "mission": "mid", "step": "end", "kind": "end.contingency" },
+    { "seq": 20, "mission": "mid", "step": "end", "kind": "end.guard" },
+    { "seq": 21, "mission": "midb", "step": "w",   "kind": "nav.wp" },
+    { "seq": 22, "mission": "midb", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 23, "mission": "midb", "step": "end", "kind": "end.hold" },
+    { "seq": 24, "mission": "midb", "step": "end", "kind": "end.contingency" },
+    { "seq": 25, "mission": "midb", "step": "end", "kind": "end.guard" },
+    { "seq": 26, "mission": "lo", "step": "w",   "kind": "nav.wp" },
+    { "seq": 27, "mission": "lo", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 28, "mission": "lo", "step": "end", "kind": "end.hold" },
+    { "seq": 29, "mission": "lo", "step": "end", "kind": "end.contingency" },
+    { "seq": 30, "mission": "lo", "step": "end", "kind": "end.guard" },
+    { "seq": 31, "mission": "man", "step": "w",   "kind": "nav.wp" },
+    { "seq": 32, "mission": "man", "step": "lo",  "kind": "nav.loiter" },
+    { "seq": 33, "mission": "man", "step": "end", "kind": "end.hold" },
+    { "seq": 34, "mission": "man", "step": "end", "kind": "end.contingency" },
+    { "seq": 35, "mission": "man", "step": "end", "kind": "end.guard" }
+  ],
+  "events": { "drop.ready": {}, "go.mark": {}, "ev.hi": {}, "ev.mid": {}, "ev.lo": {} },
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static int startP207RunAndGetNavId (CSupervisorCore& sv)
+{
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    return nav_id;
+}
+
+// ack whatever activation goto is pending in cmds and report current==seq
+static void confirmGoto (CSupervisorCore& sv, const std::vector<SvCommand>& cmds,
+                         const int seq, const int64_t now_ms)
+{
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO)
+            sv.onNavResult(c.nav_id, true, "", now_ms);
+    sv.onFcCurrent(seq, now_ms + 1);
+}
+
+
+bool test_p207_resume_target ()
+{
+    std::cout << "Testing: svResumeTarget row table..." << std::endl;
+
+    const SvPackage pkg = svPackageFromJson(Json::parse(TEST_PACKAGE_P207));
+
+    // plain NAV rows resume at themselves (re-fly the leg)
+    ASSERT_EQ(svResumeTarget(pkg, 1), 1);    // nav.takeoff
+    ASSERT_EQ(svResumeTarget(pkg, 2), 2);    // nav.wp
+    ASSERT_EQ(svResumeTarget(pkg, 3), 3);    // gate.approach (NAV)
+    ASSERT_EQ(svResumeTarget(pkg, 7), 7);    // nav.wp
+    ASSERT_EQ(svResumeTarget(pkg, 11), 11);  // nav.wp
+    ASSERT_EQ(svResumeTarget(pkg, 12), 12);  // nav.loiter
+
+    // holds resume at the nearest NAV before them, skipping DO rows:
+    // gate.hold 5 -> approach 3 (set.speed at 4 is skipped)
+    ASSERT_EQ(svResumeTarget(pkg, 5), 3);
+    ASSERT_EQ(svResumeTarget(pkg, 8), 7);    // end.hold -> last NAV
+
+    // DO row between approach and hold -> the approach (warned upstream)
+    ASSERT_EQ(svResumeTarget(pkg, 4), 3);
+
+    // contingency/guard rows mean the mission was already ending
+    ASSERT_EQ(svResumeTarget(pkg, 6), -1);   // gate.contingency
+    ASSERT_EQ(svResumeTarget(pkg, 9), -1);   // end.contingency
+    ASSERT_EQ(svResumeTarget(pkg, 10), -1);  // end.guard
+
+    // no row -> never resumed
+    ASSERT_EQ(svResumeTarget(pkg, -1), -1);
+    ASSERT_EQ(svResumeTarget(pkg, 99), -1);
+
+    // nav.guided_flag resumes at the preceding nav.guided (P2-09 hook)
+    {
+        Json j = Json::parse(TEST_PACKAGE_P207);
+        j["fc_items"].push_back({{"c",16},{"ft",3},{"mv",{0,5,0,0,80.1,81.1,50}}});
+        j["fc_items"].push_back({{"c",16},{"ft",3},{"mv",{0,5,0,0,80.2,81.2,50}}});
+        j["manifest"].push_back({{"seq",36},{"mission","man"},{"step","g"},
+                                 {"kind","nav.guided"}});
+        j["manifest"].push_back({{"seq",37},{"mission","man"},{"step","g"},
+                                 {"kind","nav.guided_flag"}});
+        j["missions"]["man"]["segment"] = {{"start",31},{"end",37}};
+        const SvPackage p2 = svPackageFromJson(j);
+        ASSERT_EQ(svResumeTarget(p2, 37), 36);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_trigger_priority_tiebreak ()
+{
+    std::cout << "Testing: trigger priority, tie-break, suppression..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // lower priority than the active mission -> suppressed
+    std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "trigger ev.lo for lo suppressed (priority 5 <= active 10)"));
+
+    // equal-priority tie between mid [16] and midb [21] -> lower segment wins
+    cmds = sv.onEvent("ev.mid", Json::object(), "", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main resume_seq=2"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 16);   // mid, not midb
+    ASSERT_EQ(sv.activeMissionId(), "mid");
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+    ASSERT_EQ(sv.stack()[0].resume_seq, 2);
+
+    sv.onNavResult(sv.pendingNavId(), true, "", 500);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    // ev.mid again: mid is active, midb ties it -> suppressed
+    cmds = sv.onEvent("ev.mid", Json::object(), "", 600);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "suppressed (priority 15 <= active 15)"));
+
+    // op.start matches main - which sits on the stack -> suppressed
+    cmds = sv.onEvent("op.start", Json::object(), "", 700);
+    ASSERT_TRUE(hasJournalContaining(cmds, "for main suppressed (on preemption stack)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_preempt_resume ()
+{
+    std::cout << "Testing: preempt -> complete -> resume without refiring..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    std::vector<SvCommand> cmds = sv.onFcCurrent(2, 200);
+    ASSERT_EQ(sv.activationNo(), 1);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);   // seq2 action fired
+
+    // hi preempts main at seq 2
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main resume_seq=2"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission hi (activation 2, preempt)"));
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.activationNo(), 2);                 // fresh activation
+    confirmGoto(sv, cmds, 11, 400);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    // hi flies to its end.hold -> completes -> main resumes at seq 2
+    sv.onFcCurrent(12, 500);
+    cmds = sv.onFcCurrent(13, 600);                  // hi end.hold
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi completed"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "resume main at seq 2"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 2);
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_EQ(sv.activationNo(), 1);                 // saved activation restored
+
+    sv.onNavResult(sv.pendingNavId(), true, "", 700);
+    cmds = sv.onFcCurrent(2, 800);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    // the on:start action of seq 2 already fired for activation 1 - no refire
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+
+    // a second trigger preempts again (SITL scenario 3)
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 900);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.activationNo(), 3);                 // new activation of hi
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_stale_report_is_mission_scoped ()
+{
+    std::cout << "Testing: stale reached under the preempting mission is dropped..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);                          // seq2 action fired (act 1)
+
+    // hi preempts while current == 2; the FC's "reached 2" arrives late,
+    // while orbit_here owns the bus - it must NOT fire main's emit row
+    std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 300);
+    confirmGoto(sv, cmds, 11, 400);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+
+    cmds = sv.onFcReached(2, 450);                   // stale report for main
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+
+    // hi completes -> resume main at 2; the re-flown leg fires the emit once
+    sv.onFcCurrent(12, 500);
+    cmds = sv.onFcCurrent(13, 600);
+    ASSERT_TRUE(hasJournalContaining(cmds, "resume main at seq 2"));
+    sv.onNavResult(sv.pendingNavId(), true, "", 700);
+    sv.onFcCurrent(2, 800);
+
+    cmds = sv.onFcReached(2, 900);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::EMIT_EVENT) ASSERT_EQ(c.name, "go.mark");
+    ASSERT_EQ(sv.activationNo(), 1);
+
+    // a second trigger preempts again (SITL scenario 3)
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 900);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.activationNo(), 3);                 // new activation of hi
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_preempt_at_hold_resumes_approach ()
+{
+    std::cout << "Testing: preempt while holding -> resume at approach, hold again..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    sv.onFcCurrent(3, 300);                          // gate.approach
+    sv.onFcCurrent(4, 400);                          // set.speed DO row
+    sv.onFcCurrent(5, 500);                          // gate.hold -> waiting
+    ASSERT_FALSE(sv.waitStatus(600).is_null());
+
+    // preempted on the hold: resume at the approach (3), skipping the DO row
+    std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 600);
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+    ASSERT_EQ(sv.stack()[0].resume_seq, 3);
+    confirmGoto(sv, cmds, 11, 700);
+
+    // hi completes -> resume at 3; the vehicle re-flys approach and holds again
+    sv.onFcCurrent(12, 800);
+    cmds = sv.onFcCurrent(13, 900);
+    ASSERT_TRUE(hasJournalContaining(cmds, "resume main at seq 3"));
+    confirmGoto(sv, cmds, 3, 1000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    sv.onFcCurrent(4, 1100);
+    sv.onFcCurrent(5, 1200);                         // at the hold again
+    ASSERT_FALSE(sv.waitStatus(1300).is_null());     // waits - not released
+
+    // the gate still works after resume
+    cmds = sv.onEvent("drop.ready", Json::object(), "", 1400);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 7);
+    ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_pending_during_activation ()
+{
+    std::cout << "Testing: pending trigger buffer while ACTIVATING..." << std::endl;
+
+    // event during ACTIVATING is buffered and evaluated after the nav result
+    {
+        CSupervisorCore sv;
+        startP207RunAndGetNavId(sv);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+        std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 100);
+        ASSERT_TRUE(hasJournalContaining(cmds, "pending (activation in progress)"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+        // a weaker event loses to the pending one
+        cmds = sv.onEvent("ev.lo", Json::object(), "", 200);
+        ASSERT_TRUE(hasJournalContaining(cmds, "suppressed (pending hi wins)"));
+
+        // the result completes activation; the pending hi (20 > 10) preempts
+        cmds = sv.onNavResult(sv.pendingNavId(), true, "", 300);
+        ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "activating mission hi"));
+        ASSERT_EQ(sv.activeMissionId(), "hi");
+        // preempted before any current report -> resume at the segment start
+        ASSERT_EQ(sv.stack()[0].resume_seq, 1);
+    }
+
+    // a stronger event replaces the pending one
+    {
+        CSupervisorCore sv;
+        startP207RunAndGetNavId(sv);
+        sv.onEvent("ev.lo", Json::object(), "", 100);           // pending lo
+        std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 200);
+        ASSERT_TRUE(hasJournalContaining(cmds, "superseded by hi"));
+
+        cmds = sv.onNavResult(sv.pendingNavId(), true, "", 300);
+        ASSERT_EQ(sv.activeMissionId(), "hi");                  // hi won
+        ASSERT_EQ(sv.stack().size(), 1u);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_contingency_clears_stack ()
+{
+    std::cout << "Testing: preempting mission ends in contingency -> stack cleared..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    const std::vector<SvCommand> pc = sv.onEvent("ev.hi", Json::object(), "", 300);
+    ASSERT_EQ(countKind(pc, SvCmdKind::NAV_GOTO), 1);
+    confirmGoto(sv, pc, 11, 340);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack().size(), 1u);
+
+    // the FC reports hi's end.contingency -> contingency, stack dropped
+    const std::vector<SvCommand> cmds = sv.onFcCurrent(14, 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi ended in end.contingency"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "preemption stack cleared"));
+    ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+    ASSERT_TRUE(sv.stack().empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_stack_overflow ()
+{
+    std::cout << "Testing: 9 nested preemptions -> FAULT..." << std::endl;
+
+    // generated package: main (op.start, p0) + e1..e9 (ev_i, prio i),
+    // each mission a single nav.wp so preemption keeps chaining
+    Json j;
+    j["schema"] = "de.package/2"; j["op"] = "ovf"; j["role"] = "solo";
+    j["vehicle"] = {{"type", "copter"}};
+    j["requires"] = Json::array();
+    j["fc_items"] = Json::array();
+    j["manifest"] = Json::array();
+    j["missions"] = Json::object();
+    j["events"] = Json::object();
+    j["handlers"] = Json::object();
+    j["hash"] = "sha256:0000";
+
+    auto addMission = [&](const std::string& id, const std::string& trig,
+                          const std::string& ev, const int prio, const int seq)
+    {
+        j["fc_items"].push_back({{"c",16},{"ft",3},
+                                 {"mv",{0,5,0,0,10.0+seq,20.0+seq,50}}});
+        j["manifest"].push_back({{"seq",seq},{"mission",id},
+                                 {"step","w"},{"kind","nav.wp"}});
+        Json t = {{"type", trig}};
+        if (!ev.empty()) t["event"] = ev;
+        j["missions"][id] = {{"trigger", t}, {"priority", prio},
+                             {"segment", {{"start",seq},{"end",seq}}},
+                             {"end_state","hold"},
+                             {"end_backstop",{{"timeout",300},{"then","rtl"}}}};
+        if (!ev.empty()) j["events"][ev] = Json::object();
+    };
+    addMission("main", "op.start", "", 0, 1);
+    for (int i = 1; i <= 9; ++i)
+        addMission("e" + std::to_string(i), "event",
+                   "ev" + std::to_string(i), i, i + 1);
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(j));
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    sv.onNavResult(nav_id, true, "", 10);
+    sv.onFcCurrent(1, 20);
+
+    // e1..e8 preempt in turn - the stack holds main + e1..e7 = 8 frames
+    for (int i = 1; i <= 8; ++i)
+    {
+        cmds = sv.onEvent("ev" + std::to_string(i), Json::object(), "", 30 + i);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_EQ(sv.activeMissionId(), "e" + std::to_string(i));
+        sv.onNavResult(sv.pendingNavId(), true, "", 40 + i);
+        sv.onFcCurrent(i + 1, 50 + i);
+        ASSERT_EQ(sv.stack().size(), (size_t) i);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    }
+
+    // the 9th nested preemption exceeds the stack -> FAULT, no FC command
+    cmds = sv.onEvent("ev9", Json::object(), "", 100);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(sv.lastError().find("stack overflow") != std::string::npos);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_paused_queue ()
+{
+    std::cout << "Testing: paused trigger queue drains FIFO on resume..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    sv.onPause();
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    // events still latch while paused; trigger candidates queue up
+    std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 300);
+    ASSERT_TRUE(sv.isLatched("ev.lo"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 310);
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+    cmds = sv.onEvent("random", Json::object(), "", 320);
+    ASSERT_TRUE(sv.isLatched("random"));                          // latched
+    ASSERT_FALSE(hasJournalContaining(cmds, "queued"));           // not queued
+
+    // resume drains the queue in order: lo suppressed (5<=10), hi preempts
+    cmds = sv.onResume(400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    int first_suppress = -1, first_activate = -1, idx = 0;
+    for (const SvCommand& c : cmds)
+    {
+        if (c.kind == SvCmdKind::JOURNAL)
+        {
+            if (first_suppress < 0 &&
+                c.text.find("for lo suppressed") != std::string::npos)
+                first_suppress = idx;
+            if (first_activate < 0 &&
+                c.text.find("activating mission hi") != std::string::npos)
+                first_activate = idx;
+        }
+        ++idx;
+    }
+    ASSERT_TRUE(first_suppress >= 0);
+    ASSERT_TRUE(first_activate > first_suppress);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p207_manual_activate ()
+{
+    std::cout << "Testing: manual activation follows the priority rules..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    // lower priority than active -> suppressed
+    std::vector<SvCommand> cmds = sv.onActivateMission("lo", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "suppressed"));
+
+    // unknown mission -> error
+    ASSERT_EQ(countKind(sv.onActivateMission("ghost", 310), SvCmdKind::ERROR_CMD), 1);
+
+    // the manual-only mission preempts main (30 > 10)
+    cmds = sv.onActivateMission("man", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission man"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 31);
+    ASSERT_EQ(sv.activeMissionId(), "man");
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+
+    // activating the already-active mission is suppressed, not re-run
+    cmds = sv.onActivateMission("man", 500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "suppressed (already active)"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -1106,6 +1732,16 @@ int main ()
     if (!test_p205_activation_confirmed_by_current()) return 1;
     if (!test_p205_reactivation_refires_rows())  return 1;
     if (!test_p205_disarm_completes_run())       return 1;
+    if (!test_p207_resume_target())              return 1;
+    if (!test_p207_trigger_priority_tiebreak())  return 1;
+    if (!test_p207_preempt_resume())             return 1;
+    if (!test_p207_stale_report_is_mission_scoped()) return 1;
+    if (!test_p207_preempt_at_hold_resumes_approach()) return 1;
+    if (!test_p207_pending_during_activation())  return 1;
+    if (!test_p207_contingency_clears_stack())   return 1;
+    if (!test_p207_stack_overflow())             return 1;
+    if (!test_p207_paused_queue())               return 1;
+    if (!test_p207_manual_activate())            return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

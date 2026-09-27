@@ -9,6 +9,7 @@ using namespace de::mission_supervisor;
 
 static bool svIsHoldKind (const std::string& kind);
 static bool svIsContingencyKind (const std::string& kind);
+static bool svIsNavKind (const std::string& kind);
 
 
 CSupervisorCore::CSupervisorCore()
@@ -67,6 +68,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     m_active_mission.clear();
@@ -113,6 +116,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
 
@@ -142,6 +147,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
 
     m_run_id = run_id;
     m_activation_no = 0;
+    m_activation_serial = 0;
     m_current_seq = -1;
     m_current_step.clear();
     m_last_reached_seq = -1;
@@ -150,6 +156,8 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     m_active_mission.clear();
@@ -195,6 +203,8 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
 
     cmds.push_back(SvCommand::journal("run " + run + " stopped by operator"));
     engineTransition(SvEngineState::STOPPED, cmds);
@@ -228,6 +238,13 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
     }
     cmds.push_back(SvCommand::journal("resumed"));
     engineTransition(SvEngineState::RUNNING, cmds);
+    // P2-07: trigger events queued while PAUSED are evaluated in order
+    while (!m_paused_events.empty())
+    {
+        const std::string ev = m_paused_events.front();
+        m_paused_events.pop_front();
+        evaluateTriggers(ev, now_ms, cmds);
+    }
     // an event latched while PAUSED releases a hold as soon as we resume
     evaluateHolds(now_ms, cmds);
     return cmds;
@@ -251,11 +268,28 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
     cmds.push_back(SvCommand::journal("event " + name + " latched" +
                                       (src.empty() ? "" : " (from " + src + ")")));
 
-    if (m_engine == SvEngineState::RUNNING)
+    if (m_engine == SvEngineState::PAUSED)
     {
-        evaluateTriggers(name, now_ms, cmds);
-        evaluateHolds(now_ms, cmds);
+        // P2-07: trigger events are queued FIFO and evaluated on resume
+        if (bestTriggerCandidate(name) != nullptr)
+        {
+            if (m_paused_events.size() < SV_PAUSED_QUEUE_MAX)
+            {
+                m_paused_events.push_back(name);
+                cmds.push_back(SvCommand::journal("trigger " + name +
+                                                  " queued while paused"));
+            }
+            else
+            {
+                cmds.push_back(SvCommand::journal("trigger " + name +
+                                                  " dropped - paused queue full"));
+            }
+        }
+        return cmds;
     }
+
+    evaluateTriggers(name, now_ms, cmds);
+    evaluateHolds(now_ms, cmds);
     return cmds;
 }
 
@@ -332,11 +366,19 @@ std::vector<SvCommand> CSupervisorCore::onFcCurrent (const int seq, const int64_
             if (row != nullptr && row->kind == "end.hold" && row->mission == m.id)
             {
                 // the end.hold FC item means the mission layout finished;
-                // P2-10 applies end_state - here we only report completion.
-                cmds.push_back(SvCommand::journal("mission " + m.id + " completed"));
-                m_active_mission.clear();
-                m_mission_state = SvMissionState::NONE;
-                m_current_step.clear();
+                // P2-10 applies end_state - here we complete and resume any
+                // preempted mission (P2-07).
+                completeActiveMission(now_ms, cmds);
+            }
+            else if (row != nullptr && row->mission == m.id &&
+                     svIsContingencyKind(row->kind))
+            {
+                // the FC reached the mission's end backstop - it is ending
+                // in a contingency; a preempted stack is never resumed
+                cmds.push_back(SvCommand::journal("mission " + m.id +
+                                                  " ended in " + row->kind));
+                m_mission_state = SvMissionState::CONTINGENCY;
+                clearStackForContingency(m.id, cmds);
                 cmds.push_back(SvCommand::status());
             }
             else if (seq < m.seg_start || seq > m.seg_end)
@@ -376,10 +418,16 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
     {
         // exactly once per activation
         if (m_fired_rows.find(index) != m_fired_rows.end()) continue;
-        m_fired_rows.insert(index);
 
         const SvRow* row = m_pkg.rowAt(index);
         if (row == nullptr) continue;
+
+        // P2-07: anchored rows belong to the active mission only - a stale
+        // current/reached report arriving after a preemption must not burn
+        // the preempted mission's rows under the new activation (they are
+        // re-armed by the saved fired set when the frame is resumed)
+        if (row->mission != m_active_mission) continue;
+        m_fired_rows.insert(index);
 
         if (row->kind == "emit")
         {
@@ -433,6 +481,8 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
 
     cmds.push_back(SvCommand::journal("vehicle disarmed - run " + run + " completed"));
     engineTransition(SvEngineState::COMPLETED, cmds);
@@ -463,9 +513,30 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
                                               " active (activation " +
                                               std::to_string(m_activation_no) + ")"));
             cmds.push_back(SvCommand::status());
+
+            // P2-07: a trigger event buffered while ACTIVATING is
+            // evaluated now that the new mission is ACTIVE
+            if (m_pend_valid)
+            {
+                const std::string key = m_pend_key;
+                const bool manual = m_pend_manual;
+                const std::string mid = m_pend_mission;
+                m_pend_valid = false;
+                if (manual)
+                {
+                    const auto it = m_pkg.missions.find(mid);
+                    if (it != m_pkg.missions.end())
+                        maybeActivate(it->second, mid, true, now_ms, cmds);
+                }
+                else
+                {
+                    evaluateTriggers(key, now_ms, cmds);
+                }
+            }
         }
         else
         {
+            m_pend_valid = false;
             fault("activation of mission " + m_active_mission +
                   " failed: " + err, cmds);
         }
@@ -562,25 +633,37 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
                                         mission_id + "'"));
         return cmds;
     }
-    if (m_mission_state != SvMissionState::NONE)
+    // P2-07: manual activation follows the trigger rules with the
+    // mission's own priority (manual missions can start only this way)
+    if (it->second.id == m_active_mission)
     {
         cmds.push_back(SvCommand::journal("activate " + mission_id +
-                                          " while " + m_active_mission +
-                                          " active - preemption not implemented (P2-07)"));
+                                          " suppressed (already active)"));
         return cmds;
     }
-    beginActivation(it->second, now_ms, cmds);
+    if (missionOnStack(mission_id))
+    {
+        cmds.push_back(SvCommand::journal("activate " + mission_id +
+                                          " suppressed (on preemption stack)"));
+        return cmds;
+    }
+    maybeActivate(it->second, mission_id, true, now_ms, cmds);
     return cmds;
 }
 
 
 // ---------------------------------------------------------------- decisions
 
-void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t now_ms,
-                                        std::vector<SvCommand>& cmds)
+bool CSupervisorCore::missionOnStack (const std::string& mission_id) const
 {
-    // minimal edge-triggered activation: pick the highest-priority mission
-    // whose trigger matches. Priority + preemption + resume land in P2-07.
+    for (const SvFrame& f : m_stack)
+        if (f.mission == mission_id) return true;
+    return false;
+}
+
+
+const SvMission* CSupervisorCore::bestTriggerCandidate (const std::string& event) const
+{
     const SvMission* best = nullptr;
     for (const auto& kv : m_pkg.missions)
     {
@@ -589,21 +672,220 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
             (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
             (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
         if (!match) continue;
-        if (best == nullptr || m.priority > best->priority) best = &m;
+        if (m.id == m_active_mission) continue;       // already active
+        if (missionOnStack(m.id)) continue;           // on the preemption stack
+        if (best == nullptr ||
+            m.priority > best->priority ||
+            (m.priority == best->priority && m.seg_start < best->seg_start))
+        {
+            best = &m;      // ties -> the earlier segment (declaration order)
+        }
     }
+    return best;
+}
 
-    if (best == nullptr) return;
 
-    if (m_mission_state != SvMissionState::NONE)
+void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t now_ms,
+                                        std::vector<SvCommand>& cmds)
+{
+    const SvMission* cand = bestTriggerCandidate(event);
+    if (cand == nullptr)
     {
-        cmds.push_back(SvCommand::journal("trigger " + event + " -> " + best->id +
-                                          " while " + m_active_mission +
-                                          " active - preemption not implemented (P2-07)"));
+        // no candidate: journal the suppression when a matching mission
+        // exists but is already active or preempted on the stack
+        for (const auto& kv : m_pkg.missions)
+        {
+            const SvMission& m = kv.second;
+            const bool match =
+                (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+                (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
+            if (!match) continue;
+            if (m.id == m_active_mission)
+                cmds.push_back(SvCommand::journal("trigger " + event + " for " +
+                                                  m.id + " suppressed (already active)"));
+            else if (missionOnStack(m.id))
+                cmds.push_back(SvCommand::journal("trigger " + event + " for " +
+                                                  m.id + " suppressed (on preemption stack)"));
+        }
+        return;
+    }
+    maybeActivate(*cand, event, false, now_ms, cmds);
+}
+
+
+void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& cause,
+                                     const bool manual, const int64_t now_ms,
+                                     std::vector<SvCommand>& cmds)
+{
+    const char* reason = manual ? "manual" : "trigger";
+
+    // P2-07 #6: while a goto result is awaited the trigger is held in a
+    // one-slot pending buffer; a competing event replaces it only when
+    // its own candidate outranks the pending one.
+    if (m_mission_state == SvMissionState::ACTIVATING)
+    {
+        if (!m_pend_valid)
+        {
+            m_pend_valid = true;
+            m_pend_manual = manual;
+            m_pend_key = cause;
+            m_pend_mission = cand.id;
+            m_pend_prio = cand.priority;
+            m_pend_seg = cand.seg_start;
+            cmds.push_back(SvCommand::journal("trigger " + cause + " -> " +
+                                              cand.id + " pending (activation in progress)"));
+            return;
+        }
+        const bool replace =
+            cand.priority > m_pend_prio ||
+            (cand.priority == m_pend_prio && cand.seg_start < m_pend_seg);
+        if (replace)
+        {
+            cmds.push_back(SvCommand::journal("trigger " + m_pend_key + " for " +
+                                              m_pend_mission +
+                                              " superseded by " + cand.id +
+                                              " (higher priority)"));
+            m_pend_manual = manual;
+            m_pend_key = cause;
+            m_pend_mission = cand.id;
+            m_pend_prio = cand.priority;
+            m_pend_seg = cand.seg_start;
+        }
+        else
+        {
+            cmds.push_back(SvCommand::journal("trigger " + cause + " for " +
+                                              cand.id + " suppressed (pending " +
+                                              m_pend_mission + " wins)"));
+        }
         return;
     }
 
-    cmds.push_back(SvCommand::journal("trigger " + event + " -> mission " + best->id));
-    beginActivation(*best, now_ms, cmds);
+    if (m_mission_state == SvMissionState::NONE)
+    {
+        if (!manual)
+            cmds.push_back(SvCommand::journal("trigger " + cause + " -> mission " + cand.id));
+        activateMissionById(cand.id, reason, now_ms, cmds);
+        return;
+    }
+
+    if (m_mission_state == SvMissionState::CONTINGENCY)
+    {
+        // the vehicle is on an rtl/land backstop - never take over
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand.id +
+                                          " suppressed (mission in contingency)"));
+        return;
+    }
+
+    // ACTIVE (or ENDING): preempt only on strictly higher priority
+    const auto it = m_pkg.missions.find(m_active_mission);
+    const int cur_prio = (it != m_pkg.missions.end()) ? it->second.priority : 0;
+    if (cand.priority <= cur_prio)
+    {
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand.id +
+                                          " suppressed (priority " +
+                                          std::to_string(cand.priority) +
+                                          " <= active " + std::to_string(cur_prio) + ")"));
+        return;
+    }
+
+    // preempt: park the active mission with a safe resume point (D6)
+    SvFrame f;
+    f.mission = m_active_mission;
+    f.activation_no = m_activation_no;
+    f.fired_rows = m_fired_rows;
+    f.hold_acted = m_hold_acted;
+    f.last_reached_seq = m_last_reached_seq;
+    // no FC position yet (preempted before the first current report):
+    // resume the mission at its own segment start
+    f.resume_seq = (m_current_seq < 1 && it != m_pkg.missions.end())
+                 ? it->second.seg_start
+                 : svResumeTarget(m_pkg, m_current_seq);
+    const SvRow* cur_row = m_pkg.rowBySeq(m_current_seq);
+    if (f.resume_seq < 1)
+    {
+        f.ended_kind = (cur_row != nullptr) ? cur_row->kind : "unknown";
+    }
+    else if (f.resume_seq != m_current_seq && cur_row != nullptr &&
+             !svIsHoldKind(cur_row->kind) && !svIsNavKind(cur_row->kind) &&
+             cur_row->kind != "end.hold" && cur_row->kind != "nav.guided_flag")
+    {
+        // a DO row was current (should not happen - R1) - resume at the
+        // positioned item before it and say so
+        cmds.push_back(SvCommand::journal("warning: seq " +
+                                          std::to_string(m_current_seq) + " is a " +
+                                          cur_row->kind + " row - resuming " +
+                                          f.mission + " at seq " +
+                                          std::to_string(f.resume_seq)));
+    }
+    {
+        std::vector<SvCommand> pc = pushFrame(f);   // overflow -> FAULT
+        cmds.insert(cmds.end(), pc.begin(), pc.end());
+        if (m_engine == SvEngineState::FAULT) return;
+    }
+    activateMissionById(cand.id, "preempt", now_ms, cmds);
+}
+
+
+void CSupervisorCore::completeActiveMission (const int64_t now_ms,
+                                             std::vector<SvCommand>& cmds)
+{
+    cmds.push_back(SvCommand::journal("mission " + m_active_mission + " completed"));
+
+    // P2-07: pop the preemption stack - resume the preempted mission at
+    // its safe NAV point with its saved activation state
+    SvFrame f;
+    while (popFrame(f))
+    {
+        if (f.resume_seq < 1)
+        {
+            cmds.push_back(SvCommand::journal("mission " + f.mission +
+                                              " not resumed (was in " +
+                                              f.ended_kind + ")"));
+            continue;
+        }
+        cmds.push_back(SvCommand::journal("resume " + f.mission + " at seq " +
+                                          std::to_string(f.resume_seq)));
+        m_active_mission = f.mission;
+        m_activation_no = f.activation_no;      // saved activation continues
+        m_fired_rows = f.fired_rows;            // anchored rows do not refire
+        m_hold_acted = f.hold_acted;
+        m_last_reached_seq = f.last_reached_seq;
+        m_mission_state = SvMissionState::ACTIVATING;
+        m_current_step.clear();
+        m_hold_since_ms = -1;
+        m_release_nav_id = -1;
+        m_release_retry_at_ms = -1;
+
+        SvCommand go;
+        go.kind = SvCmdKind::NAV_GOTO;
+        go.nav_id = nextNavId();
+        go.seq = f.resume_seq;
+        go.auto_mode = true;
+        m_pending_nav_id = go.nav_id;
+        m_awaiting_start_seq = f.resume_seq;
+        m_activation_deadline_ms = now_ms + SV_ACTIVATION_TIMEOUT_MS;
+        cmds.push_back(go);
+        cmds.push_back(SvCommand::status());
+        return;
+    }
+
+    // stack empty (or only unresumable frames) - idle; P2-10 owns end_state
+    m_active_mission.clear();
+    m_mission_state = SvMissionState::NONE;
+    m_current_step.clear();
+    cmds.push_back(SvCommand::status());
+}
+
+
+void CSupervisorCore::clearStackForContingency (const std::string& what,
+                                                std::vector<SvCommand>& cmds)
+{
+    if (m_stack.empty()) return;
+    cmds.push_back(SvCommand::journal("preemption stack cleared (" + what +
+                                      " contingency) - " +
+                                      std::to_string(m_stack.size()) +
+                                      " preempted mission(s) not resumed"));
+    m_stack.clear();
 }
 
 
@@ -643,7 +925,53 @@ static bool svIsHoldKind (const std::string& kind)
 
 static bool svIsContingencyKind (const std::string& kind)
 {
-    return kind == "gate.contingency" || kind == "branch.contingency";
+    return kind == "gate.contingency" || kind == "branch.contingency" ||
+           kind == "end.contingency" || kind == "end.guard";
+}
+
+// positioned NAV items are the only legal resume/jump targets (R1)
+static bool svIsNavKind (const std::string& kind)
+{
+    return kind.rfind("nav.", 0) == 0 ||
+           kind == "gate.approach" || kind == "branch.approach";
+}
+
+
+// P2-07: see sv_core.hpp - safe resume point for a preempted mission
+int de::mission_supervisor::svResumeTarget (const SvPackage& pkg, const int cur_seq)
+{
+    const SvRow* row = pkg.rowBySeq(cur_seq);
+    if (row == nullptr) return -1;
+    const std::string& k = row->kind;
+
+    // the mission was already ending - never resume
+    if (svIsContingencyKind(k)) return -1;
+
+    if (k == "nav.guided_flag")
+    {
+        // resume at the nav.guided item that arms the flag (P2-09)
+        for (int s = cur_seq - 1; s >= 1; --s)
+        {
+            const SvRow* r = pkg.rowBySeq(s);
+            if (r != nullptr && r->kind == "nav.guided") return s;
+        }
+        return -1;
+    }
+
+    if (svIsHoldKind(k) || k == "end.hold" || !svIsNavKind(k))
+    {
+        // holds resume at their approach position; DO rows (set.*, or any
+        // non-nav row that somehow became current) re-anchor at the last
+        // positioned item before them
+        for (int s = cur_seq - 1; s >= 1; --s)
+        {
+            const SvRow* r = pkg.rowBySeq(s);
+            if (r != nullptr && svIsNavKind(r->kind)) return s;
+        }
+        return -1;
+    }
+
+    return cur_seq;     // a plain NAV row: re-fly the leg toward cur_seq
 }
 
 
@@ -714,6 +1042,7 @@ void CSupervisorCore::onHoldDeparted (const SvRow& row, const int new_seq,
             cmds.push_back(SvCommand::journal("gate " + row.step +
                                               " timed out -> " + on_timeout));
             m_mission_state = SvMissionState::CONTINGENCY;
+            clearStackForContingency("gate " + row.step, cmds);
             cmds.push_back(SvCommand::status());
             return;
         }
@@ -751,6 +1080,7 @@ void CSupervisorCore::onHoldDeparted (const SvRow& row, const int new_seq,
         cmds.push_back(SvCommand::journal("branch " + row.step +
                                           " timed out -> " + on_timeout));
         m_mission_state = SvMissionState::CONTINGENCY;
+        clearStackForContingency("branch " + row.step, cmds);
         cmds.push_back(SvCommand::status());
         return;
     }
@@ -782,15 +1112,18 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
 {
     m_active_mission = mission.id;
     m_mission_state = SvMissionState::ACTIVATING;
-    ++m_activation_no;
+    m_activation_no = ++m_activation_serial;
 
     // a fresh activation re-arms the anchored rows and hold rows (exactly
     // once per activation, not once per run)
     m_fired_rows.clear();
     m_hold_acted.clear();
     m_hold_since_ms = -1;
+    m_last_reached_seq = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_paused_events.clear();
 
     cmds.push_back(SvCommand::journal("activating mission " + mission.id +
                                       " (activation " + std::to_string(m_activation_no) +

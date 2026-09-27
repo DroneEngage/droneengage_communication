@@ -29,6 +29,8 @@ enum class SvCmdKind
     NAV_HOLD,           // hold at current position
     NAV_UPLOAD_START,   // P2-08: upload items then start at start_seq
     NAV_GUIDED,         // P2-09: guided goto/orbit, params in payload
+    NAV_GUIDED_LEASE,   // P2-09: lease renewal {a:"lease", id}
+    NAV_GUIDED_END,     // P2-09: immediate end {a:"guided_end", id}
     NAV_UNLOAD,         // drop the v2 package from the nav adapter (to v1)
     DISPATCH_ACTION,    // run manifest "action" row via the legacy bridge
     EMIT_EVENT,         // Sync_EventFire with package scope + nonce
@@ -54,6 +56,8 @@ struct SvCommand
     std::string name;                       // EMIT_EVENT event name
     Json_de     payload;                    // EMIT_EVENT / NAV_GUIDED params
     std::string nonce;                      // EMIT_EVENT dedupe nonce
+    int         on_end_seq = -1;            // NAV_GUIDED: resume target
+                                            // (package seq; <1 = "rtl")
 
     std::string text;                       // JOURNAL / ERROR_CMD text
 

@@ -416,6 +416,17 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         onExternalEvent(cmd["event"].get<std::string>(), payload, "gcs");
         return;
     }
+    else if (a == "guided")
+    {
+        // P2-09: {a:"guided", k, lat, lng, alt, r, max_s}
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        cmds = m_core.onGuidedRequest(cmd, "operator", now);
+    }
+    else if (a == "guided_end")
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        cmds = m_core.onGuidedEndRequest();
+    }
     else if (a == "clear")
     {
         {
@@ -584,12 +595,56 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             return;
         }
 
+        // P2-09: lease/guided_end results share the guided action's nav
+        // id - only failures are journaled, ok results would spam. The
+        // guided start result itself has no "a" tag and must reach the
+        // core (it is the pending nav result).
+        const std::string res_a = ms.value("a", "");
+        if (res_a == "lease" || res_a == "guided_end")
+        {
+            bool guided_hit = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                guided_hit = m_core.guidedActive() &&
+                             nav_id == m_core.guidedNavId();
+            }
+            if (guided_hit)
+            {
+                if (!ok)
+                    journalAppend("guided nav id=" + std::to_string(nav_id) +
+                                  " failed: " + err);
+                return;
+            }
+        }
+
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             cmds = m_core.onNavResult(nav_id, ok, err, now);
         }
         execCommands(cmds);
+        return;
+    }
+
+    if (e == "guided")
+    {
+        // P2-09: the lease-guarded behaviour's lifecycle event
+        const std::string state = ms.value("state", "");
+        if (ms.contains("note") && ms["note"].is_string())
+            journalAppend("guided note: " + ms["note"].get<std::string>());
+        if (state == "ended")
+        {
+            std::vector<SvCommand> cmds;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                cmds = m_core.onGuidedEnded(ms.value("why", "?"), now);
+            }
+            execCommands(cmds);
+        }
+        else if (state == "active")
+        {
+            journalAppend("guided behaviour active on the FC");
+        }
         return;
     }
 
@@ -863,7 +918,38 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 break;
 
             case SvCmdKind::NAV_GUIDED:
-                journalAppend("guided behaviours not implemented (P2-09)");
+            {
+                // P2-09: c.payload carries {k,lat,lng,alt,r,max_s,lease_s};
+                // c.on_end_seq is the resume target as a PACKAGE seq -
+                // translate to an FC seq (paged mode may fall back to
+                // "rtl" when the resumed segment is not loaded)
+                Json_de ms = c.payload;
+                ms["a"] = "guided";
+                ms["id"] = c.nav_id;
+                if (!ms.contains("lease_s")) ms["lease_s"] = 3;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    std::string note;
+                    Json_de on_end = svGuidedOnEnd(m_core.package(), m_paged,
+                                                   m_loaded, c.on_end_seq, note);
+                    if (!note.empty())
+                        journalAppend("guided on_end: " + note);
+                    if (!on_end.is_object())
+                        // rtl/hold resolved - the FC will not be in AUTO
+                        // at a resume seq; the core parks on guided-end
+                        m_core.noteGuidedOnEndNotSeq();
+                    ms["on_end"] = on_end;
+                }
+                sendNavAction(ms);
+            }
+            break;
+
+            case SvCmdKind::NAV_GUIDED_LEASE:
+                sendNavAction({{"a", "lease"}, {"id", c.nav_id}});
+                break;
+
+            case SvCmdKind::NAV_GUIDED_END:
+                sendNavAction({{"a", "guided_end"}, {"id", c.nav_id}});
                 break;
 
             case SvCmdKind::DISPATCH_ACTION:

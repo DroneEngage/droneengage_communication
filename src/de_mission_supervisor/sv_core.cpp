@@ -84,6 +84,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_latched.clear();
     m_stack.clear();
     m_last_error.clear();
+    clearGuided();
 
     cmds.push_back(SvCommand::journal("package loaded op=" + m_pkg.op +
                                       " role=" + m_pkg.role +
@@ -127,6 +128,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
+    clearGuided();
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
@@ -170,6 +172,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_last_error.clear();
+    clearGuided();
 
     // D4/D5: a fresh run clears the latch, then op.start is latched so
     // gates/branches waiting on it release immediately
@@ -212,6 +215,7 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_release_retry_at_ms = -1;
     m_pend_valid = false;
     m_paused_events.clear();
+    clearGuided();
 
     cmds.push_back(SvCommand::journal("run " + run + " stopped by operator"));
     engineTransition(SvEngineState::STOPPED, cmds);
@@ -245,6 +249,18 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
     }
     cmds.push_back(SvCommand::journal("resumed"));
     engineTransition(SvEngineState::RUNNING, cmds);
+    // P2-09: PAUSED freezes the activation deadline - restart it here.
+    // If the FC already reached the awaited seq while paused (its report
+    // updated m_current_seq but the confirm was skipped), confirm now.
+    if (m_awaiting_start_seq >= 0)
+    {
+        if (m_current_seq == m_awaiting_start_seq)
+            confirmActivationStart(now_ms, cmds);
+        else
+            m_activation_deadline_ms = now_ms +
+                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                                 : SV_ACTIVATION_TIMEOUT_MS);
+    }
     // P2-07: trigger events queued while PAUSED are evaluated in order
     while (!m_paused_events.empty())
     {
@@ -275,21 +291,24 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
     cmds.push_back(SvCommand::journal("event " + name + " latched" +
                                       (src.empty() ? "" : " (from " + src + ")")));
 
-    if (m_engine == SvEngineState::PAUSED)
+    if (m_engine == SvEngineState::PAUSED || m_guided_active)
     {
-        // P2-07: trigger events are queued FIFO and evaluated on resume
+        // P2-07: trigger events are queued FIFO and evaluated on resume;
+        // P2-09: same while a guided behaviour owns the FC - the queue
+        // drains when the guided behaviour ends and the mission resumes
         if (bestTriggerCandidate(name) != nullptr)
         {
             if (m_paused_events.size() < SV_PAUSED_QUEUE_MAX)
             {
                 m_paused_events.push_back(name);
                 cmds.push_back(SvCommand::journal("trigger " + name +
-                                                  " queued while paused"));
+                    (m_guided_active ? " queued while guided"
+                                     : " queued while paused")));
             }
             else
             {
                 cmds.push_back(SvCommand::journal("trigger " + name +
-                                                  " dropped - paused queue full"));
+                                                  " dropped - queue full"));
             }
         }
         return cmds;
@@ -330,15 +349,14 @@ std::vector<SvCommand> CSupervisorCore::onFcCurrent (const int seq, const int64_
     // activation progress: the FC reporting current == segment start
     // confirms the goto took effect; the deadline is cleared.
     if (m_awaiting_start_seq >= 0 && seq == m_awaiting_start_seq)
-    {
-        m_awaiting_start_seq = -1;
-        m_activation_deadline_ms = -1;
-        cmds.push_back(SvCommand::journal("activation confirmed: current == segment start " +
-                                          std::to_string(seq)));
-    }
+        confirmActivationStart(now_ms, cmds);
 
     const SvRow* row = m_pkg.rowBySeq(seq);
-    const std::string step = (row != nullptr) ? row->step : "";
+    // P2-09: rows of another mission (a guided pseudo-mission is active,
+    // or an in-flight activation still reports the old segment) never
+    // update the displayed step
+    const std::string step =
+        (row != nullptr && row->mission == m_active_mission) ? row->step : "";
     if (step != m_current_step)
     {
         m_current_step = step;
@@ -490,6 +508,7 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_release_retry_at_ms = -1;
     m_pend_valid = false;
     m_paused_events.clear();
+    clearGuided();
 
     cmds.push_back(SvCommand::journal("vehicle disarmed - run " + run + " completed"));
     engineTransition(SvEngineState::COMPLETED, cmds);
@@ -511,6 +530,36 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
     }
     m_pending_nav_id = -1;
 
+    // P2-09: the guided start result. A rejection (precondition refused,
+    // mode not confirmed) unwinds the push so the mission continues
+    // undisturbed.
+    if (nav_id == m_guided_nav_id && m_guided_active)
+    {
+        if (ok)
+        {
+            cmds.push_back(SvCommand::journal("guided " + m_guided_kind +
+                                              " started (lease renewing)"));
+        }
+        else
+        {
+            cmds.push_back(SvCommand::journal("guided " + m_guided_kind +
+                                              " rejected: " + err));
+            SvFrame f;
+            if (popFrame(f))
+            {
+                m_active_mission = f.mission;
+                m_activation_no = f.activation_no;
+                m_fired_rows = f.fired_rows;
+                m_hold_acted = f.hold_acted;
+                m_last_reached_seq = f.last_reached_seq;
+                m_mission_state = SvMissionState::ACTIVE;
+            }
+            clearGuided();
+            cmds.push_back(SvCommand::status());
+        }
+        return cmds;
+    }
+
     if (m_mission_state == SvMissionState::ACTIVATING)
     {
         if (ok)
@@ -523,23 +572,7 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
 
             // P2-07: a trigger event buffered while ACTIVATING is
             // evaluated now that the new mission is ACTIVE
-            if (m_pend_valid)
-            {
-                const std::string key = m_pend_key;
-                const bool manual = m_pend_manual;
-                const std::string mid = m_pend_mission;
-                m_pend_valid = false;
-                if (manual)
-                {
-                    const auto it = m_pkg.missions.find(mid);
-                    if (it != m_pkg.missions.end())
-                        maybeActivate(it->second, mid, true, now_ms, cmds);
-                }
-                else
-                {
-                    evaluateTriggers(key, now_ms, cmds);
-                }
-            }
+            evaluatePending(now_ms, cmds);
         }
         else
         {
@@ -589,14 +622,270 @@ std::vector<SvCommand> CSupervisorCore::onAdapterFault (const std::string& reaso
 }
 
 
+void CSupervisorCore::clearGuided ()
+{
+    m_guided_active = false;
+    m_guided_nav_id = -1;
+    m_guided_kind.clear();
+    m_guided_on_end_seq = -1;
+    m_guided_lease_at_ms = -1;
+}
+
+
+// ------------------------------------------------------------- P2-09
+
+/**
+ * @brief operator/behaviour request for a guided behaviour (goto|orbit).
+ *  The active mission is pushed on the preemption stack exactly like a
+ *  P2-07 preemption; the guided behaviour becomes "mis" in the status.
+ *  on_end.seq is the P2-07 resume target (package seq) - the IO layer
+ *  translates it to an FC seq or falls back to "rtl" in paged mode.
+ */
+std::vector<SvCommand> CSupervisorCore::onGuidedRequest (const Json_de& params,
+                                                         const std::string& reason,
+                                                         const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    if (m_engine != SvEngineState::RUNNING)
+    {
+        cmds.push_back(SvCommand::error("guided rejected: engine is " +
+                                        std::string(svEngineStateName(m_engine))));
+        return cmds;
+    }
+    if (m_guided_active)
+    {
+        cmds.push_back(SvCommand::error("guided rejected: a guided behaviour (" +
+                                        m_active_mission + ") is already active"));
+        return cmds;
+    }
+    if (m_mission_state != SvMissionState::ACTIVE)
+    {
+        cmds.push_back(SvCommand::error("guided rejected: no active mission to "
+                                        "return to (" +
+                                        std::string(svMissionStateName(m_mission_state)) +
+                                        ")"));
+        return cmds;
+    }
+
+    // validate early - the adapter validates again on the wire format
+    if (!params.is_object() || !params.contains("k") || !params["k"].is_string())
+    {
+        cmds.push_back(SvCommand::error("guided needs 'k' (goto|orbit)"));
+        return cmds;
+    }
+    const std::string k = params["k"].get<std::string>();
+    if (k != "goto" && k != "orbit")
+    {
+        cmds.push_back(SvCommand::error("guided 'k' must be goto|orbit"));
+        return cmds;
+    }
+    if (!params.contains("lat") || !params["lat"].is_number() ||
+        !params.contains("lng") || !params["lng"].is_number() ||
+        !params.contains("alt") || !params["alt"].is_number())
+    {
+        cmds.push_back(SvCommand::error("guided needs lat/lng/alt"));
+        return cmds;
+    }
+    if (k == "orbit" &&
+        (!params.contains("r") || !params["r"].is_number() ||
+         params["r"].get<double>() <= 0.0))
+    {
+        cmds.push_back(SvCommand::error("guided orbit needs 'r' > 0"));
+        return cmds;
+    }
+    if (!params.contains("max_s") || !params["max_s"].is_number() ||
+        params["max_s"].get<double>() < 1.0 ||
+        params["max_s"].get<double>() > 3600.0)
+    {
+        cmds.push_back(SvCommand::error("guided 'max_s' must be 1..3600"));
+        return cmds;
+    }
+
+    // push the active mission like a preemption (P2-07 frame)
+    SvFrame f;
+    f.mission = m_active_mission;
+    f.activation_no = m_activation_no;
+    f.fired_rows = m_fired_rows;
+    f.hold_acted = m_hold_acted;
+    f.last_reached_seq = m_last_reached_seq;
+    const auto it = m_pkg.missions.find(m_active_mission);
+    f.resume_seq = (m_current_seq < 1 && it != m_pkg.missions.end())
+                 ? it->second.seg_start
+                 : svResumeTarget(m_pkg, m_current_seq);
+    if (f.resume_seq < 1)
+    {
+        const SvRow* cur_row = m_pkg.rowBySeq(m_current_seq);
+        f.ended_kind = (cur_row != nullptr) ? cur_row->kind : "unknown";
+        cmds.push_back(SvCommand::journal("guided: " + f.mission +
+                                          " has no resume point (in " +
+                                          f.ended_kind + ") - on_end rtl"));
+    }
+    {
+        std::vector<SvCommand> pc = pushFrame(f);
+        cmds.insert(cmds.end(), pc.begin(), pc.end());
+        if (m_engine == SvEngineState::FAULT) return cmds;
+    }
+
+    // the guided behaviour replaces the active mission in the status
+    m_active_mission = "guided:" + k;
+    m_mission_state = SvMissionState::ACTIVE;
+    m_current_step.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+
+    SvCommand c;
+    c.kind = SvCmdKind::NAV_GUIDED;
+    c.nav_id = nextNavId();
+    c.payload = Json_de{{"k", k},
+                        {"lat", params["lat"]},
+                        {"lng", params["lng"]},
+                        {"alt", params["alt"]},
+                        {"max_s", params["max_s"]}};
+    if (params.contains("r") && params["r"].is_number())
+        c.payload["r"] = params["r"];
+    if (params.contains("lease_s") && params["lease_s"].is_number())
+        c.payload["lease_s"] = params["lease_s"];
+    c.on_end_seq = f.resume_seq;      // package seq - rebased by the IO layer
+    cmds.push_back(c);
+
+    m_pending_nav_id = c.nav_id;
+    m_guided_active = true;
+    m_guided_nav_id = c.nav_id;
+    m_guided_kind = k;
+    m_guided_on_end_seq = f.resume_seq;
+    m_guided_lease_at_ms = now_ms;
+
+    cmds.push_back(SvCommand::journal("guided " + k + " requested" +
+                                      (reason.empty() ? "" : " (" + reason + ")")));
+    cmds.push_back(SvCommand::status());
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onGuidedEndRequest ()
+{
+    std::vector<SvCommand> cmds;
+    if (!m_guided_active)
+    {
+        cmds.push_back(SvCommand::error("guided_end rejected: no guided behaviour active"));
+        return cmds;
+    }
+    SvCommand c;
+    c.kind = SvCmdKind::NAV_GUIDED_END;
+    c.nav_id = m_guided_nav_id;
+    cmds.push_back(c);
+    cmds.push_back(SvCommand::journal("guided " + m_guided_kind +
+                                      " end requested by operator"));
+    return cmds;
+}
+
+
+/**
+ * @brief the adapter reported the guided behaviour ended. The stack pops
+ *  like a P2-07 mission completion, but no goto is sent: with an on_end
+ *  seq the FC is already in AUTO heading to it, so only the verification
+ *  deadline is armed. rtl/hold and pilot-mode ends park the mission.
+ */
+std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
+                                                     const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    if (!m_guided_active)
+    {
+        cmds.push_back(SvCommand::journal("guided ended (" + why +
+                                          ") ignored - none active"));
+        return cmds;
+    }
+
+    const std::string kind = m_guided_kind;
+    const int dispatched_seq = m_guided_on_end_seq;   // pkg seq, -1 = rtl/hold
+    clearGuided();
+    cmds.push_back(SvCommand::journal("guided " + kind + " ended (" + why + ")"));
+
+    SvFrame f;
+    if (!popFrame(f))
+    {
+        cmds.push_back(SvCommand::journal("guided ended - preemption stack empty"));
+        m_active_mission.clear();
+        m_mission_state = SvMissionState::NONE;
+        cmds.push_back(SvCommand::status());
+        return cmds;
+    }
+
+    // restore the preempted mission's activation state (as P2-07 resume)
+    m_active_mission = f.mission;
+    m_activation_no = f.activation_no;
+    m_fired_rows = f.fired_rows;
+    m_hold_acted = f.hold_acted;
+    m_last_reached_seq = f.last_reached_seq;
+    m_current_step.clear();
+    m_hold_since_ms = -1;
+    m_release_nav_id = -1;
+    m_release_retry_at_ms = -1;
+    m_pend_valid = false;
+
+    if (dispatched_seq >= 1 && why != "mode")
+    {
+        // the FC is already in AUTO at the resume seq - arm only the
+        // verification deadline; onFcCurrent confirms current == seq.
+        // m_current_seq is reset so a report matching the pre-guided seq
+        // is not deduped away before it can confirm the resume.
+        m_current_seq = -1;
+        m_mission_state = SvMissionState::ACTIVATING;
+        m_awaiting_start_seq = f.resume_seq;
+        m_activation_deadline_ms = now_ms +
+            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                             : SV_ACTIVATION_TIMEOUT_MS);
+        cmds.push_back(SvCommand::journal("resuming " + f.mission + " at seq " +
+                                          std::to_string(f.resume_seq) +
+                                          " (guided end - FC already in AUTO)"));
+        // trigger events latched while the behaviour owned the FC are
+        // evaluated now (same FIFO as the PAUSED queue)
+        while (!m_paused_events.empty())
+        {
+            const std::string ev = m_paused_events.front();
+            m_paused_events.pop_front();
+            evaluateTriggers(ev, now_ms, cmds);
+        }
+        evaluateHolds(now_ms, cmds);
+    }
+    else
+    {
+        // rtl / hold / pilot-mode end: the vehicle does not return to the
+        // mission by itself - park the run until the operator decides
+        m_mission_state = SvMissionState::NONE;
+        cmds.push_back(SvCommand::journal("mission " + f.mission +
+                                          " parked (guided ended " + why + ")"));
+        if (why == "mode")
+        {
+            cmds.push_back(SvCommand::journal("pilot mode change - run paused "
+                                              "(P2-10 policy)"));
+            engineTransition(SvEngineState::PAUSED, cmds);
+        }
+    }
+    cmds.push_back(SvCommand::status());
+    return cmds;
+}
+
+
 std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
 
     // activation deadline: result never arrived or the FC never reported
     // current == segment start (P2-05). The FAULT issues no FC command;
-    // P2-10 owns the recovery policy.
-    if (m_awaiting_start_seq >= 0 &&
+    // P2-10 owns the recovery policy. PAUSED freezes the deadline - it
+    // restarts on resume (P2-09: a guided behaviour can end while the
+    // run is paused; the lease expiry then resumes the FC into AUTO by
+    // itself and the current report may have arrived during the pause).
+    if (m_engine == SvEngineState::RUNNING &&
+        m_awaiting_start_seq >= 0 &&
         m_activation_deadline_ms >= 0 &&
         now_ms > m_activation_deadline_ms)
     {
@@ -626,6 +915,19 @@ std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
                                           " release to seq " +
                                           std::to_string(m_release_seq)));
     }
+
+    // P2-09: the guided lease renews every second while RUNNING; PAUSED
+    // or FAULT stops the renewal so the adapter ends the behaviour
+    // safely on its own.
+    if (m_guided_active && m_engine == SvEngineState::RUNNING &&
+        m_guided_lease_at_ms >= 0 && now_ms - m_guided_lease_at_ms >= 1000)
+    {
+        m_guided_lease_at_ms = now_ms;
+        SvCommand c;
+        c.kind = SvCmdKind::NAV_GUIDED_LEASE;
+        c.nav_id = m_guided_nav_id;
+        cmds.push_back(c);
+    }
     return cmds;
 }
 
@@ -639,6 +941,13 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
     {
         cmds.push_back(SvCommand::error("activate rejected: engine is " +
                                         std::string(svEngineStateName(m_engine))));
+        return cmds;
+    }
+    if (m_guided_active)
+    {
+        // P2-09: the FC is in GUIDED under a lease - a mission switch has
+        // to wait for the guided behaviour to end
+        cmds.push_back(SvCommand::error("activate rejected: guided behaviour active"));
         return cmds;
     }
     const auto it = m_pkg.missions.find(mission_id);
@@ -725,6 +1034,50 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
         return;
     }
     maybeActivate(*cand, event, false, now_ms, cmds);
+}
+
+
+void CSupervisorCore::confirmActivationStart (const int64_t now_ms,
+                                              std::vector<SvCommand>& cmds)
+{
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+    cmds.push_back(SvCommand::journal("activation confirmed: current == segment start " +
+                                      std::to_string(m_current_seq)));
+    // P2-09: a guided-end resume sends no goto, so no nav result ever
+    // arrives - the current report itself completes the activation and
+    // drains the pending trigger slot.
+    if (m_mission_state == SvMissionState::ACTIVATING &&
+        m_pending_nav_id < 0)
+    {
+        m_mission_state = SvMissionState::ACTIVE;
+        cmds.push_back(SvCommand::journal("mission " + m_active_mission +
+                                          " active (activation " +
+                                          std::to_string(m_activation_no) + ")"));
+        cmds.push_back(SvCommand::status());
+        evaluatePending(now_ms, cmds);
+    }
+}
+
+
+void CSupervisorCore::evaluatePending (const int64_t now_ms,
+                                       std::vector<SvCommand>& cmds)
+{
+    if (!m_pend_valid) return;
+    const std::string key = m_pend_key;
+    const bool manual = m_pend_manual;
+    const std::string mid = m_pend_mission;
+    m_pend_valid = false;
+    if (manual)
+    {
+        const auto it = m_pkg.missions.find(mid);
+        if (it != m_pkg.missions.end())
+            maybeActivate(it->second, mid, true, now_ms, cmds);
+    }
+    else
+    {
+        evaluateTriggers(key, now_ms, cmds);
+    }
 }
 
 
@@ -1060,6 +1413,37 @@ SvNavPlan de::mission_supervisor::svNavPlanForSeq (const SvPackage& pkg,
 }
 
 
+// P2-09: see sv_core.hpp - the on_end policy for a guided behaviour
+Json_de de::mission_supervisor::svGuidedOnEnd (const SvPackage& pkg,
+                                               const bool paged,
+                                               const SvLoadedSegment& loaded,
+                                               const int resume_pkg_seq,
+                                               std::string& note)
+{
+    if (resume_pkg_seq < 1)
+    {
+        note = "no resume point (preempted row was ending) - on_end rtl";
+        return Json_de("rtl");
+    }
+    const SvNavPlan plan = svNavPlanForSeq(pkg, paged, loaded, resume_pkg_seq);
+    if (plan.upload)
+    {
+        // the resumed mission's segment is not on the FC - there is
+        // nothing to jump to; RTL is the backstop
+        note = "paged: resume mission " +
+               ((plan.mission != nullptr) ? plan.mission->id : "?") +
+               " not loaded - on_end rtl";
+        return Json_de("rtl");
+    }
+    if (plan.fc_seq < 1)
+    {
+        note = "resume seq outside every segment - on_end rtl";
+        return Json_de("rtl");
+    }
+    return Json_de{{"seq", plan.fc_seq}};
+}
+
+
 void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand>& cmds)
 {
     (void) now_ms;
@@ -1315,6 +1699,7 @@ Json_de CSupervisorCore::serializeRunState () const
                          {"resume_seq", f.resume_seq},
                          {"act", f.activation_no}});
     j["stack"] = stack;
+    j["guided"] = m_guided_active;      // P2-09
     j["err"] = m_last_error;
     return j;
 }

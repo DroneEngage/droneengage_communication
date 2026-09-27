@@ -107,6 +107,17 @@ const SvMission* svPagedStartMission (const SvPackage& pkg);
 /// the loaded-segment descriptor for mission's segment
 SvLoadedSegment svSegmentFor (const SvMission& mission);
 
+/**
+ * @brief P2-09: the on_end policy sent with a guided behaviour.
+ *  resume_pkg_seq is a package seq. Non-paged it maps 1:1; in paged mode
+ *  it maps to an FC seq only when the resumed mission's segment is the
+ *  loaded one - otherwise there is nothing on the FC to resume to and
+ *  "rtl" is the safe backstop. note explains an rtl fallback.
+ */
+Json_de svGuidedOnEnd (const SvPackage& pkg, bool paged,
+                       const SvLoadedSegment& loaded, int resume_pkg_seq,
+                       std::string& note);
+
 
 class CSupervisorCore
 {
@@ -157,6 +168,23 @@ class CSupervisorCore
         /// (e.g. an FC seq outside the loaded segment) - always a FAULT
         std::vector<SvCommand> onAdapterFault (const std::string& reason);
 
+        // -------- P2-09 guided behaviours (lease-guarded goto/orbit)
+
+        /// operator / Phase-4B request: {k:"goto"|"orbit", lat,lng,alt,
+        /// r,max_s}. Pushes the active mission like a P2-07 preemption and
+        /// emits NAV_GUIDED with on_end_seq = the resume target (a package
+        /// seq - the IO layer rebases it to an FC seq, "rtl" fallback).
+        std::vector<SvCommand> onGuidedRequest (const Json_de& params,
+                                                const std::string& reason,
+                                                const int64_t now_ms);
+        /// operator "guided_end" - ends the behaviour through on_end
+        std::vector<SvCommand> onGuidedEndRequest ();
+        /// adapter e:"guided" state:"ended" - pop the preemption stack;
+        /// with on_end seq the FC is already in AUTO at the resume seq,
+        /// so only the verification deadline is armed (no goto)
+        std::vector<SvCommand> onGuidedEnded (const std::string& why,
+                                              const int64_t now_ms);
+
         /// P2-08: paged mode turns activations into adapter uploads -
         /// the activation deadline must cover the 20 s upload_start
         /// budget instead of the in-layout goto budget
@@ -178,6 +206,14 @@ class CSupervisorCore
         inline const SvPackage& package() const   { return m_pkg; }
         inline const std::set<std::string>& latched() const { return m_latched; }
         inline const std::vector<SvFrame>& stack() const    { return m_stack; }
+        /// P2-09: a lease-guarded guided behaviour is in flight
+        inline bool guidedActive() const            { return m_guided_active; }
+        inline const std::string& guidedKind() const { return m_guided_kind; }
+        inline int  guidedNavId() const             { return m_guided_nav_id; }
+        /// P2-09: the IO layer resolved on_end to rtl/hold instead of a
+        /// mission seq (paged resume fallback) - a later end parks the
+        /// mission rather than awaiting an AUTO resume that never comes
+        inline void noteGuidedOnEndNotSeq ()      { m_guided_on_end_seq = -1; }
 
         bool isLatched (const std::string& name) const;
 
@@ -208,6 +244,14 @@ class CSupervisorCore
         void maybeActivate (const SvMission& cand, const std::string& cause,
                             const bool manual, const int64_t now_ms,
                             std::vector<SvCommand>& cmds);
+        /// evaluate the one-slot pending trigger after an activation
+        /// confirms (nav result or, P2-09, a guided-end current match)
+        void evaluatePending (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// the FC reported current == the awaited segment start: the
+        /// activation is confirmed (clears the deadline; a guided-end
+        /// resume has no nav result, so ACTIVE completes here)
+        void confirmActivationStart (const int64_t now_ms,
+                                     std::vector<SvCommand>& cmds);
         /// the active mission ended (end.hold / branch else standby):
         /// pop the stack and resume, or go idle when it is empty
         void completeActiveMission (const int64_t now_ms,
@@ -236,6 +280,8 @@ class CSupervisorCore
         void engineTransition (const SvEngineState to, std::vector<SvCommand>& cmds);
         void fault (const std::string& err, std::vector<SvCommand>& cmds);
         int  nextNavId ();
+        /// P2-09: drop the guided-behaviour state (lifecycle resets)
+        void clearGuided ();
 
     protected:
 
@@ -300,6 +346,17 @@ class CSupervisorCore
         // P2-07: trigger events latched while PAUSED are replayed FIFO on
         // resume (max SV_PAUSED_QUEUE_MAX)
         std::deque<std::string> m_paused_events;
+
+        // P2-09: a guided behaviour pushed the active mission on the
+        // stack and is flying in GUIDED under a lease. The 10 Hz tick
+        // renews the lease every second while RUNNING; PAUSED/FAULT stop
+        // the renewal so the adapter ends the behaviour on its own.
+        bool            m_guided_active = false;
+        int             m_guided_nav_id = -1;    // lease/guided_end use it
+        std::string     m_guided_kind;           // goto | orbit (status mis)
+        int             m_guided_on_end_seq = -1;// on_end as dispatched:
+                                                 // a pkg seq, or -1 = rtl
+        int64_t         m_guided_lease_at_ms = -1;
 
         std::string     m_last_error;
 };

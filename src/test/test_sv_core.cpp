@@ -1835,6 +1835,348 @@ static bool test_p208_package_copy_indexes ()
 }
 
 
+// ==================================================================== P2-09
+
+static const SvCommand* findCmd (const std::vector<SvCommand>& cmds,
+                                 const SvCmdKind k)
+{
+    for (const SvCommand& c : cmds) if (c.kind == k) return &c;
+    return nullptr;
+}
+
+// a running package on "main" at the given seq (P2-07 package)
+static void startP207RunAtSeq (CSupervisorCore& sv, const int seq)
+{
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(seq, 200);
+}
+
+// the NAV_GUIDED command carries the wire params + the resume target as
+// a PACKAGE seq; svGuidedOnEnd rebases it to an FC seq (paged mode can
+// fall back to "rtl" when the resumed segment is not loaded)
+static bool test_p209_guided_on_end_translation ()
+{
+    std::cout << "test: P2-09 guided on_end translation ... " << std::flush;
+    const SvPackage pkg = svPackageFromJson(Json::parse(TEST_PACKAGE_P207));
+    const SvLoadedSegment main_seg = svSegmentFor(pkg.missions.at("main"));
+    const SvLoadedSegment hi_seg   = svSegmentFor(pkg.missions.at("hi"));
+    const SvLoadedSegment none;
+    std::string note;
+
+    // non-paged: the package seq maps 1:1 to the FC seq
+    Json_de oe = svGuidedOnEnd(pkg, false, none, 7, note);
+    ASSERT_TRUE(oe.is_object());
+    ASSERT_EQ(oe["seq"].get<int>(), 7);
+
+    // paged, resume inside the loaded segment: pkg seqs rebase through
+    // the segment offset (main [1,10] offset 0; hi [11,15] offset 10)
+    oe = svGuidedOnEnd(pkg, true, main_seg, 7, note);
+    ASSERT_TRUE(oe.is_object());
+    ASSERT_EQ(oe["seq"].get<int>(), 7);
+    oe = svGuidedOnEnd(pkg, true, hi_seg, 12, note);
+    ASSERT_TRUE(oe.is_object());
+    ASSERT_EQ(oe["seq"].get<int>(), 2);
+
+    // paged, resume target in a segment that is NOT loaded -> rtl
+    note.clear();
+    oe = svGuidedOnEnd(pkg, true, hi_seg, 7, note);
+    ASSERT_TRUE(oe.is_string());
+    ASSERT_EQ(oe.get<std::string>(), "rtl");
+    ASSERT_TRUE(note.find("not loaded") != std::string::npos);
+
+    // no resume point at all (preempted on a contingency row) -> rtl
+    note.clear();
+    oe = svGuidedOnEnd(pkg, false, none, -1, note);
+    ASSERT_TRUE(oe.is_string());
+    ASSERT_EQ(oe.get<std::string>(), "rtl");
+    ASSERT_FALSE(note.empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a guided request pushes the active mission like a preemption, swaps
+// mis to "guided:<k>" and emits NAV_GUIDED with the resume target
+static bool test_p209_guided_request_pushes_stack ()
+{
+    std::cout << "test: P2-09 guided request pushes the stack ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 5);      // holding at the gate.hold seq 5
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // bad requests are rejected with an error and no FC command
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"fly","lat":30,"lng":31,"alt":50,"max_s":60})"),
+        "op", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"orbit","lat":30,"lng":31,"alt":50,"max_s":60})"),
+        "op", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);   // orbit needs r
+    cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30,"lng":31,"alt":50,"max_s":0})"),
+        "op", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);   // max_s < 1
+
+    // valid orbit: seq 5 is gate.hold -> resume at approach seq 3
+    cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"orbit","lat":30.0,"lng":31.0,"alt":50,
+                        "r":30,"max_s":60})"), "operator", 400);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GUIDED), 1);
+    const SvCommand* g = findCmd(cmds, SvCmdKind::NAV_GUIDED);
+    ASSERT_TRUE(g != nullptr);
+    ASSERT_EQ(g->payload["k"].get<std::string>(), "orbit");
+    ASSERT_EQ(g->on_end_seq, 3);               // pkg seq of the resume NAV
+    ASSERT_EQ(sv.activeMissionId(), "guided:orbit");
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+    ASSERT_EQ(sv.stack()[0].resume_seq, 3);
+    ASSERT_TRUE(sv.guidedActive());
+    ASSERT_TRUE(hasJournalContaining(cmds, "guided orbit requested"));
+
+    // a second guided while one is active is rejected
+    cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":1,"lng":2,"alt":3,"max_s":10})"),
+        "op", 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    // and manual activate is blocked while the FC is in GUIDED
+    cmds = sv.onActivateMission("man", 600);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// the lease renews at 1 Hz while RUNNING and stops while PAUSED/FAULT
+static bool test_p209_guided_lease_renewal ()
+{
+    std::cout << "test: P2-09 guided lease renewal ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const SvCommand* g = findCmd(cmds, SvCmdKind::NAV_GUIDED);
+    ASSERT_TRUE(g != nullptr);
+    const int gid = g->nav_id;
+
+    ASSERT_EQ(countKind(sv.onTick(400), SvCmdKind::NAV_GUIDED_LEASE), 0);
+    cmds = sv.onTick(1400);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GUIDED_LEASE), 1);
+    ASSERT_EQ(findCmd(cmds, SvCmdKind::NAV_GUIDED_LEASE)->nav_id, gid);
+    ASSERT_EQ(countKind(sv.onTick(1500), SvCmdKind::NAV_GUIDED_LEASE), 0);
+    ASSERT_EQ(countKind(sv.onTick(2500), SvCmdKind::NAV_GUIDED_LEASE), 1);
+
+    // PAUSED stops renewing - de_mavlink ends the behaviour itself
+    sv.onPause();
+    ASSERT_EQ(countKind(sv.onTick(3600), SvCmdKind::NAV_GUIDED_LEASE), 0);
+    ASSERT_EQ(countKind(sv.onTick(4700), SvCmdKind::NAV_GUIDED_LEASE), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// guided ended (on_end seq): the frame pops with NO goto - the FC is
+// already in AUTO at the resume seq; only the confirm deadline is armed
+static bool test_p209_guided_end_resumes_stack ()
+{
+    std::cout << "test: P2-09 guided end resumes without a goto ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);        // behaviour started
+
+    cmds = sv.onGuidedEnded("max", 5000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_FALSE(sv.guidedActive());
+    ASSERT_TRUE(hasJournalContaining(cmds, "guided goto ended (max)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "resuming main at seq 2"));
+
+    // the FC reporting current == resume seq confirms the restore
+    cmds = sv.onFcCurrent(2, 6000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// an adapter rejection of the guided start unwinds the pushed frame -
+// the mission continues as if the request never happened
+static bool test_p209_guided_rejection_unwinds ()
+{
+    std::cout << "test: P2-09 guided rejection unwinds the push ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"orbit","lat":30.0,"lng":31.0,"alt":50,
+                        "r":30,"max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+
+    cmds = sv.onNavResult(gid, false, "vehicle not flying", 400);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_FALSE(sv.guidedActive());
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_TRUE(hasJournalContaining(cmds, "guided orbit rejected"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// why:"mode" parks the mission and pauses the run (pilot in control)
+static bool test_p209_guided_mode_end_pauses ()
+{
+    std::cout << "test: P2-09 pilot mode change parks + pauses ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"orbit","lat":30.0,"lng":31.0,"alt":50,
+                        "r":30,"max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+
+    cmds = sv.onGuidedEnded("mode", 5000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.activeMissionId(), "main");      // frame restored
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_TRUE(hasJournalContaining(cmds, "guided orbit ended (mode)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "parked"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// trigger events fired while a guided behaviour owns the FC are queued
+// and evaluated when the mission resumes (same FIFO as PAUSED)
+static bool test_p209_guided_events_queue ()
+{
+    std::cout << "test: P2-09 events queued during guided ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+
+    // hi (prio 20) outranks main but must NOT preempt while guided
+    cmds = sv.onEvent("ev.hi", Json::object(), "test", 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while guided"));
+    ASSERT_EQ(sv.activeMissionId(), "guided:goto");
+
+    // guided ends (cmd -> on_end seq): main resumes, the queued trigger
+    // is held pending while the resume activates
+    cmds = sv.onGuidedEnded("cmd", 600);
+    ASSERT_TRUE(hasJournalContaining(cmds, "resuming main at seq 2"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    // resume confirmed -> the pending trigger preempts into "hi"
+    cmds = sv.onFcCurrent(2, 700);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_EQ(go->seq, 11);                    // hi's segment start
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    cmds = sv.onNavResult(go->nav_id, true, "", 800);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// pause during guided: the lease stops, the adapter ends the behaviour
+// on its own and applies on_end (AUTO at the resume seq). The current
+// report arrives while PAUSED - the confirm must survive until resume
+static bool test_p209_guided_pause_then_end ()
+{
+    std::cout << "test: P2-09 guided end while PAUSED ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+
+    sv.onPause();
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    // lease renewal stops while paused (adapter will end it in lease_s)
+    ASSERT_EQ(countKind(sv.onTick(2000), SvCmdKind::NAV_GUIDED_LEASE), 0);
+
+    // the adapter's lease expires: it applies on_end - AUTO at seq 2 -
+    // and reports ended + the FC's current while we are paused
+    cmds = sv.onGuidedEnded("lease", 4000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    // the current report while PAUSED updates the seq but cannot confirm
+    cmds = sv.onFcCurrent(2, 4500);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    // the frozen deadline must NOT fault while paused
+    cmds = sv.onTick(40000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::JOURNAL), 0);
+
+    // resume: the FC is already at seq 2 - the activation confirms
+    cmds = sv.onResume(41000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// paged fallback: the resume mission's segment is not loaded, so the
+// IO layer resolved on_end to "rtl" - a guided end parks the mission
+// instead of arming a resume verification that can never confirm
+static bool test_p209_guided_rtl_fallback_parks ()
+{
+    std::cout << "test: P2-09 guided rtl fallback parks ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+    // execCommands resolved on_end to "rtl" (resume segment not loaded)
+    sv.noteGuidedOnEndNotSeq();
+
+    cmds = sv.onGuidedEnded("lease", 4000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);   // parked, running
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_TRUE(hasJournalContaining(cmds, "parked"));
+    // no verification is armed - the tick stays quiet forever
+    cmds = sv.onTick(60000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -1877,6 +2219,15 @@ int main ()
     if (!test_p208_paged_activation_budget())    return 1;
     if (!test_p208_adapter_desync_fault())       return 1;
     if (!test_p208_package_copy_indexes())       return 1;
+    if (!test_p209_guided_on_end_translation())   return 1;
+    if (!test_p209_guided_request_pushes_stack()) return 1;
+    if (!test_p209_guided_lease_renewal())        return 1;
+    if (!test_p209_guided_end_resumes_stack())    return 1;
+    if (!test_p209_guided_rejection_unwinds())    return 1;
+    if (!test_p209_guided_mode_end_pauses())      return 1;
+    if (!test_p209_guided_events_queue())         return 1;
+    if (!test_p209_guided_pause_then_end())       return 1;
+    if (!test_p209_guided_rtl_fallback_parks())   return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

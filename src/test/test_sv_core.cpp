@@ -1704,6 +1704,137 @@ bool test_p207_manual_activate ()
 }
 
 
+// ------------------------------------------------------------------ P2-08
+
+// the rebasing layer: fc <-> pkg seq translation + the goto/upload_start
+// decision (sv_supervisor executes whatever plan these produce)
+static bool test_p208_paging_helpers ()
+{
+    std::cout << "test: P2-08 paging helpers ... " << std::flush;
+    const SvPackage pkg = svPackageFromJson(Json::parse(TEST_PACKAGE_P207));
+
+    // svPagedStartMission prefers the op.start mission (main [1,10])
+    const SvMission* m = svPagedStartMission(pkg);
+    ASSERT_TRUE(m != nullptr);
+    ASSERT_EQ(m->id, "main");
+
+    const SvLoadedSegment main_seg = svSegmentFor(*m);
+    ASSERT_TRUE(main_seg.valid);
+    ASSERT_EQ(main_seg.offset, 0);
+    ASSERT_EQ(main_seg.start, 1);
+    ASSERT_EQ(main_seg.end, 10);
+    ASSERT_EQ(main_seg.count, 10);
+
+    // no loaded segment -> identity, both directions
+    const SvLoadedSegment none;
+    ASSERT_EQ(svFcSeqToPkgSeq(7, none), 7);
+    ASSERT_EQ(svFcSeqToPkgSeq(0, none), 0);
+    SvNavPlan plan = svNavPlanForSeq(pkg, false, none, 13);
+    ASSERT_FALSE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, 13);
+
+    // "hi" [11,15] loaded: fc 1..5 <-> pkg 11..15 (offset 10)
+    const SvLoadedSegment hi_seg = svSegmentFor(pkg.missions.at("hi"));
+    ASSERT_EQ(hi_seg.offset, 10);
+    ASSERT_EQ(svFcSeqToPkgSeq(1, hi_seg), 11);
+    ASSERT_EQ(svFcSeqToPkgSeq(5, hi_seg), 15);
+    ASSERT_EQ(svFcSeqToPkgSeq(6, hi_seg), -1);    // outside -> desync bug
+    ASSERT_EQ(svFcSeqToPkgSeq(0, hi_seg), 0);     // home/reset passes through
+
+    // paged, in-segment target -> rebased goto
+    plan = svNavPlanForSeq(pkg, true, hi_seg, 14);
+    ASSERT_FALSE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, 4);
+
+    // paged, out-of-segment target -> upload_start of the owning segment,
+    // start rebased (pkg 27 = lo [26,30] -> fc 2)
+    plan = svNavPlanForSeq(pkg, true, hi_seg, 27);
+    ASSERT_TRUE(plan.upload);
+    ASSERT_TRUE(plan.mission != nullptr);
+    ASSERT_EQ(plan.mission->id, "lo");
+    ASSERT_EQ(plan.fc_seq, 2);
+
+    // same check at a segment boundary (pkg 26 -> fc 1)
+    plan = svNavPlanForSeq(pkg, true, hi_seg, 26);
+    ASSERT_TRUE(plan.upload);
+    ASSERT_EQ(plan.mission->id, "lo");
+    ASSERT_EQ(plan.fc_seq, 1);
+
+    // paged, seq outside every segment -> bug marker, no FC command
+    plan = svNavPlanForSeq(pkg, true, hi_seg, 36);
+    ASSERT_FALSE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, -1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// paged mode widens the activation deadline to cover the adapter's 20 s
+// upload_start budget (the in-layout deadline is 5 s)
+static bool test_p208_paged_activation_budget ()
+{
+    std::cout << "test: P2-08 paged activation budget ... " << std::flush;
+    CSupervisorCore sv;
+    sv.setPagedUploads(true);
+    const int nav_id = startP207RunAndGetNavId(sv);
+    ASSERT_TRUE(nav_id > 0);
+
+    // 6 s in: an in-layout activation would already be FAULT; paged waits
+    std::vector<SvCommand> cmds = sv.onTick(1000 + 6000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    // past 25 s the paged deadline faults
+    cmds = sv.onTick(1000 + 26000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation timeout"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// adapter/supervisor desync (fc seq outside the loaded segment) -> FAULT
+static bool test_p208_adapter_desync_fault ()
+{
+    std::cout << "test: P2-08 adapter desync fault ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAndGetNavId(sv);
+    std::vector<SvCommand> cmds =
+        sv.onAdapterFault("fc seq 99 outside loaded segment main");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+    ASSERT_TRUE(hasJournalContaining(cmds, "outside loaded segment"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// regression: m_segments holds pointers into the missions map - a copied
+// package must rebuild its indexes or missionOfSeq goes dangling (this is
+// exactly what the core does with m_pkg = pkg)
+static bool test_p208_package_copy_indexes ()
+{
+    std::cout << "test: P2-08 package copy keeps indexes ... " << std::flush;
+    SvPackage copy;
+    {
+        SvPackage pkg = svPackageFromJson(Json::parse(TEST_PACKAGE_P207));
+        copy = pkg;
+    }   // pkg dies here - the copy's indexes must point at its own map
+
+    const SvMission* m = copy.missionOfSeq(13);
+    ASSERT_TRUE(m != nullptr);
+    ASSERT_EQ(m->id, "hi");
+    const SvMission* l = copy.missionOfSeq(28);
+    ASSERT_TRUE(l != nullptr);
+    ASSERT_EQ(l->id, "lo");
+    ASSERT_TRUE(copy.missionOfSeq(99) == nullptr);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -1742,6 +1873,10 @@ int main ()
     if (!test_p207_stack_overflow())             return 1;
     if (!test_p207_paused_queue())               return 1;
     if (!test_p207_manual_activate())            return 1;
+    if (!test_p208_paging_helpers())             return 1;
+    if (!test_p208_paged_activation_budget())    return 1;
+    if (!test_p208_adapter_desync_fault())       return 1;
+    if (!test_p208_package_copy_indexes())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

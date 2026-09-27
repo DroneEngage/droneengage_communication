@@ -112,6 +112,11 @@ class CSupervisor
                          const int notification_type = 3 /*NOTIFICATION_TYPE_ERROR*/);
         /// requires-capabilities -> missing namespaces
         std::vector<std::string> missingCapabilities (const SvPackage& pkg) const;
+        /// P2-08: wire {"items":[]} for pkg fc_items[first_seq..last_seq]
+        Json_de fcItemsJson (const SvPackage& pkg, int first_seq, int last_seq) const;
+        /// P2-08: send a "load" action carrying only mission's segment
+        void sendSegmentLoad (const SvPackage& pkg, const SvMission& mission,
+                              const std::string& pkg_text, const std::string& hash);
         void persistPackage (const std::string& pkg_text, const std::string& hash);
         void deletePackageFile ();
         void loadPackageFileAtBoot ();
@@ -134,7 +139,24 @@ class CSupervisor
             SvPackage   pkg;
             std::string pkg_text;
             std::string hash;
+            // P2-08: this load carries only seg's mission segment
+            bool            paged = false;
+            SvLoadedSegment seg;
         } m_load_pending;
+
+        // P2-08 paged mode: the FC holds only m_loaded's segment, rebased
+        // to FC seq 1. While m_upload_pending is active, FC seq reports
+        // are dropped (they may come from either segment) until the
+        // adapter result commits the new segment.
+        bool            m_force_paged = false;   // config sv_force_paged
+        bool            m_paged = false;
+        SvLoadedSegment m_loaded;
+        struct {
+            bool            active = false;
+            int             nav_id = 0;
+            SvLoadedSegment seg;                 // segment being uploaded
+            int             target_pkg_seq = -1; // activation target (pkg seq)
+        } m_upload_pending;
 
         int         m_io_nav_counter = 100000;  // supervisor-owned nav ids
 

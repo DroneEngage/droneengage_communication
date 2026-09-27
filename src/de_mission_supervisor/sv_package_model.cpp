@@ -46,6 +46,26 @@ int optInt (const Json_de& j, const char* key, const int dflt)
 } // namespace
 
 
+SvPackage::SvPackage (const SvPackage& o)
+    : hash(o.hash), op(o.op), role(o.role), vehicle_type(o.vehicle_type),
+      required_caps(o.required_caps), fc_items(o.fc_items),
+      missions(o.missions), rows(o.rows), events(o.events),
+      handlers(o.handlers)
+{
+    buildIndexes();
+}
+
+SvPackage& SvPackage::operator= (const SvPackage& o)
+{
+    if (this == &o) return *this;
+    hash = o.hash; op = o.op; role = o.role; vehicle_type = o.vehicle_type;
+    required_caps = o.required_caps; fc_items = o.fc_items;
+    missions = o.missions; rows = o.rows; events = o.events;
+    handlers = o.handlers;
+    buildIndexes();
+    return *this;
+}
+
 void SvPackage::buildIndexes()
 {
     m_row_by_seq.clear();

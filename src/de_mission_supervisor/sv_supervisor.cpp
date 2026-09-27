@@ -63,6 +63,14 @@ void CSupervisor::init ()
     std::cout << _INFO_CONSOLE_TEXT << "Package file: " << _LOG_CONSOLE_BOLD_TEXT
               << m_package_file_path << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    // P2-08: always run paged (per-segment FC uploads on activate)
+    m_force_paged = jsonConfig.contains("sv_force_paged") &&
+                    jsonConfig["sv_force_paged"].is_boolean() &&
+                    jsonConfig["sv_force_paged"].get<bool>();
+    if (m_force_paged)
+        std::cout << _INFO_CONSOLE_TEXT << "Supervisor: sv_force_paged - "
+                  << "paged mission mode" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
     loadPackageFileAtBoot();
 
     m_tick_exit = false;
@@ -119,13 +127,22 @@ void CSupervisor::loadPackageFileAtBoot ()
         pkg.hash = hash;
 
         // READY without NavLoad - the FC keeps its mission across reboots
-        // (P2-11 adds the check/resync).
+        // (P2-11 adds the check/resync). Paged: the loaded segment is
+        // unknown after a reboot - stay paged with no segment so the next
+        // activation goes through upload_start.
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (m_force_paged)
+            {
+                m_paged = true;
+                m_loaded = SvLoadedSegment();
+                m_core.setPagedUploads(true);
+            }
             cmds = m_core.onPackageLoaded(pkg);
         }
-        journalAppend("boot: v2 package restored - READY (no FC upload)");
+        journalAppend(std::string("boot: v2 package restored - READY (no FC upload)") +
+                      (m_paged ? " [paged: no segment]" : ""));
         execCommands(cmds);
     }
     catch (const std::exception& e)
@@ -239,24 +256,70 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
     // persist atomically before the FC write; deleted again if the load fails
     persistPackage(pkg_text, hash);
 
-    // NavLoad -> de_mavlink nav adapter
+    // P2-08: sv_force_paged skips the full-layout attempt entirely -
+    // the start mission's segment goes up rebased to FC seq 1
+    if (m_force_paged)
+    {
+        const SvMission* start_m = svPagedStartMission(pkg);
+        if (start_m == nullptr)
+        {
+            deletePackageFile();
+            errorToGcs("sv_force_paged: package has no FC segments");
+            return;
+        }
+        journalAppend("sv_force_paged - paged load of mission " + start_m->id);
+        sendSegmentLoad(pkg, *start_m, pkg_text, hash);
+        return;
+    }
+
+    // NavLoad -> de_mavlink nav adapter (full layout; an ack:4 result =
+    // MAV_MISSION_NO_SPACE retries paged, P2-08)
     const int nav_id = ++m_io_nav_counter;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_load_pending = {true, nav_id, nowMs() + SV_LOAD_TIMEOUT_MS,
+                          pkg, pkg_text, hash, false, SvLoadedSegment()};
+    }
+
+    sendNavAction({{"a", "load"}, {"id", nav_id}, {"hash", hash},
+                   {"items", fcItemsJson(pkg, 1, (int) pkg.fc_items.size())}});
+    journalAppend("package upload accepted - nav load id=" + std::to_string(nav_id) +
+                  " hash=" + hash);
+}
+
+
+void CSupervisor::sendSegmentLoad (const SvPackage& pkg, const SvMission& mission,
+                                   const std::string& pkg_text, const std::string& hash)
+{
+    const int nav_id = ++m_io_nav_counter;
+    const SvLoadedSegment seg = svSegmentFor(mission);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_load_pending = {true, nav_id, nowMs() + SV_LOAD_TIMEOUT_MS,
+                          pkg, pkg_text, hash, true, seg};
+    }
+    sendNavAction({{"a", "load"}, {"id", nav_id}, {"hash", hash},
+                   {"items", fcItemsJson(pkg, mission.seg_start, mission.seg_end)}});
+    journalAppend("package upload accepted - nav load id=" + std::to_string(nav_id) +
+                  " hash=" + hash + " paged segment " + mission.id +
+                  " seqs " + std::to_string(mission.seg_start) + "-" +
+                  std::to_string(mission.seg_end));
+}
+
+
+Json_de CSupervisor::fcItemsJson (const SvPackage& pkg, const int first_seq,
+                                  const int last_seq) const
+{
     Json_de items = Json_de::array();
-    for (const SvFcItem& it : pkg.fc_items)
+    for (int s = first_seq; s <= last_seq && s <= (int) pkg.fc_items.size(); ++s)
+    {
+        const SvFcItem& it = pkg.fc_items[s - 1];
         items.push_back({{"c", it.c},
                          {"ft", it.ft},
                          {"mv", Json_de::array({it.mv[0], it.mv[1], it.mv[2], it.mv[3],
                                                 it.mv[4], it.mv[5], it.mv[6]})}});
-
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_lock);
-        m_load_pending = {true, nav_id, nowMs() + SV_LOAD_TIMEOUT_MS,
-                          pkg, pkg_text, hash};
     }
-
-    sendNavAction({{"a", "load"}, {"id", nav_id}, {"hash", hash}, {"items", items}});
-    journalAppend("package upload accepted - nav load id=" + std::to_string(nav_id) +
-                  " hash=" + hash);
+    return items;
 }
 
 
@@ -409,13 +472,30 @@ void CSupervisor::onNavStatus (const Json_de& ms)
 
         // a pending package load owns its nav id range
         bool pending_hit = false;
+        bool pending_paged = false;
         SvPackage pkg;
+        std::string pkg_text, hash;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             pending_hit = m_load_pending.active && nav_id == m_load_pending.nav_id;
             if (pending_hit)
             {
                 pkg = m_load_pending.pkg;
+                pkg_text = m_load_pending.pkg_text;
+                hash = m_load_pending.hash;
+                pending_paged = m_load_pending.paged;
+                if (ok && pending_paged)
+                {
+                    m_paged = true;
+                    m_loaded = m_load_pending.seg;
+                    m_core.setPagedUploads(true);
+                }
+                else if (ok)
+                {
+                    m_paged = false;
+                    m_loaded = SvLoadedSegment();
+                    m_core.setPagedUploads(false);
+                }
                 m_load_pending.active = false;
             }
         }
@@ -430,8 +510,26 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
-                journalAppend("package READY - engine v2");
+                journalAppend(std::string("package READY - engine v2") +
+                              (m_paged ? " (paged: loaded segment " +
+                                         m_loaded.mission + ")" : ""));
                 execCommands(cmds);
+            }
+            else if (!pending_paged && err.rfind("ack:4", 0) == 0)
+            {
+                // MAV_MISSION_NO_SPACE - the whole layout does not fit:
+                // retry paged with the start mission's segment (P2-08)
+                const SvMission* start_m = svPagedStartMission(pkg);
+                if (start_m == nullptr)
+                {
+                    deletePackageFile();
+                    journalAppend("nav load failed: ack:4 and package has no FC segments");
+                    errorToGcs("FC mission load failed: " + err);
+                    return;
+                }
+                journalAppend("full layout rejected (" + err +
+                              ") - paged load of mission " + start_m->id);
+                sendSegmentLoad(pkg, *start_m, pkg_text, hash);
             }
             else
             {
@@ -439,6 +537,50 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 journalAppend("nav load failed: " + err);
                 errorToGcs("FC mission load failed: " + err);
             }
+            return;
+        }
+
+        // P2-08: an in-flight paged segment upload owns its nav id. On
+        // success the new segment becomes m_loaded; the core then gets the
+        // result plus a synthetic current == activation target (the real
+        // FC report may already have passed while the old segment offset
+        // was still in force).
+        bool upload_hit = false;
+        int  upload_target = -1;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (m_upload_pending.active && nav_id == m_upload_pending.nav_id)
+            {
+                upload_hit = true;
+                upload_target = m_upload_pending.target_pkg_seq;
+                if (ok)
+                {
+                    m_loaded = m_upload_pending.seg;
+                    std::string t;
+                    if (ms.contains("hold_ms"))   t += " hold_ms=" + ms["hold_ms"].dump();
+                    if (ms.contains("upload_ms")) t += " upload_ms=" + ms["upload_ms"].dump();
+                    if (ms.contains("start_ms"))  t += " start_ms=" + ms["start_ms"].dump();
+                    journalAppend("segment " + m_loaded.mission + " uploaded, seqs " +
+                                  std::to_string(m_loaded.start) + "-" +
+                                  std::to_string(m_loaded.end) + " (paged)" + t);
+                }
+                m_upload_pending.active = false;
+            }
+        }
+        if (upload_hit)
+        {
+            std::vector<SvCommand> cmds;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                cmds = m_core.onNavResult(nav_id, ok, err, now);
+                if (ok && upload_target >= 1)
+                {
+                    std::vector<SvCommand> c2 =
+                        m_core.onFcCurrent(upload_target, now);
+                    cmds.insert(cmds.end(), c2.begin(), c2.end());
+                }
+            }
+            execCommands(cmds);
             return;
         }
 
@@ -451,25 +593,48 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         return;
     }
 
-    if (e == "current")
+    if (e == "current" || e == "reached")
     {
         if (!ms.contains("seq") || !ms["seq"].is_number()) return;
+        int seq = ms["seq"].get<int>();
         std::vector<SvCommand> cmds;
+        bool drop = false;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            cmds = m_core.onFcCurrent(ms["seq"].get<int>(), now);
-        }
-        execCommands(cmds);
-        return;
-    }
-
-    if (e == "reached")
-    {
-        if (!ms.contains("seq") || !ms["seq"].is_number()) return;
-        std::vector<SvCommand> cmds;
-        {
-            std::lock_guard<std::recursive_mutex> lock(m_lock);
-            cmds = m_core.onFcReached(ms["seq"].get<int>(), now);
+            if (m_upload_pending.active)
+            {
+                // mid-upload the FC reports seqs of a mission whose
+                // rebasing is unknown - drop; the result commit injects
+                // the activation target (P2-08)
+                drop = true;
+            }
+            else if (m_paged && m_loaded.valid && seq > 0)
+            {
+                const int pkg_seq = svFcSeqToPkgSeq(seq, m_loaded);
+                if (pkg_seq < 0)
+                {
+                    // an FC seq outside the loaded segment is a desync bug
+                    journalAppend("fc " + std::string(e == "current" ? "current" : "reached") +
+                                  " seq " + std::to_string(seq) +
+                                  " outside loaded segment " + m_loaded.mission);
+                    if (m_core.engineState() == SvEngineState::RUNNING ||
+                        m_core.engineState() == SvEngineState::PAUSED)
+                    {
+                        cmds = m_core.onAdapterFault(
+                            "fc seq " + std::to_string(seq) +
+                            " outside loaded segment " + m_loaded.mission);
+                    }
+                    drop = true;
+                }
+                else seq = pkg_seq;
+            }
+            if (!drop)
+            {
+                if (e == "current")
+                    cmds = m_core.onFcCurrent(seq, now);
+                else
+                    cmds = m_core.onFcReached(seq, now);
+            }
         }
         execCommands(cmds);
         return;
@@ -627,20 +792,74 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
             break;
 
             case SvCmdKind::NAV_GOTO:
-                sendNavAction({{"a", "goto"}, {"id", c.nav_id},
-                               {"seq", c.seq}, {"auto", c.auto_mode}});
-                break;
+            {
+                // P2-08: the core speaks package seqs; in paged mode a
+                // target inside the loaded segment is a rebased "goto",
+                // outside it is an "upload_start" of the target mission's
+                // segment. A target outside every segment is a desync
+                // bug -> FAULT with no FC command.
+                Json_de ms;
+                std::vector<SvCommand> fault_cmds;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    const SvNavPlan plan = svNavPlanForSeq(
+                        m_core.package(), m_paged, m_loaded, c.seq);
+                    if (plan.upload)
+                    {
+                        m_upload_pending = {true, c.nav_id,
+                                            svSegmentFor(*plan.mission), c.seq};
+                        journalAppend("paged upload_start: mission " +
+                                      plan.mission->id + " seqs " +
+                                      std::to_string(plan.mission->seg_start) + "-" +
+                                      std::to_string(plan.mission->seg_end) +
+                                      " start fc " + std::to_string(plan.fc_seq));
+                        ms = {{"a", "upload_start"}, {"id", c.nav_id},
+                              {"items", fcItemsJson(m_core.package(),
+                                                    plan.mission->seg_start,
+                                                    plan.mission->seg_end)},
+                              {"start", plan.fc_seq}, {"fail", "rtl"}};
+                    }
+                    else if (plan.fc_seq >= 1)
+                    {
+                        ms = {{"a", "goto"}, {"id", c.nav_id},
+                              {"seq", plan.fc_seq}, {"auto", c.auto_mode}};
+                    }
+                    else
+                    {
+                        fault_cmds = m_core.onAdapterFault(
+                            "nav target pkg seq " + std::to_string(c.seq) +
+                            " outside every segment");
+                    }
+                }
+                if (!fault_cmds.empty())
+                {
+                    execCommands(fault_cmds);
+                    break;
+                }
+                if (ms.is_null()) break;
+                sendNavAction(ms);
+            }
+            break;
 
             case SvCmdKind::NAV_HOLD:
                 sendNavAction({{"a", "hold"}, {"id", c.nav_id}});
                 break;
 
             case SvCmdKind::NAV_UNLOAD:
-                sendNavAction({{"a", "unload"}, {"id", c.nav_id}});
-                break;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                m_paged = false;
+                m_loaded = SvLoadedSegment();
+                m_upload_pending.active = false;
+                m_core.setPagedUploads(false);
+            }
+            sendNavAction({{"a", "unload"}, {"id", c.nav_id}});
+            break;
 
             case SvCmdKind::NAV_UPLOAD_START:
-                journalAppend("upload-on-activate not implemented (P2-08)");
+                // unreachable: the core emits NAV_GOTO for every activation
+                // target; paged translation happens in the NAV_GOTO branch
+                journalAppend("BUG: NAV_UPLOAD_START emitted directly");
                 break;
 
             case SvCmdKind::NAV_GUIDED:
@@ -777,6 +996,8 @@ void CSupervisor::sendStatus ()
             j["op"] = pkg.op;
             j["role"] = pkg.role;
         }
+        // P2-08: paged mode - the FC holds only one mission segment
+        if (m_paged) j["paged"] = true;
         j["run"] = m_core.runId();
         j["mis"] = m_core.activeMissionId();
         j["mst"] = svMissionStateName(m_core.missionState());

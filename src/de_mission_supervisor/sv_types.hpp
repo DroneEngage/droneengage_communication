@@ -181,6 +181,10 @@ constexpr size_t SV_PAUSED_QUEUE_MAX = 16;
 // P2-05: max wait for an activation (nav result + current==segment.start)
 constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;
 
+// P2-08: paged mode - an activation is an upload_start (20 s adapter
+// budget) + slack for the current==start report
+constexpr int64_t SV_PAGED_ACTIVATION_TIMEOUT_MS = 25000;
+
 
 /**
  * @brief the compiled per-vehicle package (de.package/2), already hash
@@ -198,6 +202,13 @@ struct SvPackage
     std::vector<SvRow> rows;
     Json_de events;
     Json_de handlers;
+
+    SvPackage() = default;
+    // the indexes hold pointers into missions/rows - a copy must rebuild
+    // them or they dangle into the source object (found in P2-08: the
+    // core stores its own copy of the uploaded package)
+    SvPackage (const SvPackage& o);
+    SvPackage& operator= (const SvPackage& o);
 
     void buildIndexes();
 

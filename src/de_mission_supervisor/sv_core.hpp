@@ -62,6 +62,51 @@ SvHoldDecision svDecideHold (const SvRow& row, int cur_seq, bool event_latched);
  */
 int svResumeTarget (const SvPackage& pkg, int cur_seq);
 
+/**
+ * @brief P2-08 paged mode: which package segment is currently on the FC.
+ *  The FC holds only this segment, rebased so package seq `start` is FC
+ *  seq 1:  fc = pkg - offset, pkg = fc + offset.
+ */
+struct SvLoadedSegment
+{
+    bool        valid = false;
+    std::string mission;    // owning mission id
+    int         offset = 0; // seg_start - 1
+    int         start = 0;  // pkg seq of loaded FC seq 1
+    int         end = 0;    // pkg seq of the last loaded FC item
+    int         count = 0;  // end - start + 1
+};
+
+/// FC seq -> package seq through `loaded`; -1 when the FC seq is outside
+/// the loaded segment (a supervisor/adapter desync -> bug). fc_seq <= 0
+/// (home) passes through unchanged.
+int svFcSeqToPkgSeq (int fc_seq, const SvLoadedSegment& loaded);
+
+/**
+ * @brief P2-08: how to reach package seq `pkg_seq`.
+ *  upload=false, fc_seq>=1 -> plain "goto" at that FC seq.
+ *  upload=true             -> "upload_start" of mission's segment with
+ *                             start=fc_seq (already rebased).
+ *  upload=false, fc_seq<0  -> seq is outside every segment: a bug; the
+ *                             caller faults and sends no FC command.
+ */
+struct SvNavPlan
+{
+    bool upload = false;
+    int  fc_seq = -1;
+    const SvMission* mission = nullptr;
+};
+
+SvNavPlan svNavPlanForSeq (const SvPackage& pkg, bool paged,
+                           const SvLoadedSegment& loaded, int pkg_seq);
+
+/// the mission whose segment gets loaded first in paged mode: the
+/// op.start mission, else the lowest-seg_start mission with a segment.
+const SvMission* svPagedStartMission (const SvPackage& pkg);
+
+/// the loaded-segment descriptor for mission's segment
+SvLoadedSegment svSegmentFor (const SvMission& mission);
+
 
 class CSupervisorCore
 {
@@ -107,6 +152,15 @@ class CSupervisorCore
 
         /// operator "activate <mission>" action (manual trigger)
         std::vector<SvCommand> onActivateMission (const std::string& mission_id, const int64_t now_ms);
+
+        /// P2-08: the IO layer detected an adapter/supervisor desync
+        /// (e.g. an FC seq outside the loaded segment) - always a FAULT
+        std::vector<SvCommand> onAdapterFault (const std::string& reason);
+
+        /// P2-08: paged mode turns activations into adapter uploads -
+        /// the activation deadline must cover the 20 s upload_start
+        /// budget instead of the in-layout goto budget
+        inline void setPagedUploads (const bool on) { m_paged_uploads = on; }
 
         // ---------------- state access
 
@@ -227,6 +281,8 @@ class CSupervisorCore
         // before this deadline or the activation is a FAULT.
         int             m_awaiting_start_seq = -1;
         int64_t         m_activation_deadline_ms = -1;
+        // P2-08: paged mode - activations ride upload_start (20 s budget)
+        bool            m_paged_uploads = false;
 
         std::set<std::string> m_latched;        // D5: latched for the run
         std::vector<SvFrame>  m_stack;          // preemption stack

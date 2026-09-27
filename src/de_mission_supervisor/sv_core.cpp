@@ -33,6 +33,13 @@ void CSupervisorCore::engineTransition (const SvEngineState to, std::vector<SvCo
 void CSupervisorCore::fault (const std::string& err, std::vector<SvCommand>& cmds)
 {
     m_last_error = err;
+    // a fault aborts any pending activation - otherwise the deadline keeps
+    // ticking and a second spurious "activation timeout" FAULT fires
+    m_pending_nav_id = -1;
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+    if (m_mission_state == SvMissionState::ACTIVATING)
+        m_mission_state = SvMissionState::NONE;
     cmds.push_back(SvCommand::journal("FAULT: " + err));
     cmds.push_back(SvCommand::error(err));
     engineTransition(SvEngineState::FAULT, cmds);
@@ -574,6 +581,14 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
 }
 
 
+std::vector<SvCommand> CSupervisorCore::onAdapterFault (const std::string& reason)
+{
+    std::vector<SvCommand> cmds;
+    fault("nav adapter desync: " + reason, cmds);
+    return cmds;
+}
+
+
 std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
@@ -863,7 +878,9 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         go.auto_mode = true;
         m_pending_nav_id = go.nav_id;
         m_awaiting_start_seq = f.resume_seq;
-        m_activation_deadline_ms = now_ms + SV_ACTIVATION_TIMEOUT_MS;
+        m_activation_deadline_ms = now_ms +
+            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                             : SV_ACTIVATION_TIMEOUT_MS);
         cmds.push_back(go);
         cmds.push_back(SvCommand::status());
         return;
@@ -972,6 +989,74 @@ int de::mission_supervisor::svResumeTarget (const SvPackage& pkg, const int cur_
     }
 
     return cur_seq;     // a plain NAV row: re-fly the leg toward cur_seq
+}
+
+
+// ---------------------------------------------------------------- P2-08 paging
+
+// see sv_core.hpp
+int de::mission_supervisor::svFcSeqToPkgSeq (const int fc_seq,
+                                             const SvLoadedSegment& loaded)
+{
+    if (fc_seq <= 0) return fc_seq;             // seq 0 = home/reset
+    if (!loaded.valid) return fc_seq;
+    if (fc_seq > loaded.count) return -1;       // outside the loaded segment
+    return fc_seq + loaded.offset;
+}
+
+
+SvLoadedSegment de::mission_supervisor::svSegmentFor (const SvMission& mission)
+{
+    SvLoadedSegment seg;
+    if (!mission.hasSegment()) return seg;
+    seg.valid   = true;
+    seg.mission = mission.id;
+    seg.offset  = mission.seg_start - 1;
+    seg.start   = mission.seg_start;
+    seg.end     = mission.seg_end;
+    seg.count   = mission.seg_end - mission.seg_start + 1;
+    return seg;
+}
+
+
+const SvMission* de::mission_supervisor::svPagedStartMission (const SvPackage& pkg)
+{
+    const SvMission* first = nullptr;
+    for (const auto& kv : pkg.missions)
+    {
+        const SvMission& m = kv.second;
+        if (!m.hasSegment()) continue;
+        if (m.trigger.type == SvTriggerType::OP_START) return &m;
+        if (first == nullptr || m.seg_start < first->seg_start) first = &m;
+    }
+    return first;
+}
+
+
+SvNavPlan de::mission_supervisor::svNavPlanForSeq (const SvPackage& pkg,
+                                                 const bool paged,
+                                                 const SvLoadedSegment& loaded,
+                                                 const int pkg_seq)
+{
+    SvNavPlan plan;
+    if (!paged || !loaded.valid)
+    {
+        plan.fc_seq = pkg_seq;
+        return plan;
+    }
+    if (pkg_seq >= loaded.start && pkg_seq <= loaded.end)
+    {
+        plan.fc_seq = pkg_seq - loaded.offset;   // in-segment: plain goto
+        return plan;
+    }
+    // outside the loaded segment: the target mission's segment must be
+    // uploaded, rebased to start at FC seq 1
+    const SvMission* m = pkg.missionOfSeq(pkg_seq);
+    if (m == nullptr || !m->hasSegment()) return plan;    // fc_seq -1 = bug
+    plan.upload  = true;
+    plan.mission = m;
+    plan.fc_seq  = pkg_seq - (m->seg_start - 1);
+    return plan;
 }
 
 
@@ -1141,7 +1226,9 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
 
     // in-layout activation: jump to the segment start (never a *.hold -
     // the compiler guarantees segment.start is a NAV item). The FC must
-    // report current == seg_start within SV_ACTIVATION_TIMEOUT_MS.
+    // report current == seg_start within the activation deadline. In paged
+    // mode the IO layer turns this into an upload_start when the segment
+    // is not loaded, so the deadline covers the adapter's 20 s budget.
     SvCommand go;
     go.kind = SvCmdKind::NAV_GOTO;
     go.nav_id = nextNavId();
@@ -1149,7 +1236,9 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     go.auto_mode = true;
     m_pending_nav_id = go.nav_id;
     m_awaiting_start_seq = mission.seg_start;
-    m_activation_deadline_ms = now_ms + SV_ACTIVATION_TIMEOUT_MS;
+    m_activation_deadline_ms = now_ms +
+        (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                         : SV_ACTIVATION_TIMEOUT_MS);
     cmds.push_back(go);
     cmds.push_back(SvCommand::status());
 }

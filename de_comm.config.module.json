@@ -51,6 +51,18 @@
     // Default: "de_plan.json" in the process working directory.
     // "de_plan_file"             : "de_plan.json",
 
+    // "de_package_file" is optional; path where the uploaded de.package/2
+    // is persisted. Default: "de_package.json" next to de_plan_file.
+    // "de_package_file"          : "de_package.json",
+
+    // "sv_force_paged" is optional and default value is false.
+    // When true the mission supervisor always runs in paged mode: the FC
+    // holds only the active mission's segment (rebased to seq 1) and each
+    // activation uploads the target segment (upload_start). When false,
+    // paged mode is still selected automatically if the full layout does
+    // not fit in the FC (MISSION_ACK MAV_MISSION_NO_SPACE).
+    // "sv_force_paged"           : false,
+
     // Static location configuration
     "location": {
         "lng": 1491659260,

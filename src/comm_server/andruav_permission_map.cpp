@@ -16,6 +16,8 @@ static const std::unordered_map<int, uint32_t> s_permissionMap = {
     {TYPE_AndruavMessage_WayPoints,               PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_UploadWayPoints,          PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_Upload_DE_Mission,        PERMISSION_ALLOW_GCS_WP_CONTROL},
+    {TYPE_AndruavMessage_DE_Package_Upload,        PERMISSION_ALLOW_GCS_WP_CONTROL},
+    {TYPE_AndruavMessage_DE_Supervisor_Action,     PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_GuidedPoint,              PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_CirclePoint,              PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_ChangeAltitude,           PERMISSION_ALLOW_GCS_WP_CONTROL},

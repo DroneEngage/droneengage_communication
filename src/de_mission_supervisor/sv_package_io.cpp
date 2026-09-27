@@ -1,0 +1,90 @@
+#include <cctype>
+#include <cstdio>
+#include <openssl/evp.h>
+
+#include "sv_package_io.hpp"
+
+// mirrors de::ANDRUAV_UNIT_TYPE (comm_server/andruav_unit.hpp) - kept local
+// so this module stays free of comm_server dependencies (same pattern as
+// the webclient vehicleClass.ts).
+constexpr int SV_VEHICLE_TYPE_TRI   = 1;
+constexpr int SV_VEHICLE_TYPE_QUAD  = 2;
+constexpr int SV_VEHICLE_TYPE_PLANE = 3;
+constexpr int SV_VEHICLE_TYPE_ROVER = 4;
+constexpr int SV_VEHICLE_TYPE_HELI  = 5;
+constexpr int SV_VEHICLE_TYPE_BOAT  = 6;
+
+std::string de::mission_supervisor::svSha256Hex (const std::string& bytes)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE] = {0};
+    unsigned int digest_len = 0;
+
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
+    EVP_DigestUpdate(ctx, bytes.data(), bytes.size());
+    EVP_DigestFinal_ex(ctx, digest, &digest_len);
+    EVP_MD_CTX_free(ctx);
+
+    char hex[EVP_MAX_MD_SIZE * 2 + 1];
+    for (unsigned int i = 0; i < digest_len; ++i) std::sprintf(hex + i * 2, "%02x", digest[i]);
+    hex[digest_len * 2] = 0;
+    return std::string("sha256:") + hex;
+}
+
+
+std::vector<std::string> de::mission_supervisor::svModuleClassesForCapability (const std::string& capability)
+{
+    if (capability == "camera")         return {"camera"};
+    if (capability == "gpio")           return {"gpio"};
+    if (capability == "payload")        return {"gpio", "fcb"};
+    if (capability == "sdr")            return {"sdr"};
+    if (capability == "sound")          return {"snd"};
+    if (capability == "visual_tracker") return {"trk"};
+    return {};
+}
+
+
+std::string de::mission_supervisor::svVehicleClassName (const int andruav_vehicle_type)
+{
+    switch (andruav_vehicle_type)
+    {
+        case SV_VEHICLE_TYPE_TRI:
+        case SV_VEHICLE_TYPE_QUAD:
+        case SV_VEHICLE_TYPE_HELI:
+            return "copter";
+        case SV_VEHICLE_TYPE_PLANE:
+            return "plane";
+        case SV_VEHICLE_TYPE_ROVER:
+        case SV_VEHICLE_TYPE_BOAT:
+            return "rover";
+        default:
+            return std::string();
+    }
+}
+
+
+std::string de::mission_supervisor::svEventWireName (const std::string& event_name)
+{
+    // "v1.<digits>" -> "<digits>"
+    if (event_name.rfind("v1.", 0) == 0)
+    {
+        const std::string suffix = event_name.substr(3);
+        if (!suffix.empty())
+        {
+            bool digits = true;
+            for (const char c : suffix) if (!std::isdigit((unsigned char) c)) { digits = false; break; }
+            if (digits) return suffix;
+        }
+    }
+    return event_name;
+}
+
+
+std::string de::mission_supervisor::svEventLatchName (const std::string& wire_name)
+{
+    if (wire_name.empty()) return wire_name;
+    bool digits = true;
+    for (const char c : wire_name) if (!std::isdigit((unsigned char) c)) { digits = false; break; }
+    if (digits) return "v1." + wire_name;
+    return wire_name;
+}

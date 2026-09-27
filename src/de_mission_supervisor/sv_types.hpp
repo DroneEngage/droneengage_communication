@@ -163,6 +163,9 @@ struct SvFrame
 // max preemption depth; exceeding it is a FAULT
 constexpr int SV_STACK_MAX = 8;
 
+// P2-05: max wait for an activation (nav result + current==segment.start)
+constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;
+
 
 /**
  * @brief the compiled per-vehicle package (de.package/2), already hash

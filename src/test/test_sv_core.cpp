@@ -450,6 +450,207 @@ bool test_action_id_and_serialization ()
 }
 
 
+// P2-05: helper - load + start + ack the activation nav result
+static int startRunAndGetNavId (CSupervisorCore& sv)
+{
+    sv.onPackageLoaded(loadTestPackage());
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    return nav_id;
+}
+
+
+bool test_p205_step_tracking ()
+{
+    std::cout << "Testing: P2-05 step tracking + anchored rows fire once..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    ASSERT_TRUE(nav_id > 0);
+
+    // goto ack -> ACTIVE
+    sv.onNavResult(nav_id, true, "");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    // fc current = 1 (takeoff): no anchored rows; step updates
+    std::vector<SvCommand> cmds = sv.onFcCurrent(1, 2000);
+    ASSERT_EQ(sv.currentSeq(), 1);
+    ASSERT_EQ(sv.currentStep(), "t");
+
+    // fc current = 2 (w1 start): action row (camera.capture) fires
+    cmds = sv.onFcCurrent(2, 3000);
+    ASSERT_EQ(sv.currentStep(), "w1");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::DISPATCH_ACTION)
+        {
+            ASSERT_EQ(c.row_index, 2);          // manifest row index of the action
+            ASSERT_EQ(c.action_id, "run-1:1:2");
+        }
+
+    // same seq again -> nothing refires
+    cmds = sv.onFcCurrent(2, 3100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+
+    // reached 2 -> emit row fires (go.mark), action does not refire
+    cmds = sv.onFcReached(2, 3200);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::EMIT_EVENT)
+            ASSERT_EQ(c.name, "go.mark");
+
+    // repeated reached -> nothing
+    cmds = sv.onFcReached(2, 3300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p205_end_hold_and_out_of_segment ()
+{
+    std::cout << "Testing: P2-05 end.hold completion + out-of-segment report..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "");
+
+    // jump mid-segment then out
+    sv.onFcCurrent(2, 2000);
+    std::vector<SvCommand> cmds = sv.onFcCurrent(13, 3000);   // outside main [1,8] and alert [9,12]
+    ASSERT_TRUE(hasJournalContaining(cmds, "FC left the active segment"));
+    ASSERT_TRUE(sv.lastError().find("FC left the active segment") != std::string::npos);
+
+    // back into the segment clears nothing but stops reporting
+    sv.onFcCurrent(5, 3100);
+
+    // end.hold seq=6 (row kind end.hold, mission main) -> completed
+    cmds = sv.onFcCurrent(6, 4000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(sv.activeMissionId().empty());
+    // engine stays RUNNING and idle
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p205_activation_deadline ()
+{
+    std::cout << "Testing: P2-05 activation deadline -> FAULT..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    ASSERT_TRUE(nav_id > 0);
+
+    // result arrives ok but the FC never reports current == 1 within 5 s
+    sv.onNavResult(nav_id, true, "");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    std::vector<SvCommand> cmds = sv.onTick(1000 + 4000);   // 4 s - still fine
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 0);
+
+    cmds = sv.onTick(1000 + 5001);                          // past the deadline
+    ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.lastError().find("activation timeout") != std::string::npos);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p205_activation_confirmed_by_current ()
+{
+    std::cout << "Testing: P2-05 activation confirmed by current==start, deadline cleared..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "");
+
+    // FC reports current == segment start (1) before the deadline
+    std::vector<SvCommand> cmds = sv.onFcCurrent(1, 2000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
+
+    // tick far past the deadline -> no fault
+    cmds = sv.onTick(1000 + 60000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p205_reactivation_refires_rows ()
+{
+    std::cout << "Testing: P2-05 a new activation re-arms anchored rows..." << std::endl;
+
+    CSupervisorCore sv;
+    int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "");
+
+    // fire the start-anchored action on seq 2
+    std::vector<SvCommand> cmds = sv.onFcCurrent(2, 2000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+
+    // complete the mission (end.hold at seq 6)
+    sv.onFcCurrent(6, 3000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+
+    // re-activate "main" manually -> rows re-arm
+    cmds = sv.onActivateMission("main", 4000);
+    int nav2 = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav2 = c.nav_id;
+    ASSERT_TRUE(nav2 > nav_id);
+    sv.onNavResult(nav2, true, "");
+
+    // seq 2 again: the action fires a second time (new activation)
+    cmds = sv.onFcCurrent(2, 5000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p205_disarm_completes_run ()
+{
+    std::cout << "Testing: P2-05 disarm -> COMPLETED, restart allowed..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::vector<SvCommand> cmds = sv.onVehicleDisarmed(9000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+    ASSERT_TRUE(hasJournalContaining(cmds, "completed"));
+
+    // disarm outside a run is a no-op
+    cmds = sv.onVehicleDisarmed(9100);
+    ASSERT_EQ(cmds.size(), 0u);
+
+    // a new run is allowed from COMPLETED
+    cmds = sv.onStart("run-2", 9500);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(sv.runId(), "run-2");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -463,6 +664,12 @@ int main ()
     if (!test_gate_stub())                 return 1;
     if (!test_preemption_stack())          return 1;
     if (!test_action_id_and_serialization()) return 1;
+    if (!test_p205_step_tracking())              return 1;
+    if (!test_p205_end_hold_and_out_of_segment()) return 1;
+    if (!test_p205_activation_deadline())        return 1;
+    if (!test_p205_activation_confirmed_by_current()) return 1;
+    if (!test_p205_reactivation_refires_rows())  return 1;
+    if (!test_p205_disarm_completes_run())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

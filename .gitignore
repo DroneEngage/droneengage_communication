@@ -20,4 +20,5 @@ wiki/local_wiki
 
 # standalone test build outputs
 src/test/test_sv_core
+src/test/test_sv_package
 src/test/*.o

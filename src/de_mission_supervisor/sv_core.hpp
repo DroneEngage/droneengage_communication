@@ -15,9 +15,9 @@
  * (P2-0x)" so the seams stay visible:
  *   trigger matching / preemption / resume  -> P2-07
  *   gate & branch release                   -> P2-06
- *   step tracking / actions / emits         -> P2-05
  *   upload-on-activate (segment-less)       -> P2-08
  *   guided behaviours                       -> P2-09
+ * (step tracking / actions / emits landed in P2-05.)
  */
 
 #include <cstdint>
@@ -50,7 +50,8 @@ class CSupervisorCore
         /// back to v1: READY/COMPLETED/STOPPED/FAULT -> NO_PACKAGE.
         std::vector<SvCommand> onPackageUnloaded ();
 
-        /// READY -> RUNNING; clears the latch, starts a run, feeds "op.start".
+        /// READY/COMPLETED/STOPPED -> RUNNING; clears the latch, starts a run,
+        /// feeds "op.start".
         std::vector<SvCommand> onStart (const std::string& run_id, const int64_t now_ms);
 
         /// RUNNING/PAUSED/FAULT -> STOPPED; no FC command (the vehicle keeps
@@ -70,6 +71,9 @@ class CSupervisorCore
         std::vector<SvCommand> onNavResult (const int nav_id, const bool ok, const std::string& err);
         std::vector<SvCommand> onTick (const int64_t now_ms);
 
+        /// mode status edge: a disarm during a run -> COMPLETED (P2-05)
+        std::vector<SvCommand> onVehicleDisarmed (const int64_t now_ms);
+
         /// operator "activate <mission>" action (manual trigger)
         std::vector<SvCommand> onActivateMission (const std::string& mission_id, const int64_t now_ms);
 
@@ -81,6 +85,7 @@ class CSupervisorCore
         inline const std::string& activeMissionId() const { return m_active_mission; }
         inline const std::string& lastError() const { return m_last_error; }
         inline int currentSeq() const             { return m_current_seq; }
+        inline const std::string& currentStep() const { return m_current_step; }
         inline int lastReachedSeq() const         { return m_last_reached_seq; }
         inline int pendingNavId() const           { return m_pending_nav_id; }
         inline int activationNo() const           { return m_activation_no; }
@@ -108,6 +113,9 @@ class CSupervisorCore
         void evaluateGates (const int64_t now_ms, std::vector<SvCommand>& cmds);
         void beginActivation (const SvMission& mission, const int64_t now_ms,
                               std::vector<SvCommand>& cmds);
+        /// run every not-yet-fired emit/action row anchored at seq (P2-05)
+        void dispatchAnchored (const int seq, const std::string& on,
+                               std::vector<SvCommand>& cmds);
         void engineTransition (const SvEngineState to, std::vector<SvCommand>& cmds);
         void fault (const std::string& err, std::vector<SvCommand>& cmds);
         int  nextNavId ();
@@ -128,7 +136,17 @@ class CSupervisorCore
         int             m_emit_counter = 0;
 
         int             m_current_seq = -1;     // last MISSION_CURRENT
+        std::string     m_current_step;         // manifest step of m_current_seq
         int             m_last_reached_seq = -1;
+
+        // P2-05: manifest row indices already dispatched this activation;
+        // cleared by beginActivation so a re-activation fires them again.
+        std::set<int>   m_fired_rows;
+
+        // P2-05: after NAV_GOTO the FC must report current == segment start
+        // before this deadline or the activation is a FAULT.
+        int             m_awaiting_start_seq = -1;
+        int64_t         m_activation_deadline_ms = -1;
 
         std::set<std::string> m_latched;        // D5: latched for the run
         std::vector<SvFrame>  m_stack;          // preemption stack

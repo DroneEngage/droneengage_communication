@@ -3,6 +3,7 @@
 #include <plog/Log.h>
 
 #include "../de_general_mission_planner/mission_manager_base.hpp"
+#include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../global.hpp"
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
@@ -321,9 +322,17 @@ void de::andruav_servers::CAndruavParser::parseCommand(
       // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
       if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender_party_id)) {
         std::string event_id = cmd["d"].get<std::string>();
-      
-        // Check if there's additional message data
-        if (validateField(cmd, "m", Json_de::value_t::object)) {
+
+        if (mission_supervisor::CSupervisor::getInstance().isV2()) {
+          // v2 engine owns events: route to the supervisor instead of the
+          // v1 fireWaitingCommands (P2-05).
+          const Json_de payload =
+              (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
+              : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
+                                                              : Json_de::object();
+          mission_supervisor::CSupervisor::getInstance().onExternalEvent(
+              event_id, payload, sender_party_id);
+        } else if (validateField(cmd, "m", Json_de::value_t::object)) {
           // Fire event with message data
           mission::CMissionManagerBase::getInstance().fireWaitingCommands(
               event_id, cmd["m"]);
@@ -445,6 +454,40 @@ void de::andruav_servers::CAndruavParser::parseCommand(
               << "DroneEngage Mission-Upload: " << plan_object.dump()
               << std::endl;
 #endif
+  } break;
+
+  case TYPE_AndruavMessage_DE_Package_Upload: {
+    /**
+     * @brief de.package/2 upload (P2-03). CSupervisor validates hash,
+     *  vehicle class and engine state, persists the package and sends the
+     *  nav-adapter load. The message is NOT forwarded to de_mavlink -
+     *  the supervisor drives the FC through NAV_ADAPTER_ACTION (6540).
+     */
+
+    de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();
+    de::ANDRUAV_UNIT_INFO &unit_info = andruavMe.getUnitInfo();
+
+    if (unit_info.is_gcs_blocked)
+      break;
+
+    mission_supervisor::CSupervisor::getInstance().onPackageUpload(
+        jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD]);
+  } break;
+
+  case TYPE_AndruavMessage_DE_Supervisor_Action: {
+    /**
+     * @brief run control (P2-05): start/stop/pause/resume/activate/fire/
+     *  clear/status/journal.
+     */
+
+    de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();
+    de::ANDRUAV_UNIT_INFO &unit_info = andruavMe.getUnitInfo();
+
+    if (unit_info.is_gcs_blocked)
+      break;
+
+    mission_supervisor::CSupervisor::getInstance().onSupervisorAction(
+        sender_party_id, jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD]);
   } break;
   }
 }

@@ -1,0 +1,158 @@
+#ifndef SV_SUPERVISOR_H_
+#define SV_SUPERVISOR_H_
+
+/**
+ * @file sv_supervisor.hpp
+ * @brief CSupervisor - the mission-supervisor IO shell (TASK-P2-03/05).
+ *
+ * Owns the pure CSupervisorCore plus everything the core must not touch:
+ * sockets (nav adapter actions, GCS status/journal/error), the package
+ * file, module-command dispatch, the event bus and a 10 Hz tick thread.
+ *
+ * Engine selection: v2 is active while a package is loaded (any state
+ * after NO_PACKAGE) or a NavLoad is in flight. Everything else is v1.
+ *
+ * Threading (TASK-P2-05): one std::recursive_mutex guards the core and
+ * the run state. Every public input follows the same pattern:
+ *   { lock; cmds = m_core.onX(...); } execCommands(cmds);
+ * Commands execute AFTER the lock is released, because execution calls
+ * back into de_comm (module forwarding, GCS send) and may recursively
+ * feed the core again (EMIT_EVENT -> onEvent). journalAppend re-locks
+ * briefly on its own.
+ */
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "../de_common/helpers/json_nlohmann.hpp"
+#include "sv_types.hpp"
+#include "sv_commands.hpp"
+#include "sv_core.hpp"
+
+namespace de
+{
+namespace mission_supervisor
+{
+
+class CSupervisor
+{
+    public:
+        static CSupervisor& getInstance()
+        {
+            static CSupervisor instance;
+            return instance;
+        }
+
+        CSupervisor(CSupervisor const&)         = delete;
+        void operator=(CSupervisor const&)      = delete;
+
+    public:
+
+        /// config-dependent init; call once after config is loaded
+        void init ();
+        void uninit ();
+
+        // ------------------------------------------------ engine query
+
+        /// a v2 package is loaded (any state) or a NavLoad is in flight
+        bool isV2 () const;
+        /// v2 engine is RUNNING or PAUSED
+        bool isV2Running () const;
+        /// a 1085 upload was accepted and its NavLoad is awaiting result
+        bool isV2Loading () const;
+
+        // ------------------------------------------------ inputs
+
+        /// GCS 1085 DE_Package_Upload (ms payload)
+        void onPackageUpload (const Json_de& cmd);
+        /// GCS 1086 DE_Supervisor_Action (ms payload)
+        void onSupervisorAction (const std::string& sender, const Json_de& cmd);
+        /// intermodule 6541 NAV_ADAPTER_STATUS (ms payload)
+        void onNavStatus (const Json_de& ms);
+        /// Sync_EventFire while v2 active (name already mapped to latch form)
+        void onExternalEvent (const std::string& d, const Json_de& payload,
+                              const std::string& src);
+
+        /**
+         * @brief guard for messages arriving from the comm server, called
+         *  BEFORE both CAndruavParser::parseCommand and the module
+         *  forwarding in andruav_comm_server.cpp (both call sites).
+         *
+         *  true  = drop the message entirely (v2 owns the mission, or the
+         *          message is intermodule-only).
+         *  false = let it through. Side effect: a GCS-sourced v1 mission
+         *          upload (1046/1075) while a v2 package sits idle unloads
+         *          the v2 package first (NavUnload + delete the package
+         *          file), so the forwarded upload lands on a v1 engine.
+         */
+        bool shouldBlockServerMessage (const int message_type,
+                                       const std::string& sender);
+
+        /// 10 Hz tick body (also the thread entry)
+        void onTick ();
+
+    private:
+        CSupervisor() = default;
+
+        // -------- command execution (called WITHOUT the lock held)
+        void execCommands (const std::vector<SvCommand>& cmds);
+        void sendNavAction (const Json_de& ms);
+        void dispatchActionRow (const SvCommand& c);
+        void emitEvent (const SvCommand& c);
+        void sendStatus ();
+        void sendJournalPage (const std::string& target, const int64_t from);
+
+        // -------- helpers
+        void journalAppend (const std::string& line);
+        void errorToGcs (const std::string& text,
+                         const int notification_type = 3 /*NOTIFICATION_TYPE_ERROR*/);
+        /// requires-capabilities -> missing namespaces
+        std::vector<std::string> missingCapabilities (const SvPackage& pkg) const;
+        void persistPackage (const std::string& pkg_text, const std::string& hash);
+        void deletePackageFile ();
+        void loadPackageFileAtBoot ();
+        int64_t nowMs () const;
+        std::string makeRunId ();
+
+    private:
+
+        mutable std::recursive_mutex m_lock;
+
+        CSupervisorCore  m_core;
+
+        std::string      m_package_file_path;   // config de_package_file
+
+        // a 1085 upload whose NavLoad is awaiting the adapter result
+        struct {
+            bool        active = false;
+            int         nav_id = 0;
+            int64_t     deadline_ms = 0;
+            SvPackage   pkg;
+            std::string pkg_text;
+            std::string hash;
+        } m_load_pending;
+
+        int         m_io_nav_counter = 100000;  // supervisor-owned nav ids
+
+        // last nav-adapter "mode" status (armed gate for start, P2-05)
+        bool        m_nav_hello_seen = false;
+        bool        m_last_armed = false;
+        bool        m_last_flying = false;
+        int         m_last_mode = -1;
+
+        std::deque<std::string> m_journal;      // bounded run journal
+        int64_t     m_journal_total = 0;        // lines ever appended
+
+        std::thread m_tick_thread;
+        std::atomic<bool> m_tick_exit {false};
+        bool        m_initialized = false;
+};
+
+} // namespace mission_supervisor
+} // namespace de
+
+#endif // SV_SUPERVISOR_H_

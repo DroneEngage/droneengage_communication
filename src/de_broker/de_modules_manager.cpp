@@ -28,6 +28,7 @@
 #include "../comm_server/andruav_auth.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
+#include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
 
@@ -1123,24 +1124,39 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                     // string droneengage event format.
                     const std::string d = cmd["d"].get<std::string>();
 
-                    // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
-                    // dispatch "tr": "reached" module items. d_f_ms received via
-                    // the server path (andruav_parser) never reaches this code.
-                    if ((d == DRONE_MISSION_STARTED)
-                        && cmd.contains("m") && cmd["m"].is_object()
-                        && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                    if (mission_supervisor::CSupervisor::getInstance().isV2())
                     {
-                        mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
-                            std::to_string(cmd["m"]["sequence"].get<int>()));
-                    }
-
-                    if (cmd.contains("m") && cmd["m"].is_object())
-                    {
-                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                        // v2 engine owns events while a package is loaded:
+                        // route to the supervisor instead of the v1
+                        // fireWaitingCommands (P2-05). reached/current still
+                        // arrive as NAV_ADAPTER_STATUS (6541).
+                        const Json_de payload =
+                            (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
+                          : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
+                                                                          : Json_de::object();
+                        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
                     }
                     else
                     {
-                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
+                        // dispatch "tr": "reached" module items. d_f_ms received via
+                        // the server path (andruav_parser) never reaches this code.
+                        if ((d == DRONE_MISSION_STARTED)
+                            && cmd.contains("m") && cmd["m"].is_object()
+                            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                        {
+                            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
+                                std::to_string(cmd["m"]["sequence"].get<int>()));
+                        }
+
+                        if (cmd.contains("m") && cmd["m"].is_object())
+                        {
+                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                        }
+                        else
+                        {
+                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                        }
                     }
                 }
             }
@@ -1149,6 +1165,19 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             {
                 // broadcast to other units on the system.
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_NAV_ADAPTER_STATUS:
+        {
+            // intermodule-only (P2-03/04): feed the mission supervisor and
+            // forward to other subscribed modules; never relay to the
+            // comm server.
+            mission_supervisor::CSupervisor::getInstance().onNavStatus(ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
             }
         }
         break;
@@ -1496,24 +1525,39 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                     // string droneengage event format.
                     const std::string d = cmd["d"].get<std::string>();
 
-                    // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
-                    // dispatch "tr": "reached" module items. d_f_ms received via
-                    // the server path (andruav_parser) never reaches this code.
-                    if ((d == DRONE_MISSION_STARTED)
-                        && cmd.contains("m") && cmd["m"].is_object()
-                        && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                    if (mission_supervisor::CSupervisor::getInstance().isV2())
                     {
-                        mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
-                            std::to_string(cmd["m"]["sequence"].get<int>()));
-                    }
-
-                    if (cmd.contains("m") && cmd["m"].is_object())
-                    {
-                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                        // v2 engine owns events while a package is loaded:
+                        // route to the supervisor instead of the v1
+                        // fireWaitingCommands (P2-05). reached/current still
+                        // arrive as NAV_ADAPTER_STATUS (6541).
+                        const Json_de payload =
+                            (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
+                          : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
+                                                                          : Json_de::object();
+                        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
                     }
                     else
                     {
-                        mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
+                        // dispatch "tr": "reached" module items. d_f_ms received via
+                        // the server path (andruav_parser) never reaches this code.
+                        if ((d == DRONE_MISSION_STARTED)
+                            && cmd.contains("m") && cmd["m"].is_object()
+                            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+                        {
+                            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
+                                std::to_string(cmd["m"]["sequence"].get<int>()));
+                        }
+
+                        if (cmd.contains("m") && cmd["m"].is_object())
+                        {
+                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+                        }
+                        else
+                        {
+                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+                        }
                     }
                 }
             }
@@ -1522,6 +1566,19 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             {
                 // broadcast to other units on the system.
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_NAV_ADAPTER_STATUS:
+        {
+            // intermodule-only (P2-03/04): feed the mission supervisor and
+            // forward to other subscribed modules; never relay to the
+            // comm server.
+            mission_supervisor::CSupervisor::getInstance().onNavStatus(ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
             }
         }
         break;
@@ -2044,7 +2101,16 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
         Json_de event_msg = {{"d", event_sid}};
         de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
             std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
-        mission::CMissionManagerBase::getInstance().fireWaitingCommands(event_sid);
+        if (mission_supervisor::CSupervisor::getInstance().isV2())
+        {
+            // v2 engine owns events while a package is loaded (P2-05).
+            mission_supervisor::CSupervisor::getInstance().onExternalEvent(
+                event_sid, Json_de::object(), "self");
+        }
+        else
+        {
+            mission::CMissionManagerBase::getInstance().fireWaitingCommands(event_sid);
+        }
     }
     
     MODULE_ITEM_LIST::iterator it;

@@ -1,0 +1,229 @@
+/**
+ * @file test_sv_package.cpp
+ * @brief standalone tests for the supervisor package IO helpers (P2-03)
+ *        and the legacy action bridge (P2-05).
+ *
+ * Build & run:  make -C src/test sv-package   &&   ./src/test/test_sv_package
+ */
+#include <iostream>
+#include <string>
+
+#include "../de_common/helpers/json_nlohmann.hpp"
+#include "../de_common/de_databus/messages.hpp"
+#include "../de_mission_supervisor/sv_types.hpp"
+#include "../de_mission_supervisor/sv_package_io.hpp"
+#include "../de_mission_supervisor/sv_package_model.hpp"
+#include "../de_mission_supervisor/sv_action_bridge.hpp"
+
+using namespace de::mission_supervisor;
+using Json = nlohmann::json;
+
+#define ASSERT_TRUE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::cerr << "ASSERTION FAILED: " << #condition << " at line " << __LINE__ << std::endl; \
+            return false; \
+        } \
+    } while(0)
+
+#define ASSERT_FALSE(condition) ASSERT_TRUE(!(condition))
+#define ASSERT_EQ(val1, val2) ASSERT_TRUE((val1) == (val2))
+
+
+// Phase-1 golden-package shape, shrunk
+static const char* TEST_PKG = R"json(
+{
+  "schema": "de.package/2", "op": "op1", "role": "solo",
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [{"c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30]}],
+  "missions": {"m": {"trigger": {"type": "op.start"}, "segment": {"start": 1, "end": 1}, "end_state": "hold"}},
+  "manifest": [{"seq": 1, "mission": "m", "step": "t", "kind": "nav.takeoff"}],
+  "events": {}, "handlers": {}
+})json";
+
+
+bool test_sha256 ()
+{
+    std::cout << "Testing: svSha256Hex format + sensitivity..." << std::endl;
+
+    const std::string h1 = svSha256Hex(TEST_PKG);
+    ASSERT_TRUE(h1.rfind("sha256:", 0) == 0);
+    ASSERT_EQ(h1.size(), (size_t)(7 + 64));
+
+    // same bytes -> same hash
+    ASSERT_EQ(h1, svSha256Hex(std::string(TEST_PKG)));
+
+    // one byte changed -> mismatch
+    std::string tampered = TEST_PKG;
+    tampered[40] = 'X';
+    ASSERT_TRUE(svSha256Hex(tampered) != h1);
+
+    // known vector: sha256("") = e3b0c4...
+    ASSERT_EQ(svSha256Hex(""),
+              std::string("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_vehicle_class_map ()
+{
+    std::cout << "Testing: ANDRUAV vehicle type -> package class..." << std::endl;
+
+    ASSERT_EQ(svVehicleClassName(1), "copter");   // TRI
+    ASSERT_EQ(svVehicleClassName(2), "copter");   // QUAD
+    ASSERT_EQ(svVehicleClassName(5), "copter");   // HELI
+    ASSERT_EQ(svVehicleClassName(3), "plane");    // PLANE
+    ASSERT_EQ(svVehicleClassName(4), "rover");    // ROVER
+    ASSERT_EQ(svVehicleClassName(6), "rover");    // BOAT
+    ASSERT_EQ(svVehicleClassName(0), "");         // UNKNOWN
+    ASSERT_EQ(svVehicleClassName(999), "");       // GCS
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_capability_map ()
+{
+    std::cout << "Testing: requires -> module-class map..." << std::endl;
+
+    ASSERT_EQ(svModuleClassesForCapability("camera"),  (std::vector<std::string>{"camera"}));
+    ASSERT_EQ(svModuleClassesForCapability("gpio"),    (std::vector<std::string>{"gpio"}));
+    ASSERT_EQ(svModuleClassesForCapability("payload"), (std::vector<std::string>{"gpio", "fcb"}));
+    ASSERT_EQ(svModuleClassesForCapability("sdr"),     (std::vector<std::string>{"sdr"}));
+    ASSERT_EQ(svModuleClassesForCapability("sound"),   (std::vector<std::string>{"snd"}));
+    ASSERT_EQ(svModuleClassesForCapability("visual_tracker"), (std::vector<std::string>{"trk"}));
+    ASSERT_TRUE(svModuleClassesForCapability("unknown_ns").empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_event_name_mapping ()
+{
+    std::cout << "Testing: v1.<int> wire mapping both ways..." << std::endl;
+
+    ASSERT_EQ(svEventWireName("v1.7"), "7");
+    ASSERT_EQ(svEventWireName("go.mark"), "go.mark");
+    ASSERT_EQ(svEventWireName("v1.abc"), "v1.abc");   // not a number: unchanged
+    ASSERT_EQ(svEventWireName("v1."), "v1.");
+
+    ASSERT_EQ(svEventLatchName("7"), "v1.7");
+    ASSERT_EQ(svEventLatchName("go.mark"), "go.mark");
+    ASSERT_EQ(svEventLatchName("v1.7"), "v1.7");      // already latched form
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_bridge_actions ()
+{
+    std::cout << "Testing: legacy action bridge builders..." << std::endl;
+
+    SvRow row;
+    row.seq = -1; row.at_seq = 2; row.on = "start"; row.mission = "m"; row.step = "w";
+
+    // camera.capture
+    row.extra = {{"do", "camera.capture"}};
+    SvActionDispatch d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_Ctrl_Cameras);
+    ASSERT_EQ(d.cmd["a"], "");
+    ASSERT_EQ(d.cmd["b"], 1);
+    ASSERT_EQ(d.cmd["c"], 0);
+
+    // camera.record on:true -> RemoteExecute RECORDVIDEO
+    row.extra = {{"do", "camera.record"}, {"with", {{"on", true}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_RemoteExecute);
+    ASSERT_EQ(d.cmd["C"], 111);
+    ASSERT_EQ(d.cmd["Act"], true);
+
+    // camera.record missing 'on' -> BAD_ARGS
+    row.extra = {{"do", "camera.record"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
+
+    // gpio.write pin number
+    row.extra = {{"do", "gpio.write"}, {"with", {{"pin", 7}, {"value", 1}, {"pwm", 512}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_GPIO_ACTION);
+    ASSERT_EQ(d.cmd["a"], 2);
+    ASSERT_EQ(d.cmd["p"], 7);
+    ASSERT_EQ(d.cmd["v"], 1);
+    ASSERT_EQ(d.cmd["d"], 512);
+
+    // gpio.write pin name + no pwm
+    row.extra = {{"do", "gpio.write"}, {"with", {{"pin", "buzzer"}, {"value", 0}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.cmd["n"], "buzzer");
+    ASSERT_FALSE(d.cmd.contains("p"));
+    ASSERT_FALSE(d.cmd.contains("d"));
+
+    // sound.say
+    row.extra = {{"do", "sound.say"}, {"with", {{"text", "one"}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_SOUND_TEXT_TO_SPEECH);
+    ASSERT_EQ(d.cmd["t"], "one");
+
+    // payload.release / sdr.scan / visual_tracker.* -> unsupported Phase 3
+    for (const char* act : {"payload.release", "sdr.scan", "visual_tracker.track"})
+    {
+        row.extra = {{"do", act}};
+        d = svBuildActionCommand(row);
+        ASSERT_TRUE(d.result == SvBridgeResult::UNSUPPORTED);
+        ASSERT_TRUE(d.note.find("Phase 3") != std::string::npos);
+    }
+
+    // unknown -> unsupported
+    row.extra = {{"do", "warp.engage"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::UNSUPPORTED);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_persisted_shape ()
+{
+    std::cout << "Testing: persisted {pkg,hash} round-trips the loader..." << std::endl;
+
+    const std::string pkg_text = TEST_PKG;
+    const std::string hash = svSha256Hex(pkg_text);
+    const Json stored = {{"pkg", pkg_text}, {"hash", hash}};
+
+    // simulate the boot reload path
+    const Json s = Json::parse(stored.dump());
+    ASSERT_EQ(s["hash"].get<std::string>(), svSha256Hex(s["pkg"].get<std::string>()));
+    SvPackage pkg = svPackageFromJson(Json::parse(s["pkg"].get<std::string>()));
+    ASSERT_EQ(pkg.op, "op1");
+    ASSERT_EQ(pkg.fc_items.size(), 1u);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+int main ()
+{
+    std::cout << "=== Supervisor package IO + bridge tests (P2-03/P2-05) ===" << std::endl;
+
+    if (!test_sha256())             return 1;
+    if (!test_vehicle_class_map())  return 1;
+    if (!test_capability_map())     return 1;
+    if (!test_event_name_mapping()) return 1;
+    if (!test_bridge_actions())     return 1;
+    if (!test_persisted_shape())    return 1;
+
+    std::cout << "=== all tests passed ===" << std::endl;
+    return 0;
+}

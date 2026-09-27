@@ -19,6 +19,7 @@
 #include "andruav_auth.hpp"
 #include "andruav_unit.hpp"
 #include "../de_broker/de_modules_manager.hpp"
+#include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "andruav_comm_server.hpp"
 #include "andruav_facade.hpp"
 #include "andruav_parser.hpp"
@@ -315,22 +316,29 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
                 return;
             }
 
-            switch (command_type)
+            // P2-03/P2-05: the mission supervisor may claim or drop a server
+            // message entirely (v1 mission uploads while a v2 package is
+            // active, intermodule-only types). A pass-through v1 upload
+            // unloads the v2 package inside the call, before forwarding.
+            if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender))
             {
-                case TYPE_AndruavMessage_RemoteExecute:
+                switch (command_type)
                 {
-                    CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, jMsg);
-                }
-                break;
+                    case TYPE_AndruavMessage_RemoteExecute:
+                    {
+                        CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, jMsg);
+                    }
+                    break;
 
-                default:
-                {
-                    CAndruavParser::getInstance().parseCommand(sender, command_type, jMsg);
+                    default:
+                    {
+                        CAndruavParser::getInstance().parseCommand(sender, command_type, jMsg);
+                    }
+                    break;
                 }
-                break;
+
+                de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type,  message, datalength, std::string());
             }
-
-            de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type,  message, datalength, std::string());
         }
     }
 
@@ -440,22 +448,29 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
             return;
         }
 
-        switch (command_type)
+        // P2-03/P2-05: the mission supervisor may claim or drop a server
+        // message entirely (v1 mission uploads while a v2 package is
+        // active, intermodule-only types). A pass-through v1 upload
+        // unloads the v2 package inside the call, before forwarding.
+        if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender))
         {
-            case TYPE_AndruavMessage_RemoteExecute:
+            switch (command_type)
             {
-                CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, jMsg);
-            }
-            break;
+                case TYPE_AndruavMessage_RemoteExecute:
+                {
+                    CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, jMsg);
+                }
+                break;
 
-            default:
-            {
-                CAndruavParser::getInstance().parseCommand(sender, command_type, jMsg);
+                default:
+                {
+                    CAndruavParser::getInstance().parseCommand(sender, command_type, jMsg);
+                }
+                break;
             }
-            break;
+
+            de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type,  jsonMessage.c_str(), jsonMessage.length(), std::string());
         }
-
-        de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(sender, command_type,  jsonMessage.c_str(), jsonMessage.length(), std::string());
     }
 }
 

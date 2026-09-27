@@ -41,6 +41,7 @@
 #include "./notification_module/buzzer.hpp"
 #include "./de_general_mission_planner/mission_file.hpp"
 #include "./de_general_mission_planner/mission_manager_base.hpp"
+#include "./de_mission_supervisor/sv_supervisor.hpp"
 #include <plog/Log.h> 
 #include "plog/Initializers/RollingFileInitializer.h"
 
@@ -602,8 +603,14 @@ void init (int argc, char *argv[])
         std::cout << _INFO_CONSOLE_TEXT << "Mission file: " << _LOG_CONSOLE_BOLD_TEXT << std::filesystem::absolute(de::mission::CMissionFile::getInstance().getMissionFilePath()) << _NORMAL_CONSOLE_TEXT_ << std::endl;
     }
 
-    readSavedMission();
-            
+    // Mission supervisor (P2-03/05): restores a persisted de.package/2 into
+    // READY when one verifies; the v1 plan file is skipped while v2 is active.
+    de::mission_supervisor::CSupervisor::getInstance().init();
+    if (!de::mission_supervisor::CSupervisor::getInstance().isV2())
+    {
+        readSavedMission();
+    }
+
 }
 
 

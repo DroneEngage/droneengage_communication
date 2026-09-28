@@ -682,6 +682,10 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     m_core.setPagedUploads(false);
                 }
                 m_load_pending.active = false;
+                // a load result re-establishes what the FC holds (verified
+                // readback on ok, untouched FC on fail) - a leftover
+                // upload_start pending flag from a lost result is dead
+                m_upload_pending.active = false;
             }
         }
         if (pending_hit)
@@ -1062,6 +1066,18 @@ void CSupervisor::onTick ()
             cmds.push_back(SvCommand::journal("nav load timed out"));
         }
 
+        // P2-08: an upload_start whose result never arrives (the adapter
+        // itself bounds the action at 20 s, so past the deadline the
+        // result was lost) must not leave the seq-report drop gate stuck
+        // forever - release it so the FC's reports flow again. m_loaded
+        // may be stale now; the desync check on the next report decides.
+        if (m_upload_pending.active && now > m_upload_pending.deadline_ms)
+        {
+            m_upload_pending.active = false;
+            cmds.push_back(SvCommand::journal(
+                "upload_start result lost - dropping pending upload flag"));
+        }
+
         // P2-11: while waiting for de_mavlink's hello, probe the adapter
         // once a second - an unknown action answers with sendHello, so a
         // de_comm restart re-discovers the module even when no fresh
@@ -1185,7 +1201,8 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     if (plan.upload)
                     {
                         m_upload_pending = {true, c.nav_id,
-                                            svSegmentFor(*plan.mission), c.seq};
+                                            svSegmentFor(*plan.mission), c.seq,
+                                            nowMs() + SV_LOAD_TIMEOUT_MS};
                         // P2-10: the adapter holds LOITER/BRAKE during the
                         // upload - those mode reports are expected
                         m_core.noteUploadStartInFlight();
@@ -1454,6 +1471,9 @@ void CSupervisor::sendStatus ()
         const Json_de wait = m_core.waitStatus(nowMs());
         if (!wait.is_null()) j["wait"] = wait;
         j["t"] = (int64_t) std::time(nullptr);
+        // P2-12: request replies (a:"status", GCS greeting) pace against
+        // the coalesced change sends too - a send is a send
+        m_status_last_ms = nowMs();
     }
 
     de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(

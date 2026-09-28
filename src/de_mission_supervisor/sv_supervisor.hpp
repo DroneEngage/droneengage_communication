@@ -205,6 +205,7 @@ class CSupervisor
             int             nav_id = 0;
             SvLoadedSegment seg;                 // segment being uploaded
             int             target_pkg_seq = -1; // activation target (pkg seq)
+            int64_t         deadline_ms = 0;     // stale-flag bound (lost result)
         } m_upload_pending;
 
         int         m_io_nav_counter = 100000;  // supervisor-owned nav ids

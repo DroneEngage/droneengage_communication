@@ -1467,6 +1467,12 @@ void CSupervisor::sendStatus ()
             j["pkg_hash"] = pkg.hash;
             j["op"] = pkg.op;
             j["role"] = pkg.role;
+            // the activate-able mission ids - the GCS dropdown must not
+            // depend on a locally loaded op doc (home page vs planning)
+            Json_de missions = Json_de::array();
+            for (const auto& kv : pkg.missions)
+                missions.push_back(kv.first);
+            j["missions"] = missions;
         }
         // P2-08: paged mode - the FC holds only one mission segment
         if (m_paged) j["paged"] = true;

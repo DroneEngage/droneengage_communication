@@ -24,3 +24,4 @@ src/test/test_sv_package
 src/test/*.o
 de_package.json
 de_comm.config.module.p205.json
+demo_state/

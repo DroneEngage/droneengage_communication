@@ -74,13 +74,14 @@ static const char* svJournalKind (const std::string& l)
     if (pre("guided"))                                    return "GUIDED";
     if (pre("resync") || has(" restored as ") || has("resync:")) return "RESYNC";
     if (pre("paused"))                                    return "PAUSE";
-    if (pre("resumed"))                                   return "RESUME";
+    if (pre("resumed") || pre("resume ") || pre("resuming ")) return "RESUME";
     if (has("preempt"))                                   return "PREEMPT";
     if (pre("trigger"))                                   return "TRIGGER";
     if (has("suppress"))                                  return "SUPPRESS";
     if (pre("branch"))                                    return "BRANCH";
     if (has(" mode ") && (has("unexpected") || has("fc "))) return "MODE";
-    if (pre("activating mission") || pre("activation"))   return "ACTIVATE";
+    if (pre("activating mission") || pre("activation") ||
+        (pre("mission ") && has(" active (")))            return "ACTIVATE";
     if (pre("missed rows"))                               return "RESYNC";
     if (pre("run ") || has(" completed") || has(" started")
         || has(" stopped"))                               return "RUN";
@@ -485,6 +486,13 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                 errorToGcs("a v2 package load is in progress");
                 return;
             }
+            // P2-11: a boot re-sync owns the restored run until it decides;
+            // a fresh start now would fork a second run over it
+            if (m_resync.active)
+            {
+                errorToGcs("start rejected: run re-sync in progress");
+                return;
+            }
         }
         {
             std::vector<std::string> missing;
@@ -539,6 +547,11 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             return;
         }
         std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_resync.active)
+        {
+            errorToGcs("activate rejected: run re-sync in progress");
+            return;
+        }
         cmds = m_core.onActivateMission(cmd["mission"].get<std::string>(), now);
     }
     else if (a == "fire")
@@ -971,6 +984,14 @@ void CSupervisor::onGeofenceHit ()
         cmds = m_core.onGeofenceHit(nowMs());
     }
     execCommands(cmds);
+}
+
+
+void CSupervisor::onGcsSeen ()
+{
+    if (!isV2()) return;
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_status_dirty = true;
 }
 
 
@@ -1464,6 +1485,8 @@ void CSupervisor::sendStatus ()
             j["pause"] = pause;
             j["reason"] = pause;
         }
+        if (m_resync.active && pause.empty())
+            j["reason"] = "resync";      // P2-11: restored run not decided yet
         const std::string& fcm = m_core.fcMode();
         if (!fcm.empty()) j["fcmode"] = fcm;
         // P2-06: what the vehicle is waiting on while holding at a
@@ -1907,7 +1930,7 @@ std::string CSupervisor::makeRunId ()
                   (unsigned)((hi >> 16) & 0xffff),
                   (unsigned)((hi & 0x0fff) | 0x4000),       // v4
                   (unsigned)(((lo >> 48) & 0x3fff) | 0x8000), // variant 1
-                  (unsigned)((lo >> 8) & 0xffff),
-                  (unsigned)(lo & 0xff));
+                  (unsigned)((lo >> 32) & 0xffff),          // node: 48 bits
+                  (unsigned)(lo & 0xffffffff));
     return std::string(buf);
 }

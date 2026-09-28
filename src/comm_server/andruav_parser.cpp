@@ -199,6 +199,9 @@ void de::andruav_servers::CAndruavParser::parseCommand(
     }
     de::andruav_servers::CAndruavFacade::getInstance().API_sendID(
         sender_party_id);
+    // P2-12: a GCS announcing itself gets the v2 supervisor status too
+    if (unit_info.is_gcs)
+      mission_supervisor::CSupervisor::getInstance().onGcsSeen();
   } break;
 
   case TYPE_AndruavMessage_CONFIG_ACTION: {
@@ -557,6 +560,9 @@ void de::andruav_servers::CAndruavParser::parseRemoteExecuteCommand(
   case TYPE_AndruavMessage_ID: {
     de::andruav_servers::CAndruavFacade::getInstance().API_sendID(
         sender_party_id);
+    // P2-12: a GCS (re)connecting asks for IDs - also push the v2
+    // supervisor status so its panel populates while the engine is idle
+    mission_supervisor::CSupervisor::getInstance().onGcsSeen();
   } break;
 
   case RemoteCommand_CLEAR_WAY_POINTS:

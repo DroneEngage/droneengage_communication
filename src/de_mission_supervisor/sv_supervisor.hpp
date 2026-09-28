@@ -81,6 +81,14 @@ class CSupervisor
         void onGeofenceHit ();
 
         /**
+         * @brief P2-12: a GCS connected or asked for this unit's ID - queue
+         *  a status push (coalesced on the tick) so its Supervisor panel
+         *  appears even when the engine is idle (READY/COMPLETED/...),
+         *  where no heartbeat runs. No-op on a v1 engine.
+         */
+        void onGcsSeen ();
+
+        /**
          * @brief guard for messages arriving from the comm server, called
          *  BEFORE both CAndruavParser::parseCommand and the module
          *  forwarding in andruav_comm_server.cpp (both call sites).

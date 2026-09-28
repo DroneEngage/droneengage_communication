@@ -2090,6 +2090,9 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
     {
         event_sid = DRONE_COMM_LINE_ONLINE;
 
+        // P2-12: back online - re-announce the v2 supervisor state to GCSs
+        mission_supervisor::CSupervisor::getInstance().onGcsSeen();
+
         // a plan reloaded from de_plan.json at boot could not be reported
         // while offline: echo its plan_hash on the first registration so the
         // GCS can detect it differs from the plan it last uploaded.

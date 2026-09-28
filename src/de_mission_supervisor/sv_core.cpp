@@ -343,6 +343,14 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
                                         m_fc_mode));
         return finish(std::move(cmds));
     }
+    // DE-Pilot flies the drone above the AP mode - resuming (AUTO) would
+    // silently take the vehicle away from it. The operator disables it first.
+    if (m_depilot_active)
+    {
+        cmds.push_back(SvCommand::error(
+            "resume refused: DE-Pilot is active - disable DE-Pilot first"));
+        return finish(std::move(cmds));
+    }
 
     const int pause_seq = m_pause_seq;
     const std::string reason = m_pause_reason;
@@ -926,6 +934,13 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
                                               std::to_string(m_activation_no) + ")"));
             cmds.push_back(SvCommand::status());
 
+            // the FC already sat on the target seq (e.g. resume to the
+            // pause seq): no MISSION_CURRENT change will ever arrive, and
+            // an ok goto means the adapter saw that seq in AUTO - confirm
+            if (m_awaiting_start_seq >= 0 &&
+                m_current_seq == m_awaiting_start_seq)
+                confirmActivationStart(now_ms, cmds);
+
             // P2-07: a trigger event buffered while ACTIVATING is
             // evaluated now that the new mission is ACTIVE
             evaluatePending(now_ms, cmds);
@@ -1189,7 +1204,11 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
     m_release_retry_at_ms = -1;
     m_pend_valid = false;
 
-    if (dispatched_seq >= 1 && why != "mode")
+    // "mode" = pilot changed the FC mode; "depilot" = the operator switched
+    // DE-Pilot (the owner of DE-driven GUIDED flight) to another operation
+    // or disabled it. Both hand control over: nothing returns to AUTO.
+    const bool handed_over = (why == "mode" || why == "depilot");
+    if (dispatched_seq >= 1 && !handed_over)
     {
         // the FC is already in AUTO at the resume seq - arm only the
         // verification deadline; onFcCurrent confirms current == seq.
@@ -1231,6 +1250,11 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
             if (m_engine == SvEngineState::RUNNING)
                 pauseRun("pilot:" + (m_fc_mode.empty() ? std::string("mode")
                                                        : m_fc_mode), cmds);
+        }
+        else if (why == "depilot")
+        {
+            if (m_engine == SvEngineState::RUNNING)
+                pauseRun("pilot:depilot", cmds);
         }
         else if (m_engine == SvEngineState::RUNNING && end_name == "hold")
         {

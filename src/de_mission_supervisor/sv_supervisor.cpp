@@ -905,6 +905,8 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             m_last_mode = mode;
             m_last_flying = flying;
+            // DE-Pilot ownership ("dp"; absent from an older de_mavlink)
+            m_core.setDePilotActive(ms.value("dp", false));
             const bool was_armed = m_last_armed;
             m_last_armed = armed;
             // P2-11: a waiting re-sync collects the FC mode/arm/flying

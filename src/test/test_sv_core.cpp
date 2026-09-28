@@ -2077,6 +2077,71 @@ static bool test_p209_guided_mode_end_pauses ()
 }
 
 
+// why:"depilot" - the operator switched DE-Pilot (owner of the plan's
+// GUIDED flight) to another operation or disabled it: park + pause, and
+// no resume into AUTO is expected
+static bool test_p209_guided_depilot_end_pauses ()
+{
+    std::cout << "test: P2-09 DE-Pilot takeover parks + pauses ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"orbit","lat":30.0,"lng":31.0,"alt":50,
+                        "r":30,"max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+
+    cmds = sv.onGuidedEnded("depilot", 5000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "pilot:depilot");
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);   // not ACTIVATING
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "parked"));
+
+    // DE-Pilot now flies the drone: resume is refused until it is disabled
+    sv.onFcMode("guided", true, true, 5100);
+    sv.setDePilotActive(true);
+    cmds = sv.onResume(5200);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    sv.setDePilotActive(false);
+    cmds = sv.onResume(5300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 0);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// resume to the seq the FC already sits on: no MISSION_CURRENT change
+// comes, the ok goto result itself must confirm (no activation FAULT)
+static bool test_resume_at_same_seq_confirms ()
+{
+    std::cout << "test: resume at the FC's current seq confirms on the goto result ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    sv.onFcMode("loiter", true, true, 1000);           // pilot -> PAUSED
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    sv.onFcMode("guided", true, true, 1100);
+    std::vector<SvCommand> cmds = sv.onResume(1200);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 2);
+    cmds = sv.onNavResult(go->nav_id, true, "", 1300);  // FC was already at 2
+    ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
+    cmds = sv.onTick(1300 + 60000);                     // far past any deadline
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // trigger events fired while a guided behaviour owns the FC are queued
 // and evaluated when the mission resumes (same FIFO as PAUSED)
 static bool test_p209_guided_events_queue ()
@@ -3065,6 +3130,8 @@ int main ()
     if (!test_p209_guided_end_resumes_stack())    return 1;
     if (!test_p209_guided_rejection_unwinds())    return 1;
     if (!test_p209_guided_mode_end_pauses())      return 1;
+    if (!test_p209_guided_depilot_end_pauses())   return 1;
+    if (!test_resume_at_same_seq_confirms())      return 1;
     if (!test_p209_guided_events_queue())         return 1;
     if (!test_p209_guided_pause_then_end())       return 1;
     if (!test_p209_guided_rtl_fallback_parks())   return 1;

@@ -306,6 +306,10 @@ class CSupervisorCore
         /// P2-10: why the engine is PAUSED ("operator"|"pilot:<m>"|
         /// "fc:<m>"|"handler:<h>"), empty otherwise
         inline const std::string& pauseReason() const { return m_pause_reason; }
+        /// DE-Pilot active on the vehicle (6541 mode "dp"): DE-Pilot is the
+        /// higher-level owner - resume is refused until it is disabled
+        inline void setDePilotActive(const bool active) { m_depilot_active = active; }
+        inline bool dePilotActive() const { return m_depilot_active; }
         inline int  pauseSeq() const                 { return m_pause_seq; }
         inline const std::string& fcMode() const     { return m_fc_mode; }
         /// P2-09: the IO layer resolved on_end to rtl/hold instead of a
@@ -440,6 +444,7 @@ class CSupervisorCore
                                                 // mission (restored on resume)
         int             m_activation_serial = 0; // monotonic - new activations
         int             m_nav_counter = 0;      // NAV_ADAPTER_ACTION ids
+        bool            m_depilot_active = false;
         int             m_pending_nav_id = -1;
         int             m_emit_counter = 0;
 

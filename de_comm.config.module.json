@@ -79,6 +79,13 @@
     // below which the "battery_low" handler fires (must hold for 5 s).
     // "sv_battery_low_pct"       : 25,
 
+    // "de_journal_dir" is optional; directory where the supervisor keeps
+    // one append-only journal file per run (<run_id>.log, or
+    // <pkg-hash-prefix>.pre.log before the first run). Lines are
+    // "<unix_ms> <engine> <mission|-> <seq|-> <KIND> <message>"; fsync at
+    // most once a second, newest 20 files kept. Default: ./journal/
+    // "de_journal_dir"           : "./journal/",
+
     // Static location configuration
     "location": {
         "lng": 1491659260,

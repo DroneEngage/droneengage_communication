@@ -28,6 +28,9 @@
 #include "../comm_server/andruav_comm_server_manager.hpp"
 #include "../comm_server/andruav_parser.hpp"
 #include "../comm_server/andruav_unit.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 #include "../de_general_mission_planner/mission_file.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
 
@@ -49,6 +52,43 @@ constexpr int64_t SV_RESYNC_HELLO_MS = 30000;   // de_mavlink hello wait
 constexpr int64_t SV_RESYNC_CHECK_MS = 35000;   // adapter check deadline (30) + slack
 constexpr int64_t SV_RESYNC_FC_MS    = 10000;   // mode/current collection
 constexpr int64_t SV_PERSIST_MIN_MS  = 200;     // max 5 run-file writes/s
+
+// P2-12: journal file rotation, fsync pacing, page throttle, status pacing
+constexpr std::size_t SV_JOURNAL_KEEP_FILES = 20;
+constexpr int64_t     SV_JOURNAL_FSYNC_MS = 1000;
+constexpr int64_t     SV_JOURNAL_REQ_MIN_MS = 200;
+constexpr int64_t     SV_STATUS_MIN_MS = 200;      // max 5 status/s
+constexpr int64_t     SV_STATUS_HEARTBEAT_MS = 5000;
+
+// P2-12: classify a journal line into the spec's KIND vocabulary
+static const char* svJournalKind (const std::string& l)
+{
+    const auto has = [&l](const char* s) { return l.find(s) != std::string::npos; };
+    const auto pre = [&l](const char* s) { return l.rfind(s, 0) == 0; };
+    if (pre("FAULT"))                                     return "FAULT";
+    if (pre("action ") || has(" action_id="))             return "ACTION";
+    if (pre("emit "))                                     return "EMIT";
+    if (has("gate") && has("timed out"))                  return "GATE_TIMEOUT";
+    if (has("gate") && has("released"))                   return "GATE_RELEASE";
+    if (pre("handler "))                                  return "HANDLER";
+    if (pre("guided"))                                    return "GUIDED";
+    if (pre("resync") || has(" restored as ") || has("resync:")) return "RESYNC";
+    if (pre("paused"))                                    return "PAUSE";
+    if (pre("resumed"))                                   return "RESUME";
+    if (has("preempt"))                                   return "PREEMPT";
+    if (pre("trigger"))                                   return "TRIGGER";
+    if (has("suppress"))                                  return "SUPPRESS";
+    if (pre("branch"))                                    return "BRANCH";
+    if (has(" mode ") && (has("unexpected") || has("fc "))) return "MODE";
+    if (pre("activating mission") || pre("activation"))   return "ACTIVATE";
+    if (pre("missed rows"))                               return "RESYNC";
+    if (pre("run ") || has(" completed") || has(" started")
+        || has(" stopped"))                               return "RUN";
+    if (pre("event "))                                    return "EVENT_IN";
+    if (pre("error") || pre("BUG") || has(" rejected")
+        || has(" failed"))                                return "ERROR";
+    return "NOTE";
+}
 
 
 // ---------------------------------------------------------------- init
@@ -83,6 +123,18 @@ void CSupervisor::init ()
     }
     std::cout << _INFO_CONSOLE_TEXT << "Run file: " << _LOG_CONSOLE_BOLD_TEXT
               << m_run_file_path << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
+    // P2-12: the append-only run journal lands one file per run here
+    if (validateField(jsonConfig, "de_journal_dir", Json_de::value_t::string))
+        m_journal_dir = jsonConfig["de_journal_dir"].get<std::string>();
+    else
+        m_journal_dir = "./journal/";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(m_journal_dir, ec);
+    }
+    std::cout << _INFO_CONSOLE_TEXT << "Journal dir: " << _LOG_CONSOLE_BOLD_TEXT
+              << m_journal_dir << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
     // P2-08: always run paged (per-segment FC uploads on activate)
     m_force_paged = jsonConfig.contains("sv_force_paged") &&
@@ -121,6 +173,16 @@ void CSupervisor::uninit ()
     m_tick_exit = true;
     if (m_tick_thread.joinable()) m_tick_thread.join();
     m_initialized = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_journal_fd >= 0)
+        {
+            ::fsync(m_journal_fd);
+            ::close(m_journal_fd);
+            m_journal_fd = -1;
+            m_journal_path.clear();
+        }
+    }
 }
 
 
@@ -392,6 +454,14 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     const int64_t now = nowMs();
     std::vector<SvCommand> cmds;
 
+    // P2-12: a GCS that just connected gets a status push with its first
+    // action so the panel populates without waiting for the heartbeat
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!sender.empty() && m_gcs_seen.insert(sender).second)
+            m_status_dirty = true;
+    }
+
     if (a == "start")
     {
         if (!isV2())
@@ -519,8 +589,26 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     }
     else if (a == "journal")
     {
-        sendJournalPage(sender, cmd.contains("from") && cmd["from"].is_number()
-                                ? cmd["from"].get<int64_t>() : 0);
+        // P2-12: at most one journal page per 200 ms so 1088 traffic
+        // never starves telemetry - later requests are deferred to
+        // the tick, not dropped
+        const int64_t from =
+            cmd.contains("from") && cmd["from"].is_number()
+                ? cmd["from"].get<int64_t>() : 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            const int64_t gap = now - m_journal_last_send_ms;
+            if (gap < SV_JOURNAL_REQ_MIN_MS)
+            {
+                m_journal_req.pending = true;
+                m_journal_req.target = sender;
+                m_journal_req.from = from;
+                m_journal_req.due_ms = now + (SV_JOURNAL_REQ_MIN_MS - gap);
+                return;
+            }
+            m_journal_last_send_ms = now;
+        }
+        sendJournalPage(sender, from);
         return;
     }
     else
@@ -961,6 +1049,9 @@ void CSupervisor::onTick ()
     bool load_timed_out = false;
     bool persist_now = false;
     bool probe_hello = false;
+    bool status_now = false;
+    std::string journal_target;
+    int64_t journal_from = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onTick(now);
@@ -1014,8 +1105,37 @@ void CSupervisor::onTick ()
             m_persist_last_ms = now;
             persist_now = true;
         }
+
+        // P2-12: status pacing - change bursts coalesce to <= 5/s; a
+        // heartbeat keeps a live run's panel fresh every 5 s
+        const SvEngineState st = m_core.engineState();
+        const bool live = (st == SvEngineState::RUNNING ||
+                           st == SvEngineState::PAUSED);
+        if ((m_status_dirty || (live &&
+                now - m_status_last_ms >= SV_STATUS_HEARTBEAT_MS)) &&
+            now - m_status_last_ms >= SV_STATUS_MIN_MS)
+        {
+            m_status_dirty = false;
+            m_status_last_ms = now;
+            status_now = true;
+        }
+
+        // P2-12: a deferred journal page request (1 msg per 200 ms)
+        if (m_journal_req.pending && now >= m_journal_req.due_ms)
+        {
+            m_journal_req.pending = false;
+            m_journal_last_send_ms = now;
+            journal_target = m_journal_req.target;
+            journal_from = m_journal_req.from;
+        }
+
+        // P2-12: background journal fsync, at most once a second
+        journalFileFlush(now);
     }
 
+    if (status_now) sendStatus();
+    if (!journal_target.empty())
+        sendJournalPage(journal_target, journal_from);
     if (persist_now) persistRunFileNow();
     if (probe_hello) sendNavAction({{"a", "hello"}});
     if (load_timed_out)
@@ -1180,7 +1300,12 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 break;
 
             case SvCmdKind::STATUS:
-                sendStatus();
+                // P2-12: coalesced to <= 5/s on the tick - state bursts
+                // (activation -> confirm -> first seq) collapse into one
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    m_status_dirty = true;
+                }
                 break;
 
             case SvCmdKind::ERROR_CMD:
@@ -1315,10 +1440,20 @@ void CSupervisor::sendStatus ()
             stack.push_back({{"mis", f.mission}, {"seq", f.resume_seq}});
         j["stack"] = stack;
         j["err"] = m_core.lastError();
+        // P2-10/P2-12: pause reason, last FC mode report, generic reason
+        const std::string& pause = m_core.pauseReason();
+        if (!pause.empty())
+        {
+            j["pause"] = pause;
+            j["reason"] = pause;
+        }
+        const std::string& fcm = m_core.fcMode();
+        if (!fcm.empty()) j["fcmode"] = fcm;
         // P2-06: what the vehicle is waiting on while holding at a
         // gate/branch ({"step","event","since"}); absent otherwise
         const Json_de wait = m_core.waitStatus(nowMs());
         if (!wait.is_null()) j["wait"] = wait;
+        j["t"] = (int64_t) std::time(nullptr);
     }
 
     de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
@@ -1368,11 +1503,85 @@ void CSupervisor::sendJournalPage (const std::string& target, const int64_t from
 void CSupervisor::journalAppend (const std::string& line)
 {
     std::lock_guard<std::recursive_mutex> lock(m_lock);
+    // P2-12 journal line format:
+    //   <unix_ms> <engine_state> <mission|-> <seq|-> <KIND> <message>
+    const int64_t unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string mis = m_core.activeMissionId();
+    const int seq = m_core.currentSeq();
+    const std::string formatted =
+        std::to_string(unix_ms) + " " +
+        svEngineStateName(m_core.engineState()) + " " +
+        (mis.empty() ? "-" : mis) + " " +
+        (seq > 0 ? std::to_string(seq) : "-") + " " +
+        svJournalKind(line) + " " + line;
     if (m_journal.size() >= SV_JOURNAL_MAX_LINES) m_journal.pop_front();
-    m_journal.push_back(line);
+    m_journal.push_back(formatted);
     ++m_journal_total;
+    journalFileWrite(formatted);
     PLOG(plog::info) << "sv: " << line;
     std::cout << _LOG_CONSOLE_TEXT << "sv: " << line << _NORMAL_CONSOLE_TEXT_ << std::endl;
+}
+
+
+void CSupervisor::journalFileWrite (const std::string& formatted)
+{
+    // resolves the sink lazily - a live run writes <run_id>.log, an idle
+    // engine writes <pkg-hash-prefix>.pre.log so boot/upload decisions
+    // before the first run are still journaled
+    const std::string run = m_core.runId();
+    std::string path = m_journal_dir;
+    if (!path.empty() && path.back() != '/') path.push_back('/');
+    if (!run.empty())
+        path += run + ".log";
+    else
+    {
+        std::string h = m_core.hasPackage() ? m_core.package().hash : "none";
+        if (h.rfind("sha256:", 0) == 0) h = h.substr(7);
+        path += h.substr(0, 12) + ".pre.log";
+    }
+    if (path != m_journal_path)
+    {
+        if (m_journal_fd >= 0) { ::fsync(m_journal_fd); ::close(m_journal_fd); }
+        m_journal_path = path;
+        m_journal_fd = ::open(path.c_str(),
+                              O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (m_journal_fd < 0)
+            PLOG(plog::error) << "CSupervisor: cannot open journal " << path;
+        else
+            journalFileRotate();
+    }
+    if (m_journal_fd < 0) return;
+    const std::string out = formatted + "\n";
+    if (::write(m_journal_fd, out.data(), out.size()) >= 0)
+        m_journal_fsync_pending = true;
+}
+
+
+void CSupervisor::journalFileFlush (const int64_t now)
+{
+    // background fsync, at most once a second - a line is never split
+    if (!m_journal_fsync_pending || m_journal_fd < 0) return;
+    if (now - m_journal_fsync_ms < SV_JOURNAL_FSYNC_MS) return;
+    m_journal_fsync_ms = now;
+    m_journal_fsync_pending = false;
+    ::fsync(m_journal_fd);
+}
+
+
+void CSupervisor::journalFileRotate ()
+{
+    // keep the newest SV_JOURNAL_KEEP_FILES *.log files in de_journal_dir
+    std::error_code ec;
+    std::vector<std::filesystem::directory_entry> logs;
+    for (const auto& e : std::filesystem::directory_iterator(m_journal_dir, ec))
+        if (e.path().extension() == ".log") logs.push_back(e);
+    if ((int) logs.size() <= (int) SV_JOURNAL_KEEP_FILES) return;
+    std::sort(logs.begin(), logs.end(),
+        [](const auto& a, const auto& b)
+        { return a.last_write_time() > b.last_write_time(); });
+    for (std::size_t i = SV_JOURNAL_KEEP_FILES; i < logs.size(); ++i)
+        std::filesystem::remove(logs[i].path(), ec);
 }
 
 

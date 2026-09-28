@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -110,6 +111,12 @@ class CSupervisor
 
         // -------- helpers
         void journalAppend (const std::string& line);
+        /// P2-12: append the formatted line to the current journal file
+        /// (<de_journal_dir>/<run_id>.log or <hash-prefix>.pre.log) and
+        /// rotate old files; fsync is paced on the tick (<= 1/s)
+        void journalFileWrite (const std::string& formatted);
+        void journalFileFlush (const int64_t now);
+        void journalFileRotate ();
         void errorToGcs (const std::string& text,
                          const int notification_type = 3 /*NOTIFICATION_TYPE_ERROR*/);
         /// requires-capabilities -> missing namespaces
@@ -210,6 +217,28 @@ class CSupervisor
 
         std::deque<std::string> m_journal;      // bounded run journal
         int64_t     m_journal_total = 0;        // lines ever appended
+
+        // P2-12: journal file sink - one file per run in de_journal_dir,
+        // written on every line, fsync'd at most once a second
+        std::string m_journal_dir;              // config de_journal_dir
+        std::string m_journal_path;             // currently open file
+        int         m_journal_fd = -1;
+        bool        m_journal_fsync_pending = false;
+        int64_t     m_journal_fsync_ms = 0;
+        // deferred 1088 page request (1 msg per 200 ms)
+        struct {
+            bool        pending = false;
+            std::string target;
+            int64_t     from = 0;
+            int64_t     due_ms = 0;
+        } m_journal_req;
+        int64_t     m_journal_last_send_ms = 0;
+
+        // P2-12: status pacing - change bursts coalesce to <= 5/s, a
+        // heartbeat pushes every 5 s while the run is live
+        bool        m_status_dirty = false;
+        int64_t     m_status_last_ms = 0;
+        std::set<std::string> m_gcs_seen;       // 1086 senders already greeted
 
         std::thread m_tick_thread;
         std::atomic<bool> m_tick_exit {false};

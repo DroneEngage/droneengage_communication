@@ -186,7 +186,10 @@ class CSupervisorCore
 
         /// READY/COMPLETED/STOPPED -> RUNNING; clears the latch, starts a run,
         /// feeds "op.start".
-        std::vector<SvCommand> onStart (const std::string& run_id, const int64_t now_ms);
+        /// first_mission: begin the run with this mission (operator choice)
+        /// instead of the package's op.start mission; "" = op.start
+        std::vector<SvCommand> onStart (const std::string& run_id, const int64_t now_ms,
+                                        const std::string& first_mission = std::string());
 
         /// RUNNING/PAUSED/FAULT -> STOPPED; no FC command (the vehicle keeps
         /// flying its current FC mission with its backstops).

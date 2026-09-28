@@ -2117,6 +2117,41 @@ static bool test_p209_guided_depilot_end_pauses ()
 }
 
 
+// start a run with a chosen mission (operator): that mission is activated
+// at its segment start and the op.start mission stays idle; an unknown
+// mission is rejected without touching the engine
+static bool test_start_with_mission ()
+{
+    std::cout << "test: start with a chosen first mission ... " << std::flush;
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+
+    std::vector<SvCommand> cmds = sv.onStart("run-x", 1000, "nope");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::READY);
+
+    cmds = sv.onStart("run-1", 1000, "hi");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 11);                       // hi's segment start, not main's 1
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_TRUE(hasJournalContaining(cmds, "started with mission hi"));
+
+    // stop, then a plain start runs op.start (main) again
+    sv.onNavResult(go->nav_id, true, "", 1100);
+    sv.onStop();
+    cmds = sv.onStart("run-2", 2000);
+    go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 1);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // resume to the seq the FC already sits on: no MISSION_CURRENT change
 // comes, the ok goto result itself must confirm (no activation FAULT)
 static bool test_resume_at_same_seq_confirms ()
@@ -3132,6 +3167,7 @@ int main ()
     if (!test_p209_guided_mode_end_pauses())      return 1;
     if (!test_p209_guided_depilot_end_pauses())   return 1;
     if (!test_resume_at_same_seq_confirms())      return 1;
+    if (!test_start_with_mission())               return 1;
     if (!test_p209_guided_events_queue())         return 1;
     if (!test_p209_guided_pause_then_end())       return 1;
     if (!test_p209_guided_rtl_fallback_parks())   return 1;

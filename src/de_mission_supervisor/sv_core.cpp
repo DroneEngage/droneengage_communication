@@ -181,7 +181,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
 }
 
 
-std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, const int64_t now_ms)
+std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, const int64_t now_ms,
+                                                 const std::string& first_mission)
 {
     std::vector<SvCommand> cmds;
 
@@ -195,6 +196,18 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
                                         std::string(svEngineStateName(m_engine)) +
                                         " (expected READY)"));
         return finish(std::move(cmds));
+    }
+    const SvMission* first = nullptr;
+    if (!first_mission.empty())
+    {
+        const auto it = m_pkg.missions.find(first_mission);
+        if (it == m_pkg.missions.end())
+        {
+            cmds.push_back(SvCommand::error("start rejected: unknown mission '" +
+                                            first_mission + "'"));
+            return finish(std::move(cmds));
+        }
+        first = &it->second;
     }
 
     m_run_id = run_id;
@@ -231,9 +244,15 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_latched.insert("op.start");
     m_stack.clear();
 
-    cmds.push_back(SvCommand::journal("run " + run_id + " started"));
+    cmds.push_back(SvCommand::journal("run " + run_id + " started" +
+                                      (first != nullptr ? " with mission " + first->id +
+                                                          " (operator)" : std::string())));
     engineTransition(SvEngineState::RUNNING, cmds);
-    evaluateTriggers("op.start", now_ms, cmds);
+    if (first != nullptr)
+        maybeActivate(*first, first->id, true, now_ms, cmds);   // the op.start
+                                                                 // mission stays idle
+    else
+        evaluateTriggers("op.start", now_ms, cmds);
     return finish(std::move(cmds));
 }
 

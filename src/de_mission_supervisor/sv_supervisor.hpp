@@ -88,6 +88,16 @@ class CSupervisor
          */
         void onGcsSeen ();
 
+    private:
+        /// {e:"fc_mission_changed"} - another GCS (Mission Planner) replaced
+        /// the FC mission: FAULT a live v2 run, unload an idle package, drop
+        /// the v1 module plan
+        void onFcMissionChanged (const Json_de& ms);
+        /// P2-05 start after the pre-start FC mission check passed
+        void startRunNow (const std::string& sender, const std::string& mission);
+
+    public:
+
         /**
          * @brief guard for messages arriving from the comm server, called
          *  BEFORE both CAndruavParser::parseCommand and the module
@@ -101,7 +111,8 @@ class CSupervisor
          *          file), so the forwarded upload lands on a v1 engine.
          */
         bool shouldBlockServerMessage (const int message_type,
-                                       const std::string& sender);
+                                       const std::string& sender,
+                                       const Json_de& message = Json_de());
 
         /// 10 Hz tick body (also the thread entry)
         void onTick ();
@@ -116,6 +127,9 @@ class CSupervisor
         void emitEvent (const SvCommand& c);
         void sendStatus ();
         void sendJournalPage (const std::string& target, const int64_t from);
+        /// {a:"plan", mission}: one mission's FC items (+ manifest kind/step)
+        /// for the GCS map, as a 1087 carrying only "plan", to the requester
+        void sendPlan (const std::string& target, const std::string& mission);
 
         // -------- helpers
         void journalAppend (const std::string& line);
@@ -187,6 +201,18 @@ class CSupervisor
             int             cur_seq = -1;      // package seq
             int64_t         last_probe_ms = 0; // hello probe pacing
         } m_resync;
+
+        // pre-start FC mission check: "start" reads the FC mission back and
+        // compares it with the package first - another GCS (Mission Planner)
+        // may have replaced it with a same-size mission we could not detect
+        struct
+        {
+            bool        active = false;
+            int         nav_id = -1;
+            int64_t     deadline_ms = 0;
+            std::string sender;
+            std::string mission;   // run starts with this mission ("" = op.start)
+        } m_start_check;
 
         // a 1085 upload whose NavLoad is awaiting the adapter result
         struct {

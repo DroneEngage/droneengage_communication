@@ -320,7 +320,7 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
             // message entirely (v1 mission uploads while a v2 package is
             // active, intermodule-only types). A pass-through v1 upload
             // unloads the v2 package inside the call, before forwarding.
-            if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender))
+            if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender, jMsg))
             {
                 switch (command_type)
                 {
@@ -452,7 +452,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
         // message entirely (v1 mission uploads while a v2 package is
         // active, intermodule-only types). A pass-through v1 upload
         // unloads the v2 package inside the call, before forwarding.
-        if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender))
+        if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender, jMsg))
         {
             switch (command_type)
             {

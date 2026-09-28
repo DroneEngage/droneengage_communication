@@ -470,6 +470,19 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             errorToGcs("no v2 package loaded");
             return;
         }
+        // optional: begin the run with this mission instead of op.start
+        const std::string first_mission =
+            (cmd.contains("mission") && cmd["mission"].is_string())
+                ? cmd["mission"].get<std::string>() : std::string();
+        if (!first_mission.empty())
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (m_core.package().missions.count(first_mission) == 0)
+            {
+                errorToGcs("start rejected: unknown mission '" + first_mission + "'");
+                return;
+            }
+        }
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             const SvEngineState st = m_core.engineState();
@@ -514,11 +527,39 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                 errorToGcs("arm the vehicle first");
                 return;
             }
+            if (m_start_check.active)
+            {
+                errorToGcs("start already in progress (checking the FC mission)");
+                return;
+            }
         }
+        // the FC must still hold the package: read it back first. Paged
+        // with no known segment (boot restore) - the first activation
+        // uploads its segment anyway, nothing to compare.
+        Json_de items;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            cmds = m_core.onStart(makeRunId(), now);
+            const SvPackage& pkg = m_core.package();
+            if (!m_paged)
+                items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+            else if (m_loaded.valid)
+                items = fcItemsJson(pkg, m_loaded.start, m_loaded.end);
         }
+        if (items.is_null())
+        {
+            startRunNow(sender, first_mission);
+            return;
+        }
+        const int nav_id = ++m_io_nav_counter;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_start_check = {true, nav_id, now + SV_RESYNC_CHECK_MS, sender, first_mission};
+        }
+        journalAppend("start: checking the FC mission against the package (nav id=" +
+                      std::to_string(nav_id) + ")");
+        sendNavAction({{"a", "check"}, {"id", nav_id},
+                       {"hash", m_core.package().hash}, {"items", items}});
+        return;
     }
     else if (a == "stop")
     {
@@ -600,6 +641,11 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         sendStatus();
         return;
     }
+    else if (a == "plan")
+    {
+        sendPlan(sender, cmd.value("mission", ""));
+        return;
+    }
     else if (a == "journal")
     {
         // P2-12: at most one journal page per 200 ms so 1088 traffic
@@ -634,10 +680,86 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
 }
 
 
+void CSupervisor::startRunNow (const std::string& sender, const std::string& mission)
+{
+    (void) sender;
+    std::vector<SvCommand> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // the world may have moved while the check ran
+        const SvEngineState st = m_core.engineState();
+        if (!m_core.hasPackage() ||
+            (st != SvEngineState::READY && st != SvEngineState::COMPLETED &&
+             st != SvEngineState::STOPPED))
+        {
+            errorToGcs("start rejected: engine is " + std::string(svEngineStateName(st)));
+            return;
+        }
+        if (!m_last_armed)
+        {
+            errorToGcs("arm the vehicle first");
+            return;
+        }
+        cmds = m_core.onStart(makeRunId(), nowMs(), mission);
+    }
+    execCommands(cmds);
+}
+
+
+void CSupervisor::onFcMissionChanged (const Json_de& ms)
+{
+    const std::string src = ms.value("src", "?");
+    std::vector<SvCommand> cmds;
+    bool unloaded = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_core.hasPackage())
+        {
+            const SvEngineState st = m_core.engineState();
+            if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
+            {
+                // the FC flies a mission the package does not describe -
+                // stop following it; FAULT sends no FC command (P2-10)
+                cmds = m_core.onAdapterFault(
+                    "FC mission replaced by another GCS (" + src +
+                    ") - run stopped, the FC flies its new mission");
+            }
+            else
+            {
+                cmds = m_core.onPackageUnloaded();
+                m_resync.active = false;
+                unloaded = true;
+            }
+        }
+        m_start_check.active = false;
+    }
+    if (unloaded)
+    {
+        deletePackageFile();
+        deleteRunFile();
+        journalAppend("FC mission replaced by another GCS (" + src +
+                      ") - v2 package unloaded, engine v1");
+    }
+    // a v1 DE plan (module items tied to FC seqs) is stale as well
+    if (ms.value("v1", false))
+    {
+        de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
+        journalAppend("FC mission replaced by another GCS - v1 module plan dropped");
+    }
+    execCommands(cmds);
+}
+
+
 void CSupervisor::onNavStatus (const Json_de& ms)
 {
     const std::string e = ms.value("e", "");
     const int64_t now = nowMs();
+
+    if (e == "fc_mission_changed")
+    {
+        onFcMissionChanged(ms);
+        return;
+    }
 
     if (e == "hello")
     {
@@ -655,6 +777,42 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         const int nav_id = ms.value("id", -1);
         const bool ok = ms.value("ok", false);
         const std::string err = ms.value("err", "");
+
+        // pre-start FC mission check
+        {
+            bool hit = false;
+            std::string who, first_mission;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                if (m_start_check.active && nav_id == m_start_check.nav_id)
+                {
+                    hit = true;
+                    who = m_start_check.sender;
+                    first_mission = m_start_check.mission;
+                    m_start_check.active = false;
+                }
+            }
+            if (hit)
+            {
+                if (ok)
+                {
+                    journalAppend("start: FC mission matches the package");
+                    startRunNow(who, first_mission);
+                }
+                else if (err.find("mismatch") != std::string::npos)
+                {
+                    // the FC holds another mission (Mission Planner, ...)
+                    errorToGcs("start refused: the FC mission is not the v2 package (" +
+                               err + ") - package unloaded");
+                    onFcMissionChanged({{"src", "start-check"}});
+                }
+                else
+                {
+                    errorToGcs("start refused: FC mission check failed (" + err + ")");
+                }
+                return;
+            }
+        }
 
         // P2-11: a resync check result owns its nav id before anything
         // else looks at it
@@ -998,7 +1156,8 @@ void CSupervisor::onGcsSeen ()
 
 
 bool CSupervisor::shouldBlockServerMessage (const int message_type,
-                                            const std::string& sender)
+                                            const std::string& sender,
+                                            const Json_de& message)
 {
     // nav-adapter messages are intermodule-only - never from the server
     // (also enforced in de_modules_manager for module-bound traffic).
@@ -1008,8 +1167,17 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         return true;
     }
 
+    // C-WP (RemoteExecute CLEAR_WAY_POINTS) rewrites the FC mission just
+    // like a W-WP upload - same rules
+    const bool is_clear =
+        (message_type == TYPE_AndruavMessage_RemoteExecute) &&
+        message.is_object() && message.contains(ANDRUAV_PROTOCOL_MESSAGE_CMD) &&
+        message[ANDRUAV_PROTOCOL_MESSAGE_CMD].is_object() &&
+        message[ANDRUAV_PROTOCOL_MESSAGE_CMD].value("C", -1) == RemoteCommand_CLEAR_WAY_POINTS;
+
     if (message_type != TYPE_AndruavMessage_UploadWayPoints &&
-        message_type != TYPE_AndruavMessage_Upload_DE_Mission)
+        message_type != TYPE_AndruavMessage_Upload_DE_Mission &&
+        !is_clear)
     {
         return false;
     }
@@ -1036,8 +1204,10 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         }
         else
         {
-            journalAppend("mission upload rejected: v2 run active");
-            errorToGcs("v2 run active - stop the run first (mission upload rejected)");
+            journalAppend(std::string("mission ") + (is_clear ? "clear" : "upload") +
+                          " rejected: v2 run active");
+            errorToGcs(std::string("v2 run active - stop the run first (mission ") +
+                       (is_clear ? "clear" : "upload") + " rejected)");
         }
         return true;
     }
@@ -1061,7 +1231,8 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
     }
     deletePackageFile();
     deleteRunFile();
-    journalAppend("v1 upload received - v2 package unloaded, engine v1");
+    journalAppend(std::string(is_clear ? "FC mission clear" : "v1 upload") +
+                  " received - v2 package unloaded, engine v1");
     execCommands(cmds);   // NavUnload reaches de_mavlink before the upload
     return false;
 }
@@ -1135,6 +1306,13 @@ void CSupervisor::onTick ()
                 cmds.insert(cmds.end(), rc.begin(), rc.end());
             }
             m_resync.active = false;
+        }
+
+        // pre-start FC mission check never answered
+        if (m_start_check.active && now > m_start_check.deadline_ms)
+        {
+            m_start_check.active = false;
+            cmds.push_back(SvCommand::error("start refused: FC mission check timed out"));
         }
 
         // P2-11: coalesced run-state write - at most 5/s, latest wins
@@ -1510,6 +1688,66 @@ void CSupervisor::sendStatus ()
     de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
         std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS),
         TYPE_AndruavMessage_DE_Supervisor_Status, j);
+}
+
+
+void CSupervisor::sendPlan (const std::string& target, const std::string& mission)
+{
+    Json_de plan;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_core.hasPackage())
+        {
+            errorToGcs("plan: no v2 package loaded");
+            return;
+        }
+        const SvPackage& pkg = m_core.package();
+        // pick: the asked mission, else the active one, else op.start, else
+        // the first in the package
+        std::string id = mission;
+        if (id.empty() || pkg.missions.find(id) == pkg.missions.end())
+        {
+            id = m_core.activeMissionId();
+            if (id.rfind("guided:", 0) == 0 && !m_core.stack().empty())
+                id = m_core.stack().back().mission;
+        }
+        if (id.empty() || pkg.missions.find(id) == pkg.missions.end())
+        {
+            id.clear();
+            for (const auto& kv : pkg.missions)
+                if (kv.second.trigger.type == SvTriggerType::OP_START) id = kv.first;
+            if (id.empty() && !pkg.missions.empty()) id = pkg.missions.begin()->first;
+        }
+        const auto mit = pkg.missions.find(id);
+        if (mit == pkg.missions.end())
+        {
+            errorToGcs("plan: package has no missions");
+            return;
+        }
+        const SvMission& m = mit->second;
+        Json_de items = Json_de::array();
+        for (int seq = m.seg_start; seq >= 1 && seq <= m.seg_end &&
+                                    seq <= (int) pkg.fc_items.size(); ++seq)
+        {
+            const SvFcItem& it = pkg.fc_items[seq - 1];
+            const SvRow* row = pkg.rowBySeq(seq);
+            items.push_back({{"s", seq}, {"c", it.c}, {"ft", it.ft},
+                             {"mv", Json_de::array({it.mv[0], it.mv[1], it.mv[2], it.mv[3],
+                                                    it.mv[4], it.mv[5], it.mv[6]})},
+                             {"k", row != nullptr ? row->kind : std::string()},
+                             {"st", row != nullptr ? row->step : std::string()}});
+        }
+        std::string trig = "manual";
+        if (m.trigger.type == SvTriggerType::OP_START) trig = "op.start";
+        else if (m.trigger.type == SvTriggerType::EVENT) trig = "event:" + m.trigger.event;
+        plan = {{"pkg_hash", pkg.hash}, {"mission", id}, {"trigger", trig},
+                {"priority", m.priority},
+                {"active", id == m_core.activeMissionId()},
+                {"items", items}};
+    }
+    de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
+        target.empty() ? std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS) : target,
+        TYPE_AndruavMessage_DE_Supervisor_Status, Json_de{{"plan", plan}});
 }
 
 

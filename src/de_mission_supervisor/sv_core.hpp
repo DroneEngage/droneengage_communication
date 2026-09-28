@@ -137,6 +137,36 @@ bool svModeIsFailsafe (const std::string& name);
 std::string svHandlerPolicy (const SvPackage& pkg, const std::string& name);
 
 
+// ------------------------------------------------------------------ P2-11
+
+/// P2-11: what the boot re-sync decided for the saved run. `cur_seq` is
+/// a PACKAGE seq (the IO layer rebases the FC report first).
+struct SvResyncDecision
+{
+    enum class What
+    {
+        COMPLETED,  // disarmed while down - the flight ended
+        RUNNING,    // AUTO inside the saved segment - continue, no goto
+        PAUSED,     // any pause reason (mismatch/pilot/fc/guided/segment)
+        FAULTED     // the saved run was already in FAULT
+    } what = What::PAUSED;
+    std::string reason;         // pause reason / fault text
+    bool clear_stack = false;   // contingency/mismatch drops the stack
+    bool guided_frame = false;  // restore the stacked pre-guided mission
+};
+
+/// P2-11 decision table (pure, tested):
+///  saved.st==FAULT -> FAULTED | disarmed -> COMPLETED | failsafe mode ->
+///  PAUSED "fc:<m>" + stack cleared | guided behaviour saved -> PAUSED
+///  "resync:guided" | saved PAUSED -> PAUSED with the saved reason |
+///  AUTO+seq in the saved active segment -> RUNNING | AUTO elsewhere ->
+///  PAUSED "resync:unexpected_segment" | anything else -> PAUSED
+///  "pilot:<mode>".
+SvResyncDecision svDecideResync (const SvPackage& pkg, const Json_de& saved,
+                                 const std::string& fc_mode, bool armed,
+                                 bool flying, int cur_seq);
+
+
 class CSupervisorCore
 {
     public:
@@ -238,6 +268,21 @@ class CSupervisorCore
         /// budget instead of the in-layout goto budget
         inline void setPagedUploads (const bool on) { m_paged_uploads = on; }
 
+        /// P2-11: restore a persisted run after a de_comm reboot. `saved`
+        /// is the run-file JSON (hash already matched by the IO layer);
+        /// fc_* is the FC state collected after the adapter `check`.
+        /// `cur_seq` is a package seq. A non-empty force_pause_reason
+        /// skips the FC table (check mismatch / no FC report) -> PAUSED
+        /// that reason + stack cleared. RUNNING restores keep the
+        /// activation + fired rows, send no goto, journal missed rows and
+        /// re-emit missed emits with ed.late.
+        std::vector<SvCommand> onRestoreRun (const Json_de& saved,
+                                             const std::string& fc_mode,
+                                             bool armed, bool flying,
+                                             int cur_seq,
+                                             const std::string& force_pause_reason,
+                                             const int64_t now_ms);
+
         // ---------------- state access
 
         inline SvEngineState engineState() const  { return m_engine; }
@@ -295,8 +340,11 @@ class CSupervisorCore
         std::vector<SvCommand> pushFrame (const SvFrame& frame);
         bool popFrame (SvFrame& out);
 
-        /// run-state snapshot for persistence (P2-11)
-        Json_de serializeRunState () const;
+        /// P2-11: run-state snapshot in the de_run_file format. `paged`
+        /// is the loaded segment when the IO layer pages missions
+        /// (nullptr otherwise), `unix_s` the wall time stamp.
+        Json_de serializeRunState (const SvLoadedSegment* paged,
+                                   const int64_t unix_s) const;
 
     protected:
 
@@ -364,6 +412,19 @@ class CSupervisorCore
         /// + stack cleared + CONTINGENCY
         void applyHandler (const std::string& name, const std::string& detail,
                            const int64_t now_ms, std::vector<SvCommand>& cmds);
+
+        /// P2-11: every public input funnels through finish() - a batch
+        /// that changed run state gets one PERSIST command appended so
+        /// the IO layer rewrites de_run_file (a pure error reply does
+        /// not count as a change)
+        std::vector<SvCommand> finish (std::vector<SvCommand> cmds) const;
+
+        /// P2-11: on a RUNNING restore, rows anchored between last_seq
+        /// and cur_seq were passed while de_comm was down - mark them
+        /// fired (never run late), journal them, and re-send only the
+        /// emits (ed.late:true) since peers may wait on them at gates
+        void reconcileMissedRows (const int last_seq, const int cur_seq,
+                                  std::vector<SvCommand>& cmds);
 
     protected:
 

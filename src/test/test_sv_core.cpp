@@ -869,13 +869,21 @@ bool test_action_id_and_serialization ()
 
     ASSERT_EQ(sv.makeActionId(3), "run-7:1:3");
 
-    Json_de j = sv.serializeRunState();
+    Json_de j = sv.serializeRunState(nullptr, 1700000000);
+    ASSERT_EQ(j["v"], 1);
     ASSERT_EQ(j["run"], "run-7");
     ASSERT_EQ(j["st"], "RUNNING");
-    ASSERT_EQ(j["mis"], "main");
-    ASSERT_EQ(j["mst"], "ACTIVATING");
+    ASSERT_EQ(j["pkg_hash"], "sha256:0000");
+    ASSERT_EQ(j["active"]["mis"], "main");
+    ASSERT_EQ(j["active"]["state"], "ACTIVATING");
+    ASSERT_EQ(j["active"]["act"], 1);
+    ASSERT_TRUE(j["active"]["fired"].is_array());
     ASSERT_TRUE(j["latched"].is_array());
     ASSERT_TRUE(j["stack"].is_array());
+    ASSERT_TRUE(j["paged"].is_null());
+    ASSERT_TRUE(j["handlers_fired"].is_array());
+    ASSERT_TRUE(j.contains("last_seq"));
+    ASSERT_EQ(j["t"], 1700000000);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -2654,6 +2662,361 @@ static bool test_p210_fault_no_fc_command ()
 }
 
 
+// ------------------------------------------------------------- P2-11
+// run persistence + boot re-sync
+
+#include <cstdio>
+#include <fstream>
+#include "../de_mission_supervisor/sv_package_io.hpp"
+
+
+bool test_p211_decide_resync ()
+{
+    std::cout << "Testing: P2-11 decideResync table..." << std::endl;
+
+    SvPackage pkg = loadTestPackage();
+    Json_de saved = {
+        {"v", 1}, {"pkg_hash", pkg.hash}, {"run", "r1"}, {"st", "RUNNING"},
+        {"active", {{"mis", "main"}, {"act", 1}, {"fired", {2, 3}},
+                    {"state", "ACTIVE"}}},
+        {"stack", Json::array()}, {"last_seq", 2}
+    };
+
+    // AUTO + seq inside the saved segment -> RUNNING (continue, no goto)
+    SvResyncDecision d = svDecideResync(pkg, saved, "auto", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::RUNNING);
+
+    // disarmed while de_comm was down -> the flight ended -> COMPLETED
+    d = svDecideResync(pkg, saved, "auto", false, false, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::COMPLETED);
+
+    // AUTO but the FC sits outside the saved active segment -> PAUSED
+    d = svDecideResync(pkg, saved, "auto", true, true, 10);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "resync:unexpected_segment");
+
+    // failsafe-class mode -> PAUSED fc:<mode>, stack dropped
+    d = svDecideResync(pkg, saved, "rtl", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "fc:rtl");
+    ASSERT_TRUE(d.clear_stack);
+
+    // anything else -> PAUSED pilot:<mode>
+    d = svDecideResync(pkg, saved, "loiter", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "pilot:loiter");
+
+    // the operator's pause survives a restart
+    saved["st"] = "PAUSED"; saved["pause"] = "operator";
+    d = svDecideResync(pkg, saved, "auto", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "operator");
+
+    // a FAULTed run never resurrects
+    saved["st"] = "FAULT"; saved["err"] = "nav timeout";
+    d = svDecideResync(pkg, saved, "auto", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::FAULTED);
+    ASSERT_EQ(d.reason, "nav timeout");
+
+    // a saved guided behaviour -> PAUSED resync:guided, stack frame pops
+    saved["st"] = "RUNNING"; saved.erase("err");
+    saved["guided"] = {{"k", "orbit"}};
+    d = svDecideResync(pkg, saved, "auto", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "resync:guided");
+    ASSERT_TRUE(d.guided_frame);
+
+    // FC in GUIDED without our marker = a pilot/GCS behaviour
+    saved.erase("guided");
+    d = svDecideResync(pkg, saved, "guided", true, true, 3);
+    ASSERT_TRUE(d.what == SvResyncDecision::What::PAUSED);
+    ASSERT_EQ(d.reason, "pilot:guided");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// helper: run `main` to ACTIVE at FC current == seq, firing the seq-2
+// anchored rows, then return the serialized run state
+static Json_de snapshotLiveRun (CSupervisorCore& sv, const int seq)
+{
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 100);
+    sv.onFcCurrent(1, 200);
+    sv.onFcCurrent(seq, 300);
+    if (seq >= 2)
+        sv.onFcReached(2, 350);      // "go.mark" emit on reached
+    return sv.serializeRunState(nullptr, 1700000000);
+}
+
+
+bool test_p211_restore_running_no_repeat ()
+{
+    std::cout << "Testing: P2-11 RUNNING restore - fired rows never repeat..." << std::endl;
+
+    CSupervisorCore live;
+    live.onPackageLoaded(loadTestPackage());
+    Json_de saved = snapshotLiveRun(live, 2);
+    ASSERT_EQ(saved["st"], "RUNNING");
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(loadTestPackage());
+    std::vector<SvCommand> cmds =
+        sv.onRestoreRun(saved, "auto", true, true, 2, "", 400);
+
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.runId(), "run-1");
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    // no FC command of any kind - the vehicle is already flying the leg
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GUIDED), 0);
+    // every restore carries the persist marker + journal + status
+    ASSERT_TRUE(countKind(cmds, SvCmdKind::PERSIST) >= 1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "restored as RUNNING"));
+
+    // the seq-2 rows fired before the save: a repeated current report
+    // must not re-dispatch the action or re-emit the emit
+    cmds = sv.onFcCurrent(2, 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+    cmds = sv.onFcReached(2, 600);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+
+    // the run continues tracking normally - the gate at seq 3 holds
+    cmds = sv.onFcCurrent(3, 700);
+    ASSERT_TRUE(sv.waitStatus(700).is_object());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p211_missed_rows_late_emit ()
+{
+    std::cout << "Testing: P2-11 missed rows skipped + emits replayed late..." << std::endl;
+
+    // craft the save by hand: seq-2 action fired but the emit did not;
+    // the FC reached seq 3 while de_comm was down
+    SvPackage pkg = loadTestPackage();
+    Json_de saved = {
+        {"v", 1}, {"pkg_hash", pkg.hash}, {"run", "r2"}, {"st", "RUNNING"},
+        {"latched", Json::array()},
+        {"active", {{"mis", "main"}, {"act", 1}, {"fired", {2}},
+                    {"state", "ACTIVE"}}},
+        {"stack", Json::array()}, {"emit_counter", 0}, {"last_seq", 2}
+    };
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds =
+        sv.onRestoreRun(saved, "auto", true, true, 3, "", 400);
+
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    // the missed emit IS replayed - late - so peers' gates still release
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::EMIT_EVENT)
+        {
+            ASSERT_EQ(c.name, "go.mark");
+            ASSERT_TRUE(c.payload.value("late", false));
+            ASSERT_TRUE(!c.nonce.empty());
+        }
+    // no action dispatch, no goto
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "missed rows"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "late"));
+
+    // the late emit latched the fired row - a replayed reached report
+    // must not emit it a second time
+    cmds = sv.onFcReached(2, 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+
+    // and rows anchored ahead (seq 5+) were NOT burned by the restore
+    cmds = sv.onFcCurrent(5, 600);
+    Json_de j = sv.serializeRunState(nullptr, 0);
+    bool saw_5_anchored = false;
+    for (const int idx : j["active"]["fired"])
+        if (idx > 3) saw_5_anchored = true;
+    ASSERT_FALSE(saw_5_anchored);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p211_restore_paused_and_completed ()
+{
+    std::cout << "Testing: P2-11 PAUSED/COMPLETED/FAULTED restores..." << std::endl;
+
+    CSupervisorCore live;
+    live.onPackageLoaded(loadTestPackage());
+    Json_de saved = snapshotLiveRun(live, 2);
+
+    // FC mission mismatch -> PAUSED with the forced reason, stack cleared,
+    // no FC command
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        std::vector<SvCommand> cmds =
+            sv.onRestoreRun(saved, "auto", true, true, -1,
+                            "resync:fc_mission_mismatch", 400);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "resync:fc_mission_mismatch");
+        ASSERT_TRUE(sv.stack().empty());
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "restored as PAUSED"));
+    }
+
+    // vehicle disarmed while down -> COMPLETED
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        std::vector<SvCommand> cmds =
+            sv.onRestoreRun(saved, "auto", false, false, -1, "", 400);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+        ASSERT_TRUE(hasJournalContaining(cmds, "restored as COMPLETED"));
+    }
+
+    // saved FAULT -> FAULTED restore (no FC contact needed)
+    {
+        Json_de fsave = saved;
+        fsave["st"] = "FAULT"; fsave["err"] = "adapter fault";
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        sv.onRestoreRun(fsave, "", false, false, -1, "", 400);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+        ASSERT_EQ(sv.lastError(), "adapter fault");
+    }
+
+    // saved operator pause -> PAUSED restored, the reason survives
+    {
+        Json_de psave = saved;
+        psave["st"] = "PAUSED"; psave["pause"] = "operator";
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        sv.onRestoreRun(psave, "auto", true, true, 2, "", 400);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "operator");
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p211_restore_stack_and_latches ()
+{
+    std::cout << "Testing: P2-11 stack/latch/serial restoration..." << std::endl;
+
+    // preempt main by alert, then save mid-alert: the stack holds main
+    CSupervisorCore live;
+    live.onPackageLoaded(loadTestPackage());
+    const int nav_id = startRunAndGetNavId(live);
+    live.onNavResult(nav_id, true, "", 100);
+    live.onFcCurrent(1, 200);
+    live.onEvent("ev.alert", Json::object(), "gcs", 300);   // latched + preempt
+    Json_de saved = live.serializeRunState(nullptr, 1700000000);
+    ASSERT_TRUE(saved["stack"].size() >= 1u);
+    ASSERT_EQ(saved["stack"][0]["mis"], "main");
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(loadTestPackage());
+    std::vector<SvCommand> cmds =
+        sv.onRestoreRun(saved, "auto", true, true, 9, "", 400);
+
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(sv.activeMissionId(), "alert");
+    // the preempted main stays parked on the restored stack
+    ASSERT_TRUE(sv.stack().size() >= 1u);
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+    // the latched trigger event survives the reboot
+    ASSERT_TRUE(sv.isLatched("ev.alert"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p211_restore_guided_pops_frame ()
+{
+    std::cout << "Testing: P2-11 guided run restores the stacked mission..." << std::endl;
+
+    SvPackage pkg = loadTestPackage();
+    Json_de saved = {
+        {"v", 1}, {"pkg_hash", pkg.hash}, {"run", "r3"}, {"st", "RUNNING"},
+        {"latched", Json::array()},
+        {"active", {{"mis", "guided:orbit"}, {"act", 2}, {"fired", Json::array()},
+                    {"state", "ACTIVE"}}},
+        {"stack", {{{"mis", "main"}, {"resume", 2}, {"act", 1},
+                    {"fired", {2, 3}}}}},
+        {"guided", {{"k", "orbit"}}},
+        {"emit_counter", 0}, {"last_seq", 5}
+    };
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds =
+        sv.onRestoreRun(saved, "auto", true, true, 2, "", 400);
+
+    // the lease died with de_comm - PAUSED resync:guided, the pre-guided
+    // mission is the parked active one with its fired rows intact
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "resync:guided");
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_TRUE(hasJournalContaining(cmds, "restored as PAUSED"));
+    // a repeated seq-2 current must not refire the frame's saved rows
+    cmds = sv.onFcCurrent(2, 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p211_atomic_writer ()
+{
+    std::cout << "Testing: P2-11 atomic run-file writer..." << std::endl;
+
+    const std::string path = "/tmp/test_p211_run.json";
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+
+    // hammer the writer; every read-back must be complete, valid JSON -
+    // a kill mid-write can only ever see the old file or the new one
+    for (int i = 0; i < 200; ++i)
+    {
+        const Json_de j = {{"v", 1}, {"i", i}, {"st", "RUNNING"},
+                           {"blob", std::string((i % 64) + 1, 'x')}};
+        ASSERT_TRUE(svAtomicWriteFile(path, j.dump()));
+        std::ifstream f(path);
+        const Json_de back = Json_de::parse(
+            std::string((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>()));
+        ASSERT_EQ(back["i"], i);
+    }
+    std::ifstream f(path);
+    const Json_de last = Json_de::parse(
+        std::string((std::istreambuf_iterator<char>(f)),
+                    std::istreambuf_iterator<char>()));
+    ASSERT_EQ(last["i"], 199);
+    ASSERT_FALSE(std::filesystem::exists(path + ".tmp"));
+
+    // a bad target fails cleanly and leaves no tmp behind
+    ASSERT_FALSE(svAtomicWriteFile("/nonexistent-dir-x/run.json", "{}"));
+    ASSERT_FALSE(std::filesystem::exists("/nonexistent-dir-x/run.json.tmp"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -2717,6 +3080,14 @@ int main ()
     if (!test_p210_rtl_during_guided())           return 1;
     if (!test_p210_guided_mode_expected())        return 1;
     if (!test_p210_fault_no_fc_command())         return 1;
+
+    if (!test_p211_decide_resync())               return 1;
+    if (!test_p211_restore_running_no_repeat())   return 1;
+    if (!test_p211_missed_rows_late_emit())       return 1;
+    if (!test_p211_restore_paused_and_completed()) return 1;
+    if (!test_p211_restore_stack_and_latches())   return 1;
+    if (!test_p211_restore_guided_pops_frame())   return 1;
+    if (!test_p211_atomic_writer())               return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

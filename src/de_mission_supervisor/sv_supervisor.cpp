@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -43,6 +44,12 @@ constexpr std::size_t SV_JOURNAL_MAX_LINES = 4096;
 // no real module registers under it, so it never suppresses forwarding.
 constexpr const char* SV_MODULE_KEY = "de_comm_sv";
 
+// P2-11: re-sync stage deadlines + run-file write pacing
+constexpr int64_t SV_RESYNC_HELLO_MS = 30000;   // de_mavlink hello wait
+constexpr int64_t SV_RESYNC_CHECK_MS = 35000;   // adapter check deadline (30) + slack
+constexpr int64_t SV_RESYNC_FC_MS    = 10000;   // mode/current collection
+constexpr int64_t SV_PERSIST_MIN_MS  = 200;     // max 5 run-file writes/s
+
 
 // ---------------------------------------------------------------- init
 
@@ -63,6 +70,19 @@ void CSupervisor::init ()
 
     std::cout << _INFO_CONSOLE_TEXT << "Package file: " << _LOG_CONSOLE_BOLD_TEXT
               << m_package_file_path << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
+    // P2-11: the run-state file sits next to the package file by default
+    if (validateField(jsonConfig, "de_run_file", Json_de::value_t::string))
+    {
+        m_run_file_path = jsonConfig["de_run_file"].get<std::string>();
+    }
+    else
+    {
+        m_run_file_path = (std::filesystem::path(m_package_file_path)
+                                     .parent_path() / "de_run.json").string();
+    }
+    std::cout << _INFO_CONSOLE_TEXT << "Run file: " << _LOG_CONSOLE_BOLD_TEXT
+              << m_run_file_path << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
     // P2-08: always run paged (per-segment FC uploads on activate)
     m_force_paged = jsonConfig.contains("sv_force_paged") &&
@@ -136,10 +156,16 @@ void CSupervisor::loadPackageFileAtBoot ()
         SvPackage pkg = svPackageFromJson(Json_de::parse(pkg_text));
         pkg.hash = hash;
 
+        // P2-11: read the run file BEFORE the READY transition's persist
+        // wipes it - a live run file arms the re-sync state machine below
+        Json_de saved_run;
+        std::string run_why;
+        const bool have_run = readRunFile(hash, saved_run, run_why);
+
         // READY without NavLoad - the FC keeps its mission across reboots
-        // (P2-11 adds the check/resync). Paged: the loaded segment is
-        // unknown after a reboot - stay paged with no segment so the next
-        // activation goes through upload_start.
+        // (the run file re-syncs through check + FC state next). Paged:
+        // the loaded segment is unknown after a reboot - stay paged with
+        // no segment so the next activation goes through upload_start.
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -154,6 +180,27 @@ void CSupervisor::loadPackageFileAtBoot ()
         journalAppend(std::string("boot: v2 package restored - READY (no FC upload)") +
                       (m_paged ? " [paged: no segment]" : ""));
         execCommands(cmds);
+
+        if (!have_run)
+        {
+            journalAppend("no run to restore: " + run_why);
+        }
+        else if (saved_run.value("st", "") == "FAULT")
+        {
+            // a FAULTed run restores without any FC contact - the table
+            // resolves FAULTED before looking at the FC state
+            std::vector<SvCommand> rc;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                rc = m_core.onRestoreRun(saved_run, "", false, false, -1,
+                                         "", nowMs());
+            }
+            execCommands(rc);
+        }
+        else
+        {
+            bootResync(saved_run);
+        }
     }
     catch (const std::exception& e)
     {
@@ -265,6 +312,12 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
 
     // persist atomically before the FC write; deleted again if the load fails
     persistPackage(pkg_text, hash);
+    {
+        // P2-11: a new package replaces the run context - an armed boot
+        // re-sync is stale now
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_resync.active = false;
+    }
 
     // P2-08: sv_force_paged skips the full-layout attempt entirely -
     // the start mission's segment goes up rebased to FC seq 1
@@ -451,7 +504,13 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         // a RUNNING engine still owns it and expects it back after reboot.
         const bool rejected = std::any_of(cmds.begin(), cmds.end(),
             [](const SvCommand& c) { return c.kind == SvCmdKind::ERROR_CMD; });
-        if (!rejected) deletePackageFile();
+        if (!rejected)
+        {
+            deletePackageFile();
+            deleteRunFile();          // P2-11: clear kills the run too
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_resync.active = false;
+        }
     }
     else if (a == "status")
     {
@@ -486,6 +545,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             m_nav_hello_seen = true;
             journalAppend("nav adapter hello (de_mavlink supports v2 packages)");
         }
+        resyncOnHello();   // P2-11: a waiting re-sync sends its check now
         return;
     }
 
@@ -494,6 +554,18 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         const int nav_id = ms.value("id", -1);
         const bool ok = ms.value("ok", false);
         const std::string err = ms.value("err", "");
+
+        // P2-11: a resync check result owns its nav id before anything
+        // else looks at it
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (m_resync.active && m_resync.stage == 2 &&
+                nav_id == m_resync.check_nav_id)
+            {
+                resyncOnCheckResult(ok, err);   // re-locks internally
+                return;
+            }
+        }
 
         // a pending package load owns its nav id range
         bool pending_hit = false;
@@ -699,6 +771,14 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
             if (!drop)
             {
+                // P2-11: a waiting re-sync collects the FC position once
+                // the check passed (stage 3) - only then is the paged
+                // rebase armed, so the seq lands on the right package row
+                if (m_resync.active && m_resync.stage == 3 && e == "current")
+                {
+                    m_resync.have_cur = true;
+                    m_resync.cur_seq = seq;
+                }
                 if (e == "current")
                     cmds = m_core.onFcCurrent(seq, now);
                 else
@@ -706,6 +786,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
         }
         execCommands(cmds);
+        resyncMaybeDecide();
         return;
     }
 
@@ -721,6 +802,14 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             m_last_flying = flying;
             const bool was_armed = m_last_armed;
             m_last_armed = armed;
+            // P2-11: a waiting re-sync collects the FC mode/arm/flying
+            if (m_resync.active)
+            {
+                m_resync.have_mode = true;
+                m_resync.fc_mode = svModeName(mode);
+                m_resync.armed = armed;
+                m_resync.flying = flying;
+            }
             // P2-10: mode policy - an unexpected mode pauses the run
             // (pilot override) or lands it in contingency (fc failsafe)
             std::vector<SvCommand> mc =
@@ -733,6 +822,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
         }
         execCommands(cmds);
+        resyncMaybeDecide();   // P2-11: mode + cur collected -> decide
         return;
     }
 
@@ -852,8 +942,10 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onPackageUnloaded();
+        m_resync.active = false;    // P2-11
     }
     deletePackageFile();
+    deleteRunFile();
     journalAppend("v1 upload received - v2 package unloaded, engine v1");
     execCommands(cmds);   // NavUnload reaches de_mavlink before the upload
     return false;
@@ -867,6 +959,8 @@ void CSupervisor::onTick ()
     const int64_t now = nowMs();
     std::vector<SvCommand> cmds;
     bool load_timed_out = false;
+    bool persist_now = false;
+    bool probe_hello = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onTick(now);
@@ -876,8 +970,54 @@ void CSupervisor::onTick ()
             load_timed_out = true;
             cmds.push_back(SvCommand::journal("nav load timed out"));
         }
+
+        // P2-11: while waiting for de_mavlink's hello, probe the adapter
+        // once a second - an unknown action answers with sendHello, so a
+        // de_comm restart re-discovers the module even when no fresh
+        // registration ack is due
+        if (m_resync.active && m_resync.stage == 1 &&
+            now - m_resync.last_probe_ms >= 1000)
+        {
+            m_resync.last_probe_ms = now;
+            probe_hello = true;
+        }
+
+        // P2-11: the boot re-sync stalls get bounded here - hello,
+        // check result and FC-state waits each own a deadline
+        if (m_resync.active && now > m_resync.deadline_ms)
+        {
+            if (m_resync.stage == 1)
+            {
+                std::vector<SvCommand> fc = m_core.onAdapterFault(
+                    "de_mavlink not available (no nav-adapter hello in 30 s)");
+                cmds.insert(cmds.end(), fc.begin(), fc.end());
+            }
+            else
+            {
+                // stage 2 (no check result) or 3 (no usable FC state) -
+                // park the restored run for the operator
+                const std::string why = (m_resync.stage == 2)
+                                      ? "resync:no_check_result"
+                                      : "resync:no_fc_report";
+                std::vector<SvCommand> rc = m_core.onRestoreRun(
+                    m_resync.saved, m_resync.fc_mode, m_resync.armed,
+                    m_resync.flying, m_resync.cur_seq, why, now);
+                cmds.insert(cmds.end(), rc.begin(), rc.end());
+            }
+            m_resync.active = false;
+        }
+
+        // P2-11: coalesced run-state write - at most 5/s, latest wins
+        if (m_persist_dirty && now - m_persist_last_ms >= SV_PERSIST_MIN_MS)
+        {
+            m_persist_dirty = false;
+            m_persist_last_ms = now;
+            persist_now = true;
+        }
     }
 
+    if (persist_now) persistRunFileNow();
+    if (probe_hello) sendNavAction({{"a", "hello"}});
     if (load_timed_out)
     {
         deletePackageFile();
@@ -1046,6 +1186,12 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
             case SvCmdKind::ERROR_CMD:
                 journalAppend("error: " + c.text);
                 errorToGcs(c.text);
+                break;
+
+            case SvCmdKind::PERSIST:
+                // P2-11: the core changed run state - coalesced atomic
+                // rewrite of de_run_file (or the terminal/clear path)
+                onPersistRequest();
                 break;
         }
     }
@@ -1278,6 +1424,238 @@ void CSupervisor::deletePackageFile ()
 {
     std::error_code ec;
     std::filesystem::remove(m_package_file_path, ec);
+}
+
+
+// ---------------------------------------------------------- P2-11
+// run persistence + boot re-sync
+
+
+bool CSupervisor::readRunFile (const std::string& pkg_hash, Json_de& saved,
+                                 std::string& reason)
+{
+    std::ifstream f(m_run_file_path);
+    if (!f.is_open())
+    {
+        reason = "no run file";
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    try
+    {
+        saved = Json_de::parse(text);
+        // .value() on a wrong-typed field throws too - a corrupt run file
+        // is unreadable, never a reason to touch the package file
+        if (!saved.is_object() ||
+            saved.value("pkg_hash", "") != pkg_hash)
+        {
+            reason = "pkg_hash mismatch";
+            return false;
+        }
+        const std::string st = saved.value("st", "");
+        if (st != "RUNNING" && st != "PAUSED" && st != "FAULT")
+        {
+            reason = "st=" + st;
+            return false;
+        }
+        return true;
+    }
+    catch (...)
+    {
+        reason = "unreadable run file";
+        saved = Json_de();
+        return false;
+    }
+}
+
+
+void CSupervisor::bootResync (const Json_de& saved)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_resync = decltype(m_resync){};
+        m_resync.active = true;
+        m_resync.stage = 1;
+        m_resync.deadline_ms = nowMs() + SV_RESYNC_HELLO_MS;
+        m_resync.saved = saved;
+        // a saved paged marker means the FC check verifies only that
+        // mission's segment, not the whole package
+        const Json_de pg = saved.value("paged", Json_de());
+        if (pg.is_object())
+        {
+            const std::string mis = pg.value("mis", "");
+            const auto it = m_core.package().missions.find(mis);
+            if (it != m_core.package().missions.end())
+            {
+                m_resync.paged = true;
+                m_resync.seg = svSegmentFor(it->second);
+            }
+        }
+    }
+    journalAppend("run " + saved.value("run", "") +
+                  " saved mid-flight - waiting for de_mavlink hello to resync" +
+                  (m_resync.paged ? " [paged: " + m_resync.seg.mission + "]" : ""));
+}
+
+
+void CSupervisor::resyncOnHello ()
+{
+    Json_de items;
+    int nav_id = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 1) return;
+        m_resync.stage = 2;
+        m_resync.deadline_ms = nowMs() + SV_RESYNC_CHECK_MS;
+        nav_id = ++m_io_nav_counter;
+        m_resync.check_nav_id = nav_id;
+        const SvPackage& pkg = m_core.package();
+        items = m_resync.paged
+              ? fcItemsJson(pkg, m_resync.seg.start, m_resync.seg.end)
+              : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+    }
+    sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
+    journalAppend("resync: checking FC mission (" +
+                  std::string(items.size() ? "items sent" : "no items") + ")");
+}
+
+
+void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
+{
+    std::vector<SvCommand> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 2) return;
+        if (ok)
+        {
+            // the FC still holds the saved mission (page) - collect the
+            // mode + current seq reports that now start flowing
+            if (m_resync.paged)
+            {
+                m_paged = true;
+                m_loaded = m_resync.seg;
+                m_core.setPagedUploads(true);
+            }
+            m_resync.stage = 3;
+            m_resync.deadline_ms = nowMs() + SV_RESYNC_FC_MS;
+            journalAppend("resync: FC mission verified - reading FC state");
+        }
+        else
+        {
+            journalAppend("resync: FC mission mismatch (" + err + ")");
+            cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
+                                       m_resync.armed, m_resync.flying,
+                                       m_resync.cur_seq,
+                                       "resync:fc_mission_mismatch", nowMs());
+            m_resync.active = false;
+        }
+    }
+    execCommands(cmds);
+}
+
+
+void CSupervisor::resyncMaybeDecide ()
+{
+    std::vector<SvCommand> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 3) return;
+        if (!m_resync.have_mode) return;
+        // a disarmed vehicle completes on the mode report alone - no
+        // current seq is needed (it may never arrive on the ground)
+        if (m_resync.armed && !m_resync.have_cur) return;
+        cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
+                                   m_resync.armed, m_resync.flying,
+                                   m_resync.cur_seq, "", nowMs());
+        m_resync.active = false;
+    }
+    execCommands(cmds);
+}
+
+
+void CSupervisor::onPersistRequest ()
+{
+    SvEngineState st;
+    bool has_run;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        st = m_core.engineState();
+        has_run = !m_core.runId().empty();
+    }
+    if (st == SvEngineState::NO_PACKAGE ||
+        (st == SvEngineState::READY && !has_run))
+    {
+        deleteRunFile();                // clear / fresh package
+        return;
+    }
+    if (st == SvEngineState::COMPLETED || st == SvEngineState::STOPPED)
+    {
+        finalizeRunFile();              // terminal - keep a *.last.json
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_run_finalized = false;            // a live run may write again
+    m_persist_dirty = true;             // coalesced write on the 10 Hz tick
+}
+
+
+void CSupervisor::persistRunFileNow ()
+{
+    Json_de j;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // a finalized run keeps only de_run.last.json - a write racing the
+        // terminal rename (atomic tmp+rename on the tick thread) must not
+        // recreate the live file
+        if (m_run_finalized) return;
+        const SvLoadedSegment* pg =
+            (m_paged && m_loaded.valid) ? &m_loaded : nullptr;
+        j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr));
+    }
+    if (!svAtomicWriteFile(m_run_file_path, j.dump()))
+    {
+        PLOG(plog::error) << "CSupervisor: cannot write run file "
+                          << m_run_file_path;
+    }
+}
+
+
+void CSupervisor::deleteRunFile ()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_dirty = false;    // a stale flush must not recreate it
+        m_run_finalized = false;
+    }
+    std::error_code ec;
+    std::filesystem::remove(m_run_file_path, ec);
+    std::filesystem::remove(m_run_file_path + ".tmp", ec);
+}
+
+
+void CSupervisor::finalizeRunFile ()
+{
+    // keep the terminal snapshot for debugging: de_run.json ->
+    // de_run.last.json (write the latest state first, then move it)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_run_finalized) return;      // terminal rotate already done
+    }
+    persistRunFileNow();
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_run_finalized = true;
+    }
+    std::string last = m_run_file_path;
+    const auto dot = last.rfind(".json");
+    last = (dot != std::string::npos ? last.substr(0, dot) : last) +
+           ".last.json";
+    std::error_code ec;
+    std::filesystem::rename(m_run_file_path, last, ec);
+    if (ec)
+        PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
+                          << ": " << ec.message();
 }
 
 

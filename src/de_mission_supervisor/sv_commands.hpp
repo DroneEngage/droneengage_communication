@@ -37,7 +37,8 @@ enum class SvCmdKind
     EMIT_EVENT,         // Sync_EventFire with package scope + nonce
     JOURNAL,            // append text to the run journal
     STATUS,             // emit a supervisor status report (1087)
-    ERROR_CMD           // report text to the GCS (Error message)
+    ERROR_CMD,          // report text to the GCS (Error message)
+    PERSIST             // P2-11: run state changed - rewrite de_run_file
 };
 
 struct SvCommand

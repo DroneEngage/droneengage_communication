@@ -12,7 +12,10 @@
 #ifndef SV_PACKAGE_IO_H_
 #define SV_PACKAGE_IO_H_
 
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace de {
@@ -35,6 +38,30 @@ std::string svEventWireName (const std::string& event_name);
 
 /// incoming name -> latch name: "7" -> "v1.7" ; non-numeric passes through.
 std::string svEventLatchName (const std::string& wire_name);
+
+/// P2-11: write `text` to `path` atomically (tmp file + rename) - a kill
+/// mid-write can never leave a truncated run/package file behind.
+/// Header-inline so the standalone sv-core tests exercise the same path.
+inline bool svAtomicWriteFile (const std::string& path, const std::string& text)
+{
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f.is_open()) return false;
+        f << text;
+        f.flush();
+        if (!f.good()) return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+    {
+        std::error_code ec2;
+        std::filesystem::remove(tmp, ec2);
+        return false;
+    }
+    return true;
+}
 
 } // namespace mission_supervisor
 } // namespace de

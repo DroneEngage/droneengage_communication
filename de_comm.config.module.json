@@ -63,6 +63,14 @@
     // not fit in the FC (MISSION_ACK MAV_MISSION_NO_SPACE).
     // "sv_force_paged"           : false,
 
+    // "de_run_file" is optional; path where the supervisor persists the
+    // live run state (engine, active activation + fired rows, latches,
+    // preemption stack, loaded page). Rewritten atomically (tmp+rename)
+    // on every state change, <= 5 writes/s. Default: "de_run.json" next
+    // to de_package_file. Deleted on clear/new package/COMPLETED/STOPPED
+    // (the terminal snapshot is kept as de_run.last.json).
+    // "de_run_file"              : "de_run.json",
+
     // "sv_comm_lost_s" is optional, default 20. Seconds the comm link may
     // stay offline before the package's "comm_lost" handler fires.
     // "sv_comm_lost_s"           : 20,

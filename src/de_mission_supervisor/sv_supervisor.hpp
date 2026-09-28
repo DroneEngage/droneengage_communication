@@ -122,6 +122,20 @@ class CSupervisor
         void persistPackage (const std::string& pkg_text, const std::string& hash);
         void deletePackageFile ();
         void loadPackageFileAtBoot ();
+        // -------- P2-11 run persistence + boot re-sync
+        void onPersistRequest ();       // PERSIST command -> write/delete/final
+        void persistRunFileNow ();      // atomic tmp+rename write
+        void deleteRunFile ();
+        void finalizeRunFile ();        // rename to *.last.json (terminal run)
+        /// read + validate de_run_file against the package hash; the
+        /// caller then decides (boot only - before READY wipes it)
+        bool readRunFile (const std::string& pkg_hash, Json_de& saved,
+                          std::string& reason);
+        /// arm the re-sync state machine for a saved live run
+        void bootResync (const Json_de& saved);
+        void resyncOnHello ();
+        void resyncOnCheckResult (const bool ok, const std::string& err);
+        void resyncMaybeDecide ();
         int64_t nowMs () const;
         std::string makeRunId ();
 
@@ -132,6 +146,32 @@ class CSupervisor
         CSupervisorCore  m_core;
 
         std::string      m_package_file_path;   // config de_package_file
+        std::string      m_run_file_path;       // config de_run_file
+
+        // P2-11: coalesced run-state writes (<= 5/s, latest wins)
+        bool             m_persist_dirty = false;
+        int64_t          m_persist_last_ms = 0;
+        bool             m_run_finalized = false; // blocks writes past the terminal rename
+
+        // P2-11: boot re-sync state machine - armed when de_run_file
+        // holds a live run for this package. Stages: 1 wait hello,
+        // 2 check in flight, 3 collecting FC mode/current.
+        struct {
+            bool            active = false;
+            int             stage = 0;
+            int64_t         deadline_ms = 0;
+            Json_de         saved;
+            bool            paged = false;
+            SvLoadedSegment seg;
+            int             check_nav_id = 0;
+            bool            have_mode = false;
+            std::string     fc_mode;
+            bool            armed = false;
+            bool            flying = false;
+            bool            have_cur = false;
+            int             cur_seq = -1;      // package seq
+            int64_t         last_probe_ms = 0; // hello probe pacing
+        } m_resync;
 
         // a 1085 upload whose NavLoad is awaiting the adapter result
         struct {

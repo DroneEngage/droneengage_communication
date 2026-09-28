@@ -63,6 +63,14 @@
     // not fit in the FC (MISSION_ACK MAV_MISSION_NO_SPACE).
     // "sv_force_paged"           : false,
 
+    // "sv_comm_lost_s" is optional, default 20. Seconds the comm link may
+    // stay offline before the package's "comm_lost" handler fires.
+    // "sv_comm_lost_s"           : 20,
+
+    // "sv_battery_low_pct" is optional, default 25. Battery percent at or
+    // below which the "battery_low" handler fires (must hold for 5 s).
+    // "sv_battery_low_pct"       : 25,
+
     // Static location configuration
     "location": {
         "lng": 1491659260,

@@ -185,6 +185,14 @@ constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;
 // budget) + slack for the current==start report
 constexpr int64_t SV_PAGED_ACTIVATION_TIMEOUT_MS = 25000;
 
+// P2-10: a mode report of the pre-command mode inside this window is the
+// in-flight transition, not a pilot override
+constexpr int64_t SV_MODE_TRANSITION_MS = 2000;
+
+// P2-10: battery <= sv_battery_low_pct must persist this long before the
+// battery_low handler fires
+constexpr int64_t SV_BATTERY_LOW_MS = 5000;
+
 
 /**
  * @brief the compiled per-vehicle package (de.package/2), already hash

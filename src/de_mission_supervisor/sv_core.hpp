@@ -119,6 +119,24 @@ Json_de svGuidedOnEnd (const SvPackage& pkg, bool paged,
                        std::string& note);
 
 
+// ------------------------------------------------------------------ P2-10
+
+/// andruav unit mode (VEHICLE_MODE_*, de_mavlink defines.hpp) -> a short
+/// name: "auto", "guided", "rtl", "land", "loiter", "brake",
+/// "smart_rtl", ... ; "mode_<n>" for anything unmapped
+std::string svModeName (int andruav_mode);
+
+/// modes that always mean "FC failsafe / operator contingency" when they
+/// appear uncommanded during a run (P2-10 table): RTL, LAND, SMART_RTL,
+/// BRAKE (+ the Q variants for quadplanes)
+bool svModeIsFailsafe (const std::string& name);
+
+/// package handlers.<name> policy: "continue" | "rtl" | "land"
+/// (default "continue" for a missing key; unknown values also degrade to
+/// "continue" - TASK-01 rule 9 validates them at authoring time)
+std::string svHandlerPolicy (const SvPackage& pkg, const std::string& name);
+
+
 class CSupervisorCore
 {
     public:
@@ -144,8 +162,15 @@ class CSupervisorCore
         /// flying its current FC mission with its backstops).
         std::vector<SvCommand> onStop ();
 
-        std::vector<SvCommand> onPause ();      // RUNNING -> PAUSED
-        std::vector<SvCommand> onResume (const int64_t now_ms);   // PAUSED -> RUNNING
+        /// P2-10: PAUSED with reason "operator"; no FC command unless the
+        /// operator asked to hold (NavMode loiter). LOITER/HOLD is never
+        /// an implicit fault response.
+        std::vector<SvCommand> onPause (const bool hold = false);
+        /// P2-10: PAUSED -> RUNNING. Refused while the vehicle is not
+        /// armed+flying or is still in an RTL/LAND-class mode; otherwise
+        /// sends NavGoto{resumeTarget(pause_seq), auto:true} and replays
+        /// the queued trigger events.
+        std::vector<SvCommand> onResume (const int64_t now_ms);
 
         /// latch the event for the rest of the run (D5); evaluate triggers
         /// and gates while RUNNING
@@ -167,6 +192,29 @@ class CSupervisorCore
         /// P2-08: the IO layer detected an adapter/supervisor desync
         /// (e.g. an FC seq outside the loaded segment) - always a FAULT
         std::vector<SvCommand> onAdapterFault (const std::string& reason);
+
+        // -------- P2-10 mode policy + contingency inputs
+
+        /// 6541 e:"mode" report: `mode` is the andruav mode name (the IO
+        /// layer maps the VEHICLE_MODE_* int through svModeName). Feeds
+        /// the armed/flying state and applies the unexpected-mode table:
+        /// failsafe modes -> PAUSED "fc:<mode>" + stack cleared +
+        /// CONTINGENCY; anything else unexpected -> PAUSED "pilot:<mode>".
+        std::vector<SvCommand> onFcMode (const std::string& mode, const bool armed,
+                                         const bool flying, const int64_t now_ms);
+
+        /// comm line connectivity edge (DRONE_COMM_LINE_* events): the
+        /// comm_lost handler needs `sv_comm_lost_s` seconds of offline
+        std::vector<SvCommand> onCommLine (const bool online, const int64_t now_ms);
+
+        /// 6541 e:"health" report: bat is percent remaining (-1 unknown),
+        /// gps is the MAVLink fix type. Low battery for SV_BATTERY_LOW_MS
+        /// fires the battery_low handler.
+        std::vector<SvCommand> onHealth (const int bat_pct, const int gps_fix,
+                                         const int64_t now_ms);
+
+        /// de_comm saw a GEOFenceHit (1025) pass through
+        std::vector<SvCommand> onGeofenceHit (const int64_t now_ms);
 
         // -------- P2-09 guided behaviours (lease-guarded goto/orbit)
 
@@ -210,10 +258,29 @@ class CSupervisorCore
         inline bool guidedActive() const            { return m_guided_active; }
         inline const std::string& guidedKind() const { return m_guided_kind; }
         inline int  guidedNavId() const             { return m_guided_nav_id; }
+        /// P2-10: why the engine is PAUSED ("operator"|"pilot:<m>"|
+        /// "fc:<m>"|"handler:<h>"), empty otherwise
+        inline const std::string& pauseReason() const { return m_pause_reason; }
+        inline int  pauseSeq() const                 { return m_pause_seq; }
+        inline const std::string& fcMode() const     { return m_fc_mode; }
         /// P2-09: the IO layer resolved on_end to rtl/hold instead of a
         /// mission seq (paged resume fallback) - a later end parks the
-        /// mission rather than awaiting an AUTO resume that never comes
-        inline void noteGuidedOnEndNotSeq ()      { m_guided_on_end_seq = -1; }
+        /// mission rather than awaiting an AUTO resume that never comes.
+        /// `resolved` records which ("rtl"|"hold") for P2-10 expected-mode
+        inline void noteGuidedOnEndResolved (const std::string& resolved)
+        {
+            m_guided_on_end_seq = -1;
+            m_guided_on_end_name = resolved;
+        }
+
+        /// P2-08/10: the IO layer turned a pending NAV_GOTO into an
+        /// upload_start - the adapter holds the vehicle in LOITER/HOLD for
+        /// the upload, so those modes are legitimate until it reports AUTO
+        void noteUploadStartInFlight ();
+
+        // P2-10 handler thresholds (config sv_comm_lost_s / sv_battery_low_pct)
+        inline void setCommLostS (const int s)     { m_cfg_comm_lost_s = s; }
+        inline void setBatteryLowPct (const int p) { m_cfg_battery_low_pct = p; }
 
         bool isLatched (const std::string& name) const;
 
@@ -282,6 +349,21 @@ class CSupervisorCore
         int  nextNavId ();
         /// P2-09: drop the guided-behaviour state (lifecycle resets)
         void clearGuided ();
+
+        // -------- P2-10 helpers
+
+        /// an FC command we sent expects the FC to be in one of `names`;
+        /// a report of the pre-command mode inside SV_MODE_TRANSITION_MS
+        /// is the in-flight transition, not a pilot override
+        void expectModes (const std::set<std::string>& names, const int64_t now_ms);
+        /// PAUSED with `reason` ("operator"|"pilot:<m>"|"fc:<m>"|"handler:<h>");
+        /// captures pause_seq = last current seq for the resume target
+        void pauseRun (const std::string& reason, std::vector<SvCommand>& cmds);
+        /// a package handler fired once per run: journal-only for
+        /// "continue"; "rtl"/"land" -> NavMode + PAUSED "handler:<name>"
+        /// + stack cleared + CONTINGENCY
+        void applyHandler (const std::string& name, const std::string& detail,
+                           const int64_t now_ms, std::vector<SvCommand>& cmds);
 
     protected:
 
@@ -355,8 +437,38 @@ class CSupervisorCore
         int             m_guided_nav_id = -1;    // lease/guided_end use it
         std::string     m_guided_kind;           // goto | orbit (status mis)
         int             m_guided_on_end_seq = -1;// on_end as dispatched:
-                                                 // a pkg seq, or -1 = rtl
+                                                 // a pkg seq, or -1 = rtl/hold
+        std::string     m_guided_on_end_name;    // P2-10: "rtl"|"hold" when seq<1
         int64_t         m_guided_lease_at_ms = -1;
+
+        // P2-10: expected-mode tracking. m_expected_modes holds the
+        // mode(s) the FC may legitimately be in because WE commanded them
+        // (auto for goto/upload_start, guided during a behaviour, rtl/land
+        // for handlers and end_state). While empty nothing is enforced
+        // except failsafe modes. m_transition_from is the mode the FC was
+        // reported in at command time - a report of it within
+        // SV_MODE_TRANSITION_MS is the in-flight change, not an override.
+        std::set<std::string> m_expected_modes;
+        std::string           m_transition_from;
+        int64_t               m_mode_cmd_at_ms = -1;
+
+        // P2-10: last reported FC state (feeds the resume gate)
+        std::string     m_fc_mode;
+        bool            m_fc_armed  = false;
+        bool            m_fc_flying = false;
+
+        // P2-10: pause bookkeeping - why we paused + the last FC current
+        // seq at that moment (resume goes to svResumeTarget(pause_seq))
+        std::string     m_pause_reason;
+        int             m_pause_seq = -1;
+        int             m_mode_nav_id = -1;    // in-flight NavMode result id
+
+        // P2-10: package handlers - fire once per run while RUNNING
+        std::set<std::string> m_handlers_fired;
+        int64_t         m_comm_offline_since_ms = -1; // -1 = line online
+        int64_t         m_batt_low_since_ms   = -1;   // -1 = ok / unknown
+        int             m_cfg_comm_lost_s     = 20;   // sv_comm_lost_s
+        int             m_cfg_battery_low_pct = 25;   // sv_battery_low_pct
 
         std::string     m_last_error;
 };

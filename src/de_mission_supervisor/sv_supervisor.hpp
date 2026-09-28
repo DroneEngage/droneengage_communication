@@ -76,6 +76,8 @@ class CSupervisor
         /// Sync_EventFire while v2 active (name already mapped to latch form)
         void onExternalEvent (const std::string& d, const Json_de& payload,
                               const std::string& src);
+        /// P2-10: a DE geofence hit (1025) passed through the module bus
+        void onGeofenceHit ();
 
         /**
          * @brief guard for messages arriving from the comm server, called

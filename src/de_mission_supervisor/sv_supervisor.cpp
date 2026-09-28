@@ -18,6 +18,7 @@
 #include "sv_action_bridge.hpp"
 
 #include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/sync_fire_events.hpp"
 #include "../de_common/de_databus/configFile.hpp"
 #include "../de_common/helpers/helpers.hpp"
 #include "../de_common/helpers/colors.hpp"
@@ -70,6 +71,15 @@ void CSupervisor::init ()
     if (m_force_paged)
         std::cout << _INFO_CONSOLE_TEXT << "Supervisor: sv_force_paged - "
                   << "paged mission mode" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
+    // P2-10: handler thresholds - comm_lost needs sv_comm_lost_s seconds
+    // offline; battery_low needs sv_battery_low_pct percent for 5 s
+    if (jsonConfig.contains("sv_comm_lost_s") &&
+        jsonConfig["sv_comm_lost_s"].is_number())
+        m_core.setCommLostS(jsonConfig["sv_comm_lost_s"].get<int>());
+    if (jsonConfig.contains("sv_battery_low_pct") &&
+        jsonConfig["sv_battery_low_pct"].is_number())
+        m_core.setBatteryLowPct(jsonConfig["sv_battery_low_pct"].get<int>());
 
     loadPackageFileAtBoot();
 
@@ -386,8 +396,12 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     }
     else if (a == "pause")
     {
+        // P2-10: {a:"pause", hold:true} also sends NavMode LOITER -
+        // the only path that ever asks the FC to hold on a pause
+        const bool hold = cmd.contains("hold") && cmd["hold"].is_boolean() &&
+                          cmd["hold"].get<bool>();
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        cmds = m_core.onPause();
+        cmds = m_core.onPause(hold);
     }
     else if (a == "resume")
     {
@@ -698,15 +712,38 @@ void CSupervisor::onNavStatus (const Json_de& ms)
     if (e == "mode")
     {
         const bool armed = ms.value("armed", false);
+        const bool flying = ms.value("flying", false);
+        const int mode = ms.value("mode", -1);
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            m_last_mode = ms.value("mode", -1);
-            m_last_flying = ms.value("flying", false);
+            m_last_mode = mode;
+            m_last_flying = flying;
             const bool was_armed = m_last_armed;
             m_last_armed = armed;
+            // P2-10: mode policy - an unexpected mode pauses the run
+            // (pilot override) or lands it in contingency (fc failsafe)
+            std::vector<SvCommand> mc =
+                m_core.onFcMode(svModeName(mode), armed, flying, now);
+            cmds.insert(cmds.end(), mc.begin(), mc.end());
             if (was_armed && !armed)
-                cmds = m_core.onVehicleDisarmed(now);
+            {
+                std::vector<SvCommand> dc = m_core.onVehicleDisarmed(now);
+                cmds.insert(cmds.end(), dc.begin(), dc.end());
+            }
+        }
+        execCommands(cmds);
+        return;
+    }
+
+    if (e == "health")
+    {
+        // P2-10: {e:"health", bat:<pct|-1>, gps:<fix>} - the battery_low
+        // handler arms after sv_battery_low_pct holds for 5 s
+        std::vector<SvCommand> cmds;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_core.onHealth(ms.value("bat", -1), ms.value("gps", -1), now);
         }
         execCommands(cmds);
         return;
@@ -719,11 +756,37 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
 {
     if (!isV2()) return;
 
+    // P2-10: comm-line status feeds the comm_lost handler (and still
+    // latches through onEvent so a package can trigger on it)
+    if (d == DRONE_COMM_LINE_ONLINE ||
+        d == DRONE_COMM_LINE_OFFLINE_REQUEST ||
+        d == DRONE_COMM_LINE_OFFLINE_ERROR)
+    {
+        std::vector<SvCommand> cc;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cc = m_core.onCommLine(d == DRONE_COMM_LINE_ONLINE, nowMs());
+        }
+        execCommands(cc);
+    }
+
     const std::string name = svEventLatchName(d);
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onEvent(name, payload, src, nowMs());
+    }
+    execCommands(cmds);
+}
+
+
+void CSupervisor::onGeofenceHit ()
+{
+    if (!isV2()) return;
+    std::vector<SvCommand> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        cmds = m_core.onGeofenceHit(nowMs());
     }
     execCommands(cmds);
 }
@@ -863,6 +926,9 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     {
                         m_upload_pending = {true, c.nav_id,
                                             svSegmentFor(*plan.mission), c.seq};
+                        // P2-10: the adapter holds LOITER/BRAKE during the
+                        // upload - those mode reports are expected
+                        m_core.noteUploadStartInFlight();
                         journalAppend("paged upload_start: mission " +
                                       plan.mission->id + " seqs " +
                                       std::to_string(plan.mission->seg_start) + "-" +
@@ -895,6 +961,13 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 sendNavAction(ms);
             }
             break;
+
+            case SvCmdKind::NAV_MODE:
+                // P2-10: explicit mode command - {a:"mode", m:"rtl"|"land"|
+                // "loiter"}; the adapter acks once the mode is reported
+                sendNavAction({{"a", "mode"}, {"id", c.nav_id},
+                               {"m", c.name}});
+                break;
 
             case SvCmdKind::NAV_HOLD:
                 sendNavAction({{"a", "hold"}, {"id", c.nav_id}});
@@ -937,7 +1010,9 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     if (!on_end.is_object())
                         // rtl/hold resolved - the FC will not be in AUTO
                         // at a resume seq; the core parks on guided-end
-                        m_core.noteGuidedOnEndNotSeq();
+                        m_core.noteGuidedOnEndResolved(
+                            on_end.is_string() ? on_end.get<std::string>()
+                                               : "rtl");
                     ms["on_end"] = on_end;
                 }
                 sendNavAction(ms);

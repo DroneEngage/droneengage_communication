@@ -26,6 +26,7 @@ enum class SvCmdKind
 {
     NAV_LOAD,           // upload fc_items (whole package segment table)
     NAV_GOTO,           // jump to seq; auto_mode=true also asks for AUTO
+    NAV_MODE,           // P2-10: explicit mode change, name in `name`
     NAV_HOLD,           // hold at current position
     NAV_UPLOAD_START,   // P2-08: upload items then start at start_seq
     NAV_GUIDED,         // P2-09: guided goto/orbit, params in payload

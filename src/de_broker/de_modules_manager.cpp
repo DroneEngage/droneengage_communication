@@ -1334,7 +1334,12 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
         break;
 
 
-        
+        case TYPE_AndruavMessage_GEOFenceHit:
+            // P2-10: the v2 supervisor's geofence handler counts DE fence
+            // hits; routing is unchanged (default still forwards it)
+            if (mission_supervisor::CSupervisor::getInstance().isV2())
+                mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
+            [[fallthrough]];
 
         default:
         {
@@ -1735,7 +1740,12 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
         break;
 
 
-        
+        case TYPE_AndruavMessage_GEOFenceHit:
+            // P2-10: the v2 supervisor's geofence handler counts DE fence
+            // hits; routing is unchanged (default still forwards it)
+            if (mission_supervisor::CSupervisor::getInstance().isV2())
+                mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
+            [[fallthrough]];
 
         default:
         {

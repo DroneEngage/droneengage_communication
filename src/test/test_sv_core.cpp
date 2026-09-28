@@ -282,8 +282,9 @@ bool test_engine_transitions ()
     sv.onNavResult(nav_id, true, "", 0);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
 
-    // pause <-> resume
+    // pause <-> resume (P2-10: resume needs the vehicle armed+flying)
     sv.onPause();  ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    sv.onFcMode("auto", true, true, 0);
     sv.onResume(0); ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
 
     // stop -> STOPPED, no FC command, mission cleared
@@ -565,10 +566,14 @@ bool test_p206_gate_paused_never_releases ()
     ASSERT_TRUE(sv.isLatched("drop.ready"));
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // held while PAUSED
 
+    // P2-10: resume first re-navigates to the pause-time seq's resume
+    // point, then the latched event releases the gate (goto seq 5)
+    sv.onFcMode("auto", true, true, 450);
     cmds = sv.onResume(500);
-    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);   // released on resume
+    bool released = false;
     for (const SvCommand& c : cmds)
-        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 5);
+        if (c.kind == SvCmdKind::NAV_GOTO && c.seq == 5) released = true;
+    ASSERT_TRUE(released);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -1641,6 +1646,7 @@ bool test_p207_paused_queue ()
     ASSERT_FALSE(hasJournalContaining(cmds, "queued"));           // not queued
 
     // resume drains the queue in order: lo suppressed (5<=10), hi preempts
+    sv.onFcMode("auto", true, true, 390);
     cmds = sv.onResume(400);
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
     int first_suppress = -1, first_activate = -1, idx = 0;
@@ -2137,6 +2143,7 @@ static bool test_p209_guided_pause_then_end ()
     ASSERT_EQ(countKind(cmds, SvCmdKind::JOURNAL), 0);
 
     // resume: the FC is already at seq 2 - the activation confirms
+    sv.onFcMode("auto", true, true, 40500);
     cmds = sv.onResume(41000);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
     ASSERT_TRUE(hasJournalContaining(cmds, "activation confirmed"));
@@ -2161,7 +2168,7 @@ static bool test_p209_guided_rtl_fallback_parks ()
     const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
     sv.onNavResult(gid, true, "", 400);
     // execCommands resolved on_end to "rtl" (resume segment not loaded)
-    sv.noteGuidedOnEndNotSeq();
+    sv.noteGuidedOnEndResolved("rtl");
 
     cmds = sv.onGuidedEnded("lease", 4000);
     ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
@@ -2171,6 +2178,476 @@ static bool test_p209_guided_rtl_fallback_parks ()
     // no verification is armed - the tick stays quiet forever
     cmds = sv.onTick(60000);
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// ================================================================ P2-10
+// mode policy, handlers, end_state, FAULT/STOP policy
+
+// load TEST_PACKAGE with extra handlers merged in
+static SvPackage loadP210Package (const Json_de& handlers)
+{
+    Json_de j = Json_de::parse(TEST_PACKAGE);
+    j["handlers"] = handlers;
+    return svPackageFromJson(j);
+}
+
+// expected-mode tracking: our own AUTO transition is fine; a stale
+// pre-command mode report inside the window is the in-flight change;
+// anything else unexpected pauses the run
+static bool test_p210_expected_mode ()
+{
+    std::cout << "test: P2-10 expected-mode tracking ... " << std::flush;
+    CSupervisorCore sv;
+    sv.onPackageLoaded(loadTestPackage());
+    // pilot is holding in MANUAL before the run starts
+    sv.onFcMode("manual", true, true, 900);
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+
+    // in-flight report of the pre-command mode - still the transition
+    cmds = sv.onFcMode("manual", true, true, 1100);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.pauseReason().empty());
+    // AUTO reported - the expected mode lands
+    cmds = sv.onFcMode("auto", true, true, 1500);
+    ASSERT_TRUE(sv.pauseReason().empty());
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    sv.onNavResult(go->nav_id, true, "", 1600);
+    sv.onFcCurrent(1, 1700);
+    sv.onFcCurrent(2, 1800);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// pilot/GCS override: a non-failsafe unexpected mode pauses with
+// pilot:<mode>; the stack is kept; resume needs armed+flying+non-rtl and
+// re-navigates to resumeTarget(pause_seq)
+static bool test_p210_pilot_override ()
+{
+    std::cout << "test: P2-10 pilot override pause/resume ... " << std::flush;
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+    sv.onFcCurrent(2, 200);          // nav.wp - resume target is itself
+
+    // pilot flips to LOITER mid-mission
+    std::vector<SvCommand> cmds = sv.onFcMode("loiter", true, true, 300);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "pilot:loiter");
+    ASSERT_EQ(sv.pauseSeq(), 2);
+    ASSERT_TRUE(hasJournalContaining(cmds, "unexpected mode loiter"));
+    // no FC command - the pilot is in control
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+    // a trigger event while paused queues (P2-07)
+    cmds = sv.onEvent("ev.alert", Json::object(), "", 350);
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+
+    // resume refused: vehicle not yet reported armed+flying post-override
+    sv.onFcMode("loiter", false, false, 360);
+    cmds = sv.onResume(400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+
+    // armed+flying again -> resume drains the queue first: ev.alert
+    // preempts main, and that activation goto supersedes the resume goto
+    sv.onFcMode("loiter", true, true, 450);
+    cmds = sv.onResume(500);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    const SvCommand* g2 = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(g2 != nullptr);
+    ASSERT_EQ(g2->seq, 9);           // alert seg_start, not the seq-2 resume
+    ASSERT_TRUE(g2->auto_mode);
+    ASSERT_TRUE(hasJournalContaining(cmds, "resumed (was pilot:loiter)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission alert"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// FC failsafe: an uncommanded RTL/LAND-class mode lands the run in
+// CONTINGENCY, pauses with fc:<mode>, clears the stack and refuses
+// resume while still in the failsafe mode
+static bool test_p210_fc_failsafe ()
+{
+    std::cout << "test: P2-10 fc failsafe contingency ... " << std::flush;
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+    sv.onFcCurrent(2, 200);
+
+    // preempt first so the stack has a frame to drop
+    std::vector<SvCommand> cmds = sv.onEvent("ev.alert", Json::object(), "", 250);
+    const SvCommand* g = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(g != nullptr);
+    sv.onNavResult(g->nav_id, true, "", 300);
+    ASSERT_EQ(sv.stack().size(), 1u);
+
+    // the FC itself goes RTL (failsafe) while alert is ACTIVATING/ACTIVE
+    cmds = sv.onFcMode("rtl", true, true, 400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "fc:rtl");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+    ASSERT_TRUE(sv.stack().empty());    // contingency drops the stack
+    ASSERT_TRUE(hasJournalContaining(cmds, "unexpected fc mode rtl"));
+
+    // resume refused while the vehicle still reports RTL
+    cmds = sv.onResume(500);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+
+    // pilot recovers to LOITER armed+flying -> resume re-navigates:
+    // pause_seq was the alert activation target (seq 9)
+    sv.onFcMode("loiter", true, true, 600);
+    cmds = sv.onResume(700);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    const SvCommand* rg = nullptr;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) rg = &c;
+    ASSERT_TRUE(rg != nullptr);
+    ASSERT_EQ(rg->seq, 9);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// pause {hold:true} is the only pause that commands a mode (LOITER);
+// a plain operator pause sends nothing
+static bool test_p210_pause_hold_mode ()
+{
+    std::cout << "test: P2-10 pause hold:true -> NavMode loiter ... " << std::flush;
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+
+    std::vector<SvCommand> cmds = sv.onPause(false);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+    sv.onFcMode("auto", true, true, 100);
+    sv.onResume(200);
+
+    cmds = sv.onPause(true);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(mc != nullptr);
+    ASSERT_EQ(mc->name, "loiter");
+    ASSERT_TRUE(mc->nav_id > 0);
+
+    // the adapter reports the mode applied -> result journal, no pause
+    cmds = sv.onNavResult(mc->nav_id, true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "NavMode confirmed"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// battery_low handler: <= sv_battery_low_pct for 5 s fires once per run;
+// "continue" is journal-only; "rtl" sends NavMode rtl + PAUSED
+static bool test_p210_battery_low ()
+{
+    std::cout << "test: P2-10 battery_low handler ... " << std::flush;
+
+    // continue policy: journal only, engine stays RUNNING
+    {
+        CSupervisorCore sv;
+        SvPackage pkg = loadP210Package(Json_de{{"battery_low", "continue"}});
+        sv.onPackageLoaded(pkg);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onHealth(10, 3, 1000);
+        cmds = sv.onHealth(10, 3, 6100);          // 5.1 s under threshold
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_TRUE(hasJournalContaining(cmds, "battery_low"));
+    }
+
+    // rtl policy: NavMode rtl + PAUSED handler:battery_low, fires once
+    {
+        CSupervisorCore sv;
+        SvPackage pkg = loadP210Package(Json_de{{"battery_low", "rtl"}});
+        sv.onPackageLoaded(pkg);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.setBatteryLowPct(25);
+
+        // under threshold - the 5 s debounce runs
+        cmds = sv.onHealth(20, 3, 1000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        cmds = sv.onHealth(10, 3, 5500);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);   // 4.5 s
+        cmds = sv.onHealth(10, 3, 6100);                     // 5.1 s -> fires
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "handler:battery_low");
+        const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(mc != nullptr);
+        ASSERT_EQ(mc->name, "rtl");
+
+        // fires once - further low reports while paused do nothing anyway
+        sv.onFcMode("auto", true, true, 6200);
+        sv.onResume(6300);
+        cmds = sv.onHealth(10, 3, 12000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    }
+
+    // recovery above the threshold resets the debounce
+    {
+        CSupervisorCore sv;
+        SvPackage pkg = loadP210Package(Json_de{{"battery_low", "rtl"}});
+        sv.onPackageLoaded(pkg);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onHealth(10, 3, 1000);
+        sv.onHealth(10, 3, 4000);
+        cmds = sv.onHealth(80, 3, 4500);          // recovered - timer resets
+        cmds = sv.onHealth(10, 3, 4600);          // new low period
+        cmds = sv.onHealth(10, 3, 9500);          // only 4.9 s into it
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// comm_lost handler: comm line offline longer than sv_comm_lost_s fires
+// once; reconnecting resets the timer
+static bool test_p210_comm_lost ()
+{
+    std::cout << "test: P2-10 comm_lost handler ... " << std::flush;
+    CSupervisorCore sv;
+    SvPackage pkg = loadP210Package(Json_de{{"comm_lost", "rtl"}});
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+    sv.onFcCurrent(1, 100);          // confirms activation - no deadline
+    sv.setCommLostS(10);
+
+    cmds = sv.onCommLine(false, 2000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "comm line offline"));
+    // 9 s offline - under the threshold
+    cmds = sv.onTick(10900);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    // reconnect clears the timer
+    sv.onCommLine(true, 11000);
+    cmds = sv.onTick(11500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    // a fresh outage runs its own 10 s
+    sv.onCommLine(false, 12000);
+    cmds = sv.onTick(21500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    cmds = sv.onTick(22100);
+    const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(mc != nullptr);
+    ASSERT_EQ(mc->name, "rtl");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "handler:comm_lost");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// geofence handler: a DE fence hit applies the package policy once
+static bool test_p210_geofence ()
+{
+    std::cout << "test: P2-10 geofence handler ... " << std::flush;
+    CSupervisorCore sv;
+    SvPackage pkg = loadP210Package(Json_de{{"geofence", "land"}});
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+
+    cmds = sv.onGeofenceHit(2000);
+    const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(mc != nullptr);
+    ASSERT_EQ(mc->name, "land");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "handler:geofence");
+
+    // a second hit does not re-fire the handler
+    cmds = sv.onGeofenceHit(3000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// end_state: a mission completing with an empty stack applies its
+// end_state (rtl/land -> NavMode, hold -> nothing); with a non-empty
+// stack the pop wins and no end_state command is sent
+static bool test_p210_end_state ()
+{
+    std::cout << "test: P2-10 mission end_state ... " << std::flush;
+
+    // alert has end_state "land" - completing it alone sends NavMode land
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        // finish main first (end_state hold -> no command, stack empty)
+        sv.onEvent("drop.ready", Json::object(), "", 100);
+        sv.onFcCurrent(1, 150);
+        cmds = sv.onFcCurrent(3, 160);   // gate releases (event latched)
+        const SvCommand* rel = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(rel != nullptr);
+        sv.onNavResult(rel->nav_id, true, "", 170);
+        sv.onFcCurrent(5, 200);
+        cmds = sv.onFcCurrent(6, 300);   // end.hold -> main completes
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);  // "hold" = nothing
+        ASSERT_TRUE(sv.activeMissionId().empty());
+
+        // activate alert by event, fly it to its end.hold
+        cmds = sv.onEvent("ev.alert", Json::object(), "", 400);
+        const SvCommand* g = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(g != nullptr);
+        ASSERT_EQ(g->seq, 9);
+        sv.onNavResult(g->nav_id, true, "", 500);
+        sv.onFcCurrent(9, 600);
+        cmds = sv.onFcCurrent(10, 700);  // alert end.hold -> completes
+        const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(mc != nullptr);
+        ASSERT_EQ(mc->name, "land");
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING); // waits disarm
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    }
+
+    // a completed mission with a non-empty stack pops instead - the
+    // completed mission's end_state does not fire
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onFcCurrent(2, 100);
+        // alert preempts main -> stack [main]
+        cmds = sv.onEvent("ev.alert", Json::object(), "", 150);
+        const SvCommand* g = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        sv.onNavResult(g->nav_id, true, "", 200);
+        sv.onFcCurrent(9, 300);
+        cmds = sv.onFcCurrent(10, 400);   // alert ends; stack non-empty
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);   // no land
+        const SvCommand* rg = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(rg != nullptr);       // pops: resume goto to main
+        ASSERT_EQ(rg->seq, 2);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// FC RTL during a guided behaviour: CONTINGENCY + pause, the stack
+// (holding the preempted mission's frame) is cleared - spec table row
+static bool test_p210_rtl_during_guided ()
+{
+    std::cout << "test: P2-10 RTL during guided ... " << std::flush;
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    sv.onFcMode("auto", true, true, 250);
+    std::vector<SvCommand> cmds = sv.onGuidedRequest(
+        Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                        "max_s":60})"), "operator", 300);
+    const int gid = findCmd(cmds, SvCmdKind::NAV_GUIDED)->nav_id;
+    sv.onNavResult(gid, true, "", 400);
+    // the FC reports GUIDED - our commanded mode, no reaction
+    cmds = sv.onFcMode("guided", true, true, 500);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    // an FC failsafe mid-behaviour: RTL is never expected here
+    cmds = sv.onFcMode("rtl", true, true, 600);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "fc:rtl");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+    ASSERT_TRUE(sv.stack().empty());
+    // the lease stops - the adapter ends the behaviour on its own
+    ASSERT_EQ(countKind(sv.onTick(3000), SvCmdKind::NAV_GUIDED_LEASE), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a guided behaviour in progress makes GUIDED an expected mode; an
+// uncommanded GUIDED report outside a behaviour is a pilot/GCS override
+static bool test_p210_guided_mode_expected ()
+{
+    std::cout << "test: P2-10 guided expected/unexpected mode ... " << std::flush;
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+    sv.onFcCurrent(2, 100);
+
+    // GUIDED with no behaviour active -> pilot override
+    std::vector<SvCommand> cmds = sv.onFcMode("guided", true, true, 200);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "pilot:guided");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// FAULT/STOP policy: neither issues an FC command - the vehicle keeps
+// whatever FC behaviour/backstop is already active
+static bool test_p210_fault_no_fc_command ()
+{
+    std::cout << "test: P2-10 fault/stop issue no FC command ... " << std::flush;
+    CSupervisorCore sv;
+    const int nav_id = startRunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcMode("auto", true, true, 50);
+    sv.onFcCurrent(1, 100);
+
+    // force a fault: adapter desync while running
+    std::vector<SvCommand> cmds = sv.onAdapterFault("fc seq outside segment");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::FAULT);
+    for (const SvCommand& c : cmds)
+    {
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_HOLD);
+    }
+
+    // restart: STOP issues no FC command either
+    sv.onPackageLoaded(loadTestPackage());
+    cmds = sv.onStart("run-2", 1000);
+    sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+    cmds = sv.onStop();
+    ASSERT_TRUE(sv.engineState() == SvEngineState::STOPPED);
+    for (const SvCommand& c : cmds)
+    {
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(c.kind != SvCmdKind::NAV_HOLD);
+    }
 
     std::cout << "passed" << std::endl;
     return true;
@@ -2228,6 +2705,18 @@ int main ()
     if (!test_p209_guided_events_queue())         return 1;
     if (!test_p209_guided_pause_then_end())       return 1;
     if (!test_p209_guided_rtl_fallback_parks())   return 1;
+
+    if (!test_p210_expected_mode())               return 1;
+    if (!test_p210_pilot_override())              return 1;
+    if (!test_p210_fc_failsafe())                 return 1;
+    if (!test_p210_pause_hold_mode())             return 1;
+    if (!test_p210_battery_low())                 return 1;
+    if (!test_p210_comm_lost())                   return 1;
+    if (!test_p210_geofence())                    return 1;
+    if (!test_p210_end_state())                   return 1;
+    if (!test_p210_rtl_during_guided())           return 1;
+    if (!test_p210_guided_mode_expected())        return 1;
+    if (!test_p210_fault_no_fc_command())         return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

@@ -40,6 +40,13 @@ void CSupervisorCore::fault (const std::string& err, std::vector<SvCommand>& cmd
     m_activation_deadline_ms = -1;
     if (m_mission_state == SvMissionState::ACTIVATING)
         m_mission_state = SvMissionState::NONE;
+    // P2-10 FAULT policy: no more FC commands, lease renewal stops, the
+    // vehicle keeps whatever FC behaviour/backstop is already active -
+    // the Supervisor never removes an FC backstop.
+    clearGuided();
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    m_mode_nav_id = -1;
     cmds.push_back(SvCommand::journal("FAULT: " + err));
     cmds.push_back(SvCommand::error(err));
     engineTransition(SvEngineState::FAULT, cmds);
@@ -85,6 +92,16 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_stack.clear();
     m_last_error.clear();
     clearGuided();
+    // P2-10
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    m_pause_reason.clear();
+    m_pause_seq = -1;
+    m_mode_nav_id = -1;
+    m_handlers_fired.clear();
+    m_batt_low_since_ms = -1;
+    // m_comm_offline_since_ms / m_fc_* survive a reload - they are the
+    // physical line/vehicle state, not run state
 
     cmds.push_back(SvCommand::journal("package loaded op=" + m_pkg.op +
                                       " role=" + m_pkg.role +
@@ -129,6 +146,13 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
     clearGuided();
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    m_pause_reason.clear();
+    m_pause_seq = -1;
+    m_mode_nav_id = -1;
+    m_handlers_fired.clear();
+    m_batt_low_since_ms = -1;
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
@@ -173,6 +197,14 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_mission_state = SvMissionState::NONE;
     m_last_error.clear();
     clearGuided();
+    // P2-10: a fresh run re-arms the handlers; the FC/comm state survives
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    m_pause_reason.clear();
+    m_pause_seq = -1;
+    m_mode_nav_id = -1;
+    m_handlers_fired.clear();
+    m_batt_low_since_ms = -1;
 
     // D4/D5: a fresh run clears the latch, then op.start is latched so
     // gates/branches waiting on it release immediately
@@ -216,6 +248,11 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_pend_valid = false;
     m_paused_events.clear();
     clearGuided();
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    m_pause_reason.clear();
+    m_pause_seq = -1;
+    m_mode_nav_id = -1;
 
     cmds.push_back(SvCommand::journal("run " + run + " stopped by operator"));
     engineTransition(SvEngineState::STOPPED, cmds);
@@ -223,7 +260,7 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
 }
 
 
-std::vector<SvCommand> CSupervisorCore::onPause ()
+std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
 {
     std::vector<SvCommand> cmds;
     if (m_engine != SvEngineState::RUNNING)
@@ -232,9 +269,36 @@ std::vector<SvCommand> CSupervisorCore::onPause ()
                                         std::string(svEngineStateName(m_engine))));
         return cmds;
     }
-    cmds.push_back(SvCommand::journal("paused"));
-    engineTransition(SvEngineState::PAUSED, cmds);
+
+    pauseRun("operator", cmds);
+    // P2-10: NavMode LOITER only when the operator explicitly asks for it;
+    // hold modes are never an implicit fault/pause response
+    if (hold)
+    {
+        SvCommand c;
+        c.kind = SvCmdKind::NAV_MODE;
+        c.nav_id = nextNavId();
+        c.name = "loiter";
+        cmds.push_back(c);
+        m_mode_nav_id = c.nav_id;
+        cmds.push_back(SvCommand::journal("pause hold: NavMode loiter sent"));
+    }
     return cmds;
+}
+
+
+void CSupervisorCore::pauseRun (const std::string& reason,
+                                std::vector<SvCommand>& cmds)
+{
+    // the FC position at pause is what `resume` re-navigates to
+    m_pause_seq = m_current_seq;
+    m_pause_reason = reason;
+    // while PAUSED the Supervisor commands nothing - the expected-mode
+    // table re-arms on resume
+    m_expected_modes.clear();
+    m_transition_from.clear();
+    cmds.push_back(SvCommand::journal("paused (" + reason + ")"));
+    engineTransition(SvEngineState::PAUSED, cmds);
 }
 
 
@@ -247,29 +311,110 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
                                         std::string(svEngineStateName(m_engine))));
         return cmds;
     }
-    cmds.push_back(SvCommand::journal("resumed"));
-    engineTransition(SvEngineState::RUNNING, cmds);
-    // P2-09: PAUSED freezes the activation deadline - restart it here.
-    // If the FC already reached the awaited seq while paused (its report
-    // updated m_current_seq but the confirm was skipped), confirm now.
-    if (m_awaiting_start_seq >= 0)
+    // P2-10: resume needs a vehicle back under control - armed, flying
+    // and out of any RTL/LAND-class failsafe mode
+    if (!m_fc_armed || !m_fc_flying)
     {
-        if (m_current_seq == m_awaiting_start_seq)
-            confirmActivationStart(now_ms, cmds);
-        else
-            m_activation_deadline_ms = now_ms +
-                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
-                                 : SV_ACTIVATION_TIMEOUT_MS);
+        cmds.push_back(SvCommand::error("resume refused: vehicle not armed and flying"));
+        return cmds;
     }
-    // P2-07: trigger events queued while PAUSED are evaluated in order
+    if (svModeIsFailsafe(m_fc_mode))
+    {
+        cmds.push_back(SvCommand::error("resume refused: vehicle is in " +
+                                        m_fc_mode));
+        return cmds;
+    }
+
+    const int pause_seq = m_pause_seq;
+    const std::string reason = m_pause_reason;
+    m_pause_reason.clear();
+    m_pause_seq = -1;
+    cmds.push_back(SvCommand::journal("resumed (was " + reason + ")"));
+    engineTransition(SvEngineState::RUNNING, cmds);
+
+    // P2-07: trigger events queued while PAUSED are evaluated first - a
+    // winning preempt/branch issues its own activation and supersedes the
+    // resume goto below
     while (!m_paused_events.empty())
     {
         const std::string ev = m_paused_events.front();
         m_paused_events.pop_front();
         evaluateTriggers(ev, now_ms, cmds);
     }
-    // an event latched while PAUSED releases a hold as soon as we resume
+    // an event latched while PAUSED releases a hold as soon as we resume -
+    // the release goto IS the re-navigation, so no resume goto follows
     evaluateHolds(now_ms, cmds);
+
+    // P2-10: navigate back to the resume point of the pause-time seq (D6).
+    // Also covers a guided-end park and an fc contingency - the operator
+    // asked for the mission back explicitly.
+    if (m_pending_nav_id >= 0)
+    {
+        // an activation command is still in flight (paused mid-activate)
+        // or a queued trigger/hold release just commanded the FC - it
+        // supersedes the resume goto; re-arm the frozen deadline
+        if (m_awaiting_start_seq >= 0)
+            m_activation_deadline_ms = now_ms +
+                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                                 : SV_ACTIVATION_TIMEOUT_MS);
+    }
+    else if (m_awaiting_start_seq >= 0 && m_current_seq == m_awaiting_start_seq)
+    {
+        // a guided-end resume (no pending goto): the FC already sits on
+        // the awaited seq - confirm now
+        confirmActivationStart(now_ms, cmds);
+    }
+    else if (!m_active_mission.empty())
+    {
+        int seq = (pause_seq >= 1) ? pause_seq : m_current_seq;
+        // the resume point must be inside the ACTIVE mission's segment -
+        // a pause taken while the FC was still heading to the new
+        // segment (mid-activation failsafe) restarts the mission at its
+        // segment start instead of navigating into a dead mission's row
+        const SvMission* am = nullptr;
+        const auto mit = m_pkg.missions.find(m_active_mission);
+        if (mit != m_pkg.missions.end()) am = &mit->second;
+        if (am != nullptr && m_pkg.missionOfSeq(seq) != am)
+            seq = am->seg_start;
+        const int target = svResumeTarget(m_pkg, seq);
+        if (target >= 1)
+        {
+            SvCommand go;
+            go.kind = SvCmdKind::NAV_GOTO;
+            go.nav_id = nextNavId();
+            go.seq = target;
+            go.auto_mode = true;
+            m_pending_nav_id = go.nav_id;
+            m_awaiting_start_seq = target;
+            m_activation_deadline_ms = now_ms +
+                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                                 : SV_ACTIVATION_TIMEOUT_MS);
+            m_mission_state = SvMissionState::ACTIVATING;
+            expectModes({"auto"}, now_ms);
+            cmds.push_back(go);
+            cmds.push_back(SvCommand::journal("resuming " + m_active_mission +
+                                              " at seq " + std::to_string(target)));
+            cmds.push_back(SvCommand::status());
+        }
+        else
+        {
+            const SvRow* r = m_pkg.rowBySeq(seq);
+            cmds.push_back(SvCommand::journal(
+                "resume: no resume point (seq " + std::to_string(seq) +
+                " is " + (r != nullptr ? r->kind : std::string("outside the layout")) +
+                ") - mission stays parked"));
+            if (m_awaiting_start_seq >= 0)
+                m_activation_deadline_ms = now_ms +
+                    (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                                     : SV_ACTIVATION_TIMEOUT_MS);
+        }
+    }
+    else if (m_awaiting_start_seq >= 0)
+    {
+        m_activation_deadline_ms = now_ms +
+            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                             : SV_ACTIVATION_TIMEOUT_MS);
+    }
     return cmds;
 }
 
@@ -516,11 +661,202 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
 }
 
 
+// ------------------------------------------------------------------ P2-10
+// mode policy + contingency inputs
+
+void CSupervisorCore::expectModes (const std::set<std::string>& names,
+                                   const int64_t now_ms)
+{
+    m_expected_modes = names;
+    m_transition_from = m_fc_mode;
+    m_mode_cmd_at_ms = now_ms;
+}
+
+
+void CSupervisorCore::noteUploadStartInFlight ()
+{
+    // the adapter holds the vehicle in LOITER (rover: HOLD->BRAKE) while
+    // it swaps the mission - those reports are ours, not the pilot's
+    m_expected_modes.insert("loiter");
+    m_expected_modes.insert("brake");
+}
+
+
+void CSupervisorCore::applyHandler (const std::string& name,
+                                    const std::string& detail,
+                                    const int64_t now_ms,
+                                    std::vector<SvCommand>& cmds)
+{
+    // once per run - a latched condition must not re-fire
+    if (m_handlers_fired.find(name) != m_handlers_fired.end()) return;
+    m_handlers_fired.insert(name);
+
+    const std::string policy = svHandlerPolicy(m_pkg, name);
+    cmds.push_back(SvCommand::journal("handler " + name + " fired (" +
+                                      detail + ") -> " + policy));
+    if (policy != "rtl" && policy != "land") return;    // "continue"
+
+    SvCommand c;
+    c.kind = SvCmdKind::NAV_MODE;
+    c.nav_id = nextNavId();
+    c.name = policy;
+    cmds.push_back(c);
+    m_mode_nav_id = c.nav_id;
+
+    // the vehicle is flying an FC backstop, not the mission - same
+    // posture as an fc: pause: stack dropped, mission in contingency
+    m_mission_state = SvMissionState::CONTINGENCY;
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+    clearStackForContingency("handler " + name, cmds);
+    pauseRun("handler:" + name, cmds);
+    expectModes({policy}, now_ms);      // after pauseRun (it clears the set)
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onFcMode (const std::string& mode,
+                                                  const bool armed,
+                                                  const bool flying,
+                                                  const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    m_fc_armed = armed;
+    m_fc_flying = flying;
+    const std::string prev = m_fc_mode;
+    if (mode == prev) return cmds;          // diff-sent upstream anyway
+    m_fc_mode = mode;
+
+    if (m_engine != SvEngineState::RUNNING)
+    {
+        // PAUSED/other: just record - a failsafe class is still worth a
+        // journal line for post-mortems
+        if (svModeIsFailsafe(mode))
+            cmds.push_back(SvCommand::journal("fc mode " + mode + " while " +
+                                              svEngineStateName(m_engine)));
+        return cmds;
+    }
+
+    if (m_expected_modes.find(mode) != m_expected_modes.end())
+    {
+        m_transition_from.clear();          // commanded transition complete
+        return cmds;
+    }
+    if (!m_transition_from.empty() && mode == m_transition_from &&
+        now_ms - m_mode_cmd_at_ms < SV_MODE_TRANSITION_MS)
+    {
+        // in-flight report of the pre-command mode - the change is on
+        // the way, not an override
+        return cmds;
+    }
+
+    if (m_expected_modes.empty() && !svModeIsFailsafe(mode))
+    {
+        // nothing commanded yet and the report is a normal mode - the
+        // pilot may simply be holding position between activations
+        return cmds;
+    }
+
+    // unexpected mode - someone else controls the vehicle (P2-10 table)
+    if (svModeIsFailsafe(mode))
+    {
+        cmds.push_back(SvCommand::journal("unexpected fc mode " + mode +
+                                          " - failsafe/contingency"));
+        m_mission_state = SvMissionState::CONTINGENCY;
+        m_awaiting_start_seq = -1;
+        m_activation_deadline_ms = -1;
+        clearStackForContingency("fc " + mode, cmds);
+        pauseRun("fc:" + mode, cmds);
+    }
+    else
+    {
+        cmds.push_back(SvCommand::journal("unexpected mode " + mode +
+                                          " - pilot/GCS controls the vehicle"));
+        pauseRun("pilot:" + mode, cmds);
+    }
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onCommLine (const bool online,
+                                                    const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    if (online)
+    {
+        if (m_comm_offline_since_ms >= 0)
+            cmds.push_back(SvCommand::journal("comm line online"));
+        m_comm_offline_since_ms = -1;
+    }
+    else if (m_comm_offline_since_ms < 0)
+    {
+        m_comm_offline_since_ms = now_ms;
+        cmds.push_back(SvCommand::journal("comm line offline"));
+    }
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onHealth (const int bat_pct,
+                                                  const int gps_fix,
+                                                  const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    (void) gps_fix;
+
+    // -1 = no battery telemetry; the low timer only runs on real data
+    if (bat_pct < 0 || bat_pct > m_cfg_battery_low_pct)
+    {
+        m_batt_low_since_ms = -1;
+        return cmds;
+    }
+    if (m_batt_low_since_ms < 0)
+    {
+        m_batt_low_since_ms = now_ms;
+        return cmds;
+    }
+    if (m_engine == SvEngineState::RUNNING &&
+        now_ms - m_batt_low_since_ms >= SV_BATTERY_LOW_MS)
+    {
+        applyHandler("battery_low",
+                     "bat " + std::to_string(bat_pct) + "% <= " +
+                         std::to_string(m_cfg_battery_low_pct) + "% for " +
+                         std::to_string((now_ms - m_batt_low_since_ms) / 1000) + "s",
+                     now_ms, cmds);
+    }
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onGeofenceHit (const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    if (m_engine != SvEngineState::RUNNING)
+        return cmds;
+    applyHandler("geofence", "DE geofence hit", now_ms, cmds);
+    return cmds;
+}
+
+
 std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const bool ok,
                                                    const std::string& err,
                                                    const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
+
+    // P2-10: an explicit NavMode resolves when the adapter reports the
+    // mode was reached (or the attempt failed). It never held pending.
+    if (nav_id == m_mode_nav_id)
+    {
+        m_mode_nav_id = -1;
+        cmds.push_back(SvCommand::journal(
+            std::string("NavMode ") +
+            (ok ? "confirmed" : ("failed: " + err)) +
+            " (id=" + std::to_string(nav_id) + ")"));
+        // a failed handler/end_state mode command leaves the FC backstop
+        // untouched - the vehicle keeps whatever mode it is already in
+        return cmds;
+    }
 
     if (nav_id != m_pending_nav_id)
     {
@@ -555,6 +891,7 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
                 m_mission_state = SvMissionState::ACTIVE;
             }
             clearGuided();
+            expectModes({"auto"}, now_ms);   // the FC stayed in AUTO
             cmds.push_back(SvCommand::status());
         }
         return cmds;
@@ -628,6 +965,7 @@ void CSupervisorCore::clearGuided ()
     m_guided_nav_id = -1;
     m_guided_kind.clear();
     m_guided_on_end_seq = -1;
+    m_guided_on_end_name.clear();
     m_guided_lease_at_ms = -1;
 }
 
@@ -759,6 +1097,7 @@ std::vector<SvCommand> CSupervisorCore::onGuidedRequest (const Json_de& params,
     m_guided_kind = k;
     m_guided_on_end_seq = f.resume_seq;
     m_guided_lease_at_ms = now_ms;
+    expectModes({"guided"}, now_ms);    // P2-10: the FC transits to GUIDED
 
     cmds.push_back(SvCommand::journal("guided " + k + " requested" +
                                       (reason.empty() ? "" : " (" + reason + ")")));
@@ -805,6 +1144,7 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
 
     const std::string kind = m_guided_kind;
     const int dispatched_seq = m_guided_on_end_seq;   // pkg seq, -1 = rtl/hold
+    const std::string end_name = m_guided_on_end_name; // "rtl"/"hold" if resolved
     clearGuided();
     cmds.push_back(SvCommand::journal("guided " + kind + " ended (" + why + ")"));
 
@@ -842,6 +1182,9 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
         m_activation_deadline_ms = now_ms +
             (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
                              : SV_ACTIVATION_TIMEOUT_MS);
+        // P2-10: AUTO at the resume seq is our commanded transition
+        if (m_engine == SvEngineState::RUNNING)
+            expectModes({"auto"}, now_ms);
         cmds.push_back(SvCommand::journal("resuming " + f.mission + " at seq " +
                                           std::to_string(f.resume_seq) +
                                           " (guided end - FC already in AUTO)"));
@@ -864,9 +1207,18 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
                                           " parked (guided ended " + why + ")"));
         if (why == "mode")
         {
-            cmds.push_back(SvCommand::journal("pilot mode change - run paused "
-                                              "(P2-10 policy)"));
-            engineTransition(SvEngineState::PAUSED, cmds);
+            // the mode report may have paused the run already - capture
+            // the reason only when it has not
+            if (m_engine == SvEngineState::RUNNING)
+                pauseRun("pilot:" + (m_fc_mode.empty() ? std::string("mode")
+                                                       : m_fc_mode), cmds);
+        }
+        else if (m_engine == SvEngineState::RUNNING && end_name == "hold")
+        {
+            // a "hold" on_end leaves the FC in LOITER/BRAKE - expected.
+            // rtl/land resolutions stay unexpected: a failsafe-class mode
+            // reports through the CONTINGENCY table even when we asked.
+            expectModes({"loiter", "brake"}, now_ms);
         }
     }
     cmds.push_back(SvCommand::status());
@@ -914,6 +1266,18 @@ std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
         cmds.push_back(SvCommand::journal("retrying gate " + m_release_step +
                                           " release to seq " +
                                           std::to_string(m_release_seq)));
+    }
+
+    // P2-10: the comm line offline longer than sv_comm_lost_s fires the
+    // comm_lost handler (once per run, RUNNING only - applyHandler gates)
+    if (m_engine == SvEngineState::RUNNING && m_comm_offline_since_ms >= 0 &&
+        now_ms - m_comm_offline_since_ms >= (int64_t) m_cfg_comm_lost_s * 1000)
+    {
+        applyHandler("comm_lost",
+                     "offline " +
+                         std::to_string((now_ms - m_comm_offline_since_ms) / 1000) +
+                         "s >= " + std::to_string(m_cfg_comm_lost_s) + "s",
+                     now_ms, cmds);
     }
 
     // P2-09: the guided lease renews every second while RUNNING; PAUSED
@@ -1239,7 +1603,31 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         return;
     }
 
-    // stack empty (or only unresumable frames) - idle; P2-10 owns end_state
+    // stack empty (or only unresumable frames) - the run goes idle.
+    // P2-10: apply the completed mission's end_state. "hold" needs no
+    // command - the vehicle already holds in end.hold and the FC's own
+    // end_backstop runs after its timeout. "rtl"/"land" are explicit
+    // NavMode commands; the engine stays RUNNING (triggers still work)
+    // until disarm completes the run (P2-05).
+    const auto it = m_pkg.missions.find(m_active_mission);
+    if (it != m_pkg.missions.end())
+    {
+        const std::string& end_state = it->second.end_state;
+        if (end_state == "rtl" || end_state == "land")
+        {
+            SvCommand c;
+            c.kind = SvCmdKind::NAV_MODE;
+            c.nav_id = nextNavId();
+            c.name = end_state;
+            cmds.push_back(c);
+            m_mode_nav_id = c.nav_id;
+            expectModes({end_state}, now_ms);
+            cmds.push_back(SvCommand::journal("mission " + m_active_mission +
+                                              " end_state " + end_state +
+                                              " -> NavMode"));
+        }
+    }
+
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_current_step.clear();
@@ -1304,6 +1692,59 @@ static bool svIsNavKind (const std::string& kind)
 {
     return kind.rfind("nav.", 0) == 0 ||
            kind == "gate.approach" || kind == "branch.approach";
+}
+
+
+// ------------------------------------------------------------------ P2-10
+
+// andruav unit modes (mirror of de_mavlink defines.hpp ANDRUAV_UNIT_MODE -
+// de_comm never sees that header, so the numbers are repeated here)
+std::string de::mission_supervisor::svModeName (const int andruav_mode)
+{
+    switch (andruav_mode)
+    {
+        case 2:    return "rtl";          // VEHICLE_MODE_RTL
+        case 3:    return "follow_me";
+        case 5:    return "auto";
+        case 6:    return "stabilize";
+        case 7:    return "alt_hold";
+        case 8:    return "manual";
+        case 9:                          // VEHICLE_MODE_GUIDED
+        case 1000: return "guided";      // VEHICLE_MODE_GUIDED_NO_GPS
+        case 10:   return "loiter";
+        case 11:   return "poshold";
+        case 12:   return "land";
+        case 13:   return "circle";
+        case 14:   return "fbwa";
+        case 15:   return "cruise";
+        case 16:   return "fbwb";
+        case 17:   return "brake";       // rover/boat HOLD reports as this
+        case 21:   return "smart_rtl";
+        case 22:   return "takeoff";
+        case 23:   return "qhover";
+        case 24:   return "qloiter";
+        case 25:   return "qstabilize";
+        case 26:   return "qland";
+        case 27:   return "qrtl";
+        case 28:   return "acro";
+        default:   return "mode_" + std::to_string(andruav_mode);
+    }
+}
+
+bool de::mission_supervisor::svModeIsFailsafe (const std::string& name)
+{
+    return name == "rtl" || name == "land" || name == "smart_rtl" ||
+           name == "brake" || name == "qrtl" || name == "qland";
+}
+
+std::string de::mission_supervisor::svHandlerPolicy (const SvPackage& pkg,
+                                                     const std::string& name)
+{
+    if (!pkg.handlers.is_object() || !pkg.handlers.contains(name) ||
+        !pkg.handlers[name].is_string())
+        return "continue";
+    const std::string p = pkg.handlers[name].get<std::string>();
+    return (p == "rtl" || p == "land") ? p : "continue";
 }
 
 
@@ -1623,6 +2064,7 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     m_activation_deadline_ms = now_ms +
         (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
                          : SV_ACTIVATION_TIMEOUT_MS);
+    expectModes({"auto"}, now_ms);      // P2-10
     cmds.push_back(go);
     cmds.push_back(SvCommand::status());
 }
@@ -1701,5 +2143,8 @@ Json_de CSupervisorCore::serializeRunState () const
     j["stack"] = stack;
     j["guided"] = m_guided_active;      // P2-09
     j["err"] = m_last_error;
+    // P2-10: why the run is paused + the last FC mode report
+    if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;
+    if (!m_fc_mode.empty())      j["fcmode"] = m_fc_mode;
     return j;
 }

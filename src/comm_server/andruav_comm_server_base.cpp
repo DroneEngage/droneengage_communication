@@ -14,6 +14,7 @@
 #include "andruav_comm_server_manager.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
+#include "../de_mission_supervisor/sv_supervisor.hpp"
 
 using namespace de::andruav_servers;
 
@@ -60,7 +61,17 @@ void CAndruavCommServerBase::turnOnOff(const bool on_off, const uint32_t duratio
         Json_de event_msg = {{"d", DRONE_COMM_LINE_OFFLINE_REQUEST}};
         CAndruavCommServerManager::getInstance().API_sendCMD(
             std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
-        de::mission::CMissionManagerBase::getInstance().fireWaitingCommands(DRONE_COMM_LINE_OFFLINE_REQUEST);
+        if (de::mission_supervisor::CSupervisor::getInstance().isV2())
+        {
+            // v2 engine owns events while a package is loaded (P2-10:
+            // the comm_lost handler counts offline time from this edge)
+            de::mission_supervisor::CSupervisor::getInstance().onExternalEvent(
+                DRONE_COMM_LINE_OFFLINE_REQUEST, Json_de::object(), "self");
+        }
+        else
+        {
+            de::mission::CMissionManagerBase::getInstance().fireWaitingCommands(DRONE_COMM_LINE_OFFLINE_REQUEST);
+        }
     
         // Create detached thread - no need for global variable since we detach immediately
         std::thread([this]() { 

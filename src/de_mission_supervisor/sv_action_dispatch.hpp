@@ -85,7 +85,17 @@ SvDispatchPlan svPlanActionDispatch (const SvRow& row, const std::string& action
 bool svCapabilitySatisfied (const std::string& ns,
         const ISvCapRegistryView& registry,
         const std::vector<std::string>& mapped_classes,
-        const std::function<bool(const std::string& cls)>& legacy_class_present);
+        const std::function<bool(const std::string& cls)>& legacy_class_present,
+        const std::function<bool(const std::string& cls)>& any_class_present = nullptr);
+
+/**
+ * @brief bridge-only namespaces (README E9: telemetry, comm, swarm, p2p).
+ * They never get an advert - the Phase-2 bridge serves them - so their
+ * requirement is met by ANY live module of a mapped class (any_class_present),
+ * even one that advertises other namespaces: de_mavlink stays the telemetry
+ * and swarm server after it starts advertising `payload` or `detect`.
+ */
+bool svIsBridgeOnlyNamespace (const std::string& ns);
 
 
 // ---------------------------------------------------------------------------

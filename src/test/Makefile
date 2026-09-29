@@ -2,6 +2,10 @@
 
 CXX = g++
 CXXFLAGS = -std=c++17 -Wall -Wextra -O2 -g
+# -MMD -MP: every .o also records the headers it includes (.d files), so
+# changing a header (e.g. a class layout) rebuilds the objects that use it
+# instead of linking stale ones (that crashes at run time).
+CXXFLAGS += -MMD -MP
 INCLUDES = -I..
 SRCDIR = ..
 TESTDIR = .
@@ -77,7 +81,8 @@ $(CAP_OBJECTS): $(CAP_SOURCES)
 $(CAP_TEST_OBJECTS): $(CAP_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(CAP_TEST_SOURCES)
 
-$(SV_DISPATCH_TARGET): $(SV_DISPATCH_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS)
+# the dispatch planner resolves actions with de_common's capFindAction
+$(SV_DISPATCH_TARGET): $(SV_DISPATCH_OBJECTS) cap_schema.o $(SV_DISPATCH_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
 $(SV_DISPATCH_OBJECTS): $(SV_DISPATCH_SOURCES)
@@ -108,7 +113,7 @@ test: sv-core sv-package cap-registry sv-dispatch
 run: test
 
 clean:
-	rm -f $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -124,3 +129,6 @@ help:
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"
+
+# header dependencies recorded by -MMD
+-include $(wildcard *.d)

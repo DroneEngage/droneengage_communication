@@ -303,6 +303,11 @@ class CSupervisor
         // P3-03: ids that timed out - a later 6544 with one of these is a
         // "late result"; any other unknown id is "unknown (restart)"
         std::set<std::string> m_timed_out_ids;
+        // ids whose result was already handled (last 256): the reply to a
+        // resend that crossed a slow first reply is a duplicate, not a
+        // "restart" result
+        std::set<std::string>   m_done_ids;
+        std::deque<std::string> m_done_order;
 
         // P3-03: MODULE_STATE journaling - last value + last journal time,
         // keyed "ns.key", watched only for required namespaces

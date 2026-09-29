@@ -4,7 +4,10 @@
  * See the header for the dispatch order.
  */
 
+#include <cmath>
+
 #include "sv_action_dispatch.hpp"
+#include "../de_common/de_databus/cap_schema.hpp"
 
 using namespace de::mission_supervisor;
 
@@ -38,17 +41,17 @@ SvDispatchPlan de::mission_supervisor::svPlanActionDispatch (
         plan.kind      = SvDispatchPlanKind::INVOKE;
         plan.module_id = registry.ownerModule(ns);
 
-        // advert timeout_s bounds the result wait; absent -> 10 s
+        // advert timeout_s bounds the result wait; absent -> 10 s. Found by
+        // name or deprecated_alias; rounded UP to whole seconds (a 0.5 s
+        // timeout must not become a 0 s deadline)
         const Json_de advert = registry.advertOf(ns);
         int timeout_s = 10;
-        if (advert.is_object()
-            && advert.contains("actions") && advert["actions"].is_object()
-            && advert["actions"].contains(act) && advert["actions"][act].is_object()
-            && advert["actions"][act].contains("timeout_s")
-            && advert["actions"][act]["timeout_s"].is_number())
+        const Json_de* a = de::comm::capFindAction(advert, act);
+        if (a != nullptr && a->is_object() && a->contains("timeout_s")
+            && (*a)["timeout_s"].is_number())
         {
-            const double t = advert["actions"][act]["timeout_s"].get<double>();
-            if (t > 0) timeout_s = (int) t;
+            const double t = (*a)["timeout_s"].get<double>();
+            if (t > 0) timeout_s = std::max(1, (int) std::ceil(t));
         }
         plan.timeout_s = timeout_s;
 
@@ -83,16 +86,33 @@ bool de::mission_supervisor::svCapabilitySatisfied (
         const std::string& ns,
         const ISvCapRegistryView& registry,
         const std::vector<std::string>& mapped_classes,
-        const std::function<bool(const std::string& cls)>& legacy_class_present)
+        const std::function<bool(const std::string& cls)>& legacy_class_present,
+        const std::function<bool(const std::string& cls)>& any_class_present)
 {
     // an advertised namespace satisfies the requirement directly
     if (!registry.ownerModule(ns).empty()) return true;
+
+    // bridge-only: any live module of the class serves it, advertising or not
+    if (svIsBridgeOnlyNamespace(ns) && any_class_present)
+    {
+        for (const std::string& cls : mapped_classes)
+        {
+            if (any_class_present(cls)) return true;
+        }
+        return false;
+    }
 
     for (const std::string& cls : mapped_classes)
     {
         if (legacy_class_present && legacy_class_present(cls)) return true;
     }
     return false;
+}
+
+
+bool de::mission_supervisor::svIsBridgeOnlyNamespace (const std::string& ns)
+{
+    return ns == "telemetry" || ns == "comm" || ns == "swarm" || ns == "p2p";
 }
 
 

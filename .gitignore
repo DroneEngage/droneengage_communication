@@ -30,3 +30,4 @@ de_comm.config.module.p205.json
 de_comm.config.module.p208.json
 de_comm.config.module.p210.json
 demo_state/
+src/test/*.d

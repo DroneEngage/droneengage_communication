@@ -279,6 +279,59 @@ bool test_gcs_full_snapshot ()
 }
 
 
+bool test_refused_advert_not_refetched ()
+{
+    std::cout << "Testing: a refused advert is not re-fetched per ID; owner death frees the ns..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv1 = advertOf("camera", "mod1");
+    reg.onModuleCaps("mod1", Json{{"caps", {adv1}}, {"ch", de::comm::capAdvertHash({adv1})}}, 0);
+
+    // mod2 advertises the same ns: fetched once, refused, warned once
+    const std::string adv2 = advertOf("camera", "mod2");
+    const std::string ch2 = de::comm::capAdvertHash({adv2});
+    reg.onModuleId("mod2", idMsg(ch2), 0);
+    ASSERT_EQ(g_requests.size(), 1u);
+    reg.onModuleCaps("mod2", Json{{"caps", {adv2}}, {"ch", ch2}}, 0);
+    const size_t warns = g_warnings.size();
+
+    // periodic ID refreshes with the same ch: no new fetch, no new warning
+    reg.onModuleId("mod2", idMsg(ch2), 1000);
+    reg.onModuleId("mod2", idMsg(ch2), 2000);
+    ASSERT_EQ(g_requests.size(), 1u);
+    ASSERT_EQ(g_warnings.size(), warns);
+
+    // the owner dies: mod2's next ID fetches again and it takes the ns
+    reg.onModuleRemoved("mod1");
+    reg.onModuleId("mod2", idMsg(ch2), 3000);
+    ASSERT_EQ(g_requests.size(), 2u);
+    reg.onModuleCaps("mod2", Json{{"caps", {adv2}}, {"ch", ch2}}, 3000);
+    ASSERT_EQ(reg.ownerModule("camera"), "mod2");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_has_action_deprecated_alias ()
+{
+    std::cout << "Testing: hasAction resolves deprecated_alias..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv = Json{{"schema","de.cap/1"},{"ns","camera"},{"module","m"},{"ver","1"},
+        {"actions", {{"capture", {{"deprecated_alias","take_photo"}}}}}}.dump();
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+    ASSERT_TRUE(reg.hasAction("camera", "capture"));
+    ASSERT_TRUE(reg.hasAction("camera", "take_photo"));
+    ASSERT_FALSE(reg.hasAction("camera", "record"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Capability registry tests (P3-02) ===" << std::endl;
@@ -290,6 +343,8 @@ int main ()
     if (!test_module_death())               return 1;
     if (!test_state_ownership_and_merge())  return 1;
     if (!test_gcs_full_snapshot())          return 1;
+    if (!test_refused_advert_not_refetched()) return 1;
+    if (!test_has_action_deprecated_alias())  return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

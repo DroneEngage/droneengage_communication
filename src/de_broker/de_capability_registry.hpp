@@ -124,6 +124,11 @@ class CCapabilityRegistry
         std::map<std::string, CapabilityEntry> m_entries;      // by ns
         std::map<std::string, Json_de>         m_state;        // merged state by ns
         std::map<std::string, PendingFetch>    m_pending;      // fetches by module_id
+        /// last advert hash processed per module, accepted or not. Without
+        /// it a module whose adverts were all refused (invalid, or the ns
+        /// is owned by another module) is re-fetched - and re-warned about -
+        /// on every periodic ID message.
+        std::map<std::string, std::string>     m_seen_ch;      // by module_id
 
         Json_de  m_caps_delta  = Json_de::object();  // ns -> entry | null (removed)
         Json_de  m_state_delta = Json_de::object();  // ns -> changed keys

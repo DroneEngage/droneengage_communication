@@ -1141,12 +1141,24 @@ void CSupervisor::onCapabilityResult (const std::string& module_id,
     std::string label;
     bool found = false;
     bool late_after_timeout = false;
+    bool duplicate = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const SvPendingInvoke* p = m_invokes.find(id);
         if (p != nullptr) label = p->label;
         found = (m_invokes.onResult(id) == SvInvokeResult::FOUND);
         late_after_timeout = !found && (m_timed_out_ids.count(id) != 0);
+        duplicate = !found && !late_after_timeout && (m_done_ids.count(id) != 0);
+        if (found)
+        {
+            m_done_ids.insert(id);
+            m_done_order.push_back(id);
+            while (m_done_order.size() > 256)
+            {
+                m_done_ids.erase(m_done_order.front());
+                m_done_order.pop_front();
+            }
+        }
 
         // P3-03: last-100 result store (the GCS surface lands in P3-04)
         SvActionResult res;
@@ -1163,6 +1175,12 @@ void CSupervisor::onCapabilityResult (const std::string& module_id,
         if (!ok)
             errorToGcs("action " + (label.empty() ? id : label) +
                        " failed: " + err, NOTIFICATION_TYPE_WARNING);
+    }
+    else if (duplicate)
+    {
+        // the reply to our same-id resend, after the first reply already
+        // arrived - normal when the result was just slow; nothing to do
+        journalAppend("ACTION_RESULT " + id + " duplicate - already handled");
     }
     else if (late_after_timeout)
     {
@@ -2104,6 +2122,13 @@ std::vector<std::string> CSupervisor::missingCapabilities (const SvPackage& pkg)
                     if (!reg.moduleAdvertised(mid)) return true;
                 }
                 return false;
+            },
+            // bridge-only namespaces (telemetry/swarm -> fcb, comm, p2p):
+            // any live module of the class, advertising or not
+            [](const std::string& cls)
+            {
+                if (cls == MODULE_CLASS_COMM) return true;
+                return de::comm::CUavosModulesManager::getInstance().hasAliveModuleOfClass(cls);
             });
         if (!satisfied) missing.push_back(ns);
     }

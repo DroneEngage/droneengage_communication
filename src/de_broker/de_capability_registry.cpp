@@ -37,6 +37,7 @@ void de::comm::CCapabilityRegistry::reset ()
     m_entries.clear();
     m_state.clear();
     m_pending.clear();
+    m_seen_ch.clear();
     m_caps_delta  = Json_de::object();
     m_state_delta = Json_de::object();
     m_last_state_send_ms = 0;
@@ -68,6 +69,15 @@ void de::comm::CCapabilityRegistry::onModuleId (const std::string& module_id,
         return;
     }
     const std::string ch = msg_cmd["ch"].get<std::string>();
+
+    // this hash was already fetched and processed (even if every advert
+    // in it was refused) - do not fetch it again
+    auto seen = m_seen_ch.find(module_id);
+    if (seen != m_seen_ch.end() && seen->second == ch)
+    {
+        m_pending.erase(module_id);
+        return;
+    }
 
     // already fetched this exact advert set?
     bool have_it = false;
@@ -187,6 +197,7 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
     }
 
     m_pending.erase(module_id);
+    m_seen_ch[module_id] = expected_ch;
     flushCapsDelta("");
 }
 
@@ -247,7 +258,16 @@ void de::comm::CCapabilityRegistry::onModuleRemoved (const std::string& module_i
         }
         else ++it;
     }
-    if (changed) flushCapsDelta("");
+    m_seen_ch.erase(module_id);
+    if (changed)
+    {
+        // its namespaces are free now: fetch every module's adverts once
+        // more (on its next ID message), so an advert refused for a
+        // namespace clash can take the namespace. Unchanged adverts cause
+        // no GCS delta.
+        m_seen_ch.clear();
+        flushCapsDelta("");
+    }
 }
 
 
@@ -374,9 +394,8 @@ bool de::comm::CCapabilityRegistry::hasAction (const std::string& ns,
     const std::lock_guard<std::mutex> lock(m_lock);
     auto it = m_entries.find(ns);
     if (it == m_entries.end()) return false;
-    const Json_de& advert = it->second.advert;
-    if (!advert.contains("actions") || !advert["actions"].is_object()) return false;
-    return advert["actions"].contains(act);
+    // by name or by a renamed action's deprecated_alias (README rule 2)
+    return capFindAction(it->second.advert, act) != nullptr;
 }
 
 

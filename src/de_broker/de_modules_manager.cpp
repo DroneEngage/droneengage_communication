@@ -37,6 +37,13 @@
 
 
 static std::recursive_mutex g_i_mutex; 
+// leaf lock for m_modules_list inserts vs. the lock-free readers the
+// Supervisor calls from its own thread (hasAliveModuleOfClass,
+// aliveModuleIdsOfClass). Never held while calling out, so it cannot
+// invert with g_i_mutex / the Supervisor lock (taking g_i_mutex there
+// would: handleOnAndruavServerConnection holds g_i_mutex and enters the
+// Supervisor, while the Supervisor holds its lock in missingCapabilities).
+static std::mutex g_modules_list_mutex;
 static std::mutex g_i_mutex_process; 
 static std::mutex g_i_mutex_process2; 
 
@@ -613,6 +620,7 @@ void de::comm::CUavosModulesManager::checkLicenseStatus (MODULE_ITEM_TYPE * modu
  */
 bool de::comm::CUavosModulesManager::hasAliveModuleOfClass(const std::string& module_class, const std::string& exclude_module_id) const
 {
+    const std::lock_guard<std::mutex> list_lock(g_modules_list_mutex);
     for (const auto& [module_id, module_ptr] : m_modules_list)
     {
         if (module_id == exclude_module_id)
@@ -634,6 +642,7 @@ bool de::comm::CUavosModulesManager::hasAliveModuleOfClass(const std::string& mo
 std::vector<std::string> de::comm::CUavosModulesManager::aliveModuleIdsOfClass(const std::string& module_class) const
 {
     std::vector<std::string> ids;
+    const std::lock_guard<std::mutex> list_lock(g_modules_list_mutex);
     for (const auto& [module_id, module_ptr] : m_modules_list)
     {
         if (module_ptr->module_class.find(module_class) == 0 && !module_ptr->is_dead)
@@ -718,7 +727,10 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
                 
         module_item->m_module_address = std::unique_ptr<struct sockaddr_in>(module_address);
                 
-        m_modules_list.insert(std::make_pair(module_item->module_id, std::unique_ptr<MODULE_ITEM_TYPE>(module_item)));
+        {
+            const std::lock_guard<std::mutex> list_lock(g_modules_list_mutex);
+            m_modules_list.insert(std::make_pair(module_item->module_id, std::unique_ptr<MODULE_ITEM_TYPE>(module_item)));
+        }
         
         // insert message callback ... Module cannot update messages ids during running.
         updated |= updateModuleSubscribedMessages(module_id, message_array);
@@ -907,7 +919,10 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
                 
         module_item->m_module_unix_address = std::unique_ptr<struct sockaddr_un>(module_address);
                 
-        m_modules_list.insert(std::make_pair(module_item->module_id, std::unique_ptr<MODULE_ITEM_TYPE>(module_item)));
+        {
+            const std::lock_guard<std::mutex> list_lock(g_modules_list_mutex);
+            m_modules_list.insert(std::make_pair(module_item->module_id, std::unique_ptr<MODULE_ITEM_TYPE>(module_item)));
+        }
         
         updated |= updateModuleSubscribedMessages(module_id, message_array);
 

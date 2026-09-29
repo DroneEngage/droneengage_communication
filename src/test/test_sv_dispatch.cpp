@@ -17,6 +17,7 @@
 #include <string>
 
 #include "../de_mission_supervisor/sv_action_dispatch.hpp"
+#include "../de_common/de_databus/cap_schema.hpp"
 #include "../de_mission_supervisor/sv_action_bridge.hpp"
 #include "../de_common/de_databus/messages.hpp"
 
@@ -43,9 +44,8 @@ class FakeRegistry : public ISvCapRegistryView
         {
             auto it = adverts.find(ns);
             if (it == adverts.end() || !it->second.is_object()) return false;
-            const Json_de& a = it->second;
-            return a.contains("actions") && a["actions"].is_object()
-                   && a["actions"].contains(act);
+            // same lookup as the real registry: by name or deprecated_alias
+            return de::comm::capFindAction(it->second, act) != nullptr;
         }
         std::string ownerModule (const std::string& ns) const override
         {
@@ -118,6 +118,27 @@ static void test_invoke_default_timeout ()
     CHECK(p.kind == SvDispatchPlanKind::INVOKE, "default dl: kind");
     CHECK(p.timeout_s == 10,                    "default dl: 10 s");
     CHECK(p.invoke_ms.value("dl", 0.0) == 10.0, "default dl: dl field");
+}
+
+
+static void test_invoke_timeout_rounding_and_alias ()
+{
+    FakeRegistry reg;
+    reg.adverts["camera"] = {
+        {"ns", "camera"}, {"module", "CAM1"},
+        {"actions", {{"capture", {{"timeout_s", 0.5}, {"deprecated_alias", "take_photo"}}}}}
+    };
+    reg.owners["camera"] = "CAM1";
+
+    // 0.5 s rounds UP to 1 s - never a 0 s deadline
+    SvDispatchPlan p = svPlanActionDispatch(actionRow("camera.capture", Json_de::object()), "r:1:1", reg);
+    CHECK(p.timeout_s == 1,                    "timeout: 0.5 s -> 1 s");
+    CHECK(p.invoke_ms.value("dl", 0.0) == 1.0, "timeout: dl 1");
+
+    // the old (alias) name finds the same action and its timeout
+    p = svPlanActionDispatch(actionRow("camera.take_photo", Json_de::object()), "r:1:2", reg);
+    CHECK(p.kind == SvDispatchPlanKind::INVOKE, "alias: invoke");
+    CHECK(p.timeout_s == 1,                     "alias: advert timeout found");
 }
 
 
@@ -214,6 +235,18 @@ static void test_capability_satisfied ()
     // checker's: an empty class list can never satisfy
     CHECK(!svCapabilitySatisfied("comm", reg, {}, nullptr),
                                                 "caps: empty mapping missing");
+
+    // bridge-only namespace: de_mavlink (fcb) advertises OTHER namespaces
+    // (legacy callback says no) yet still serves telemetry -> satisfied
+    const auto any_yes = [](const std::string&) { return true; };
+    const auto any_no  = [](const std::string&) { return false; };
+    CHECK(svCapabilitySatisfied("telemetry", reg, {"fcb"}, legacy_no, any_yes),
+                                                "caps: bridge-only, advertising fcb ok");
+    CHECK(!svCapabilitySatisfied("telemetry", reg, {"fcb"}, legacy_no, any_no),
+                                                "caps: bridge-only, no fcb missing");
+    // a non-bridge namespace ignores the any-class callback
+    CHECK(!svCapabilitySatisfied("gpio", reg, {"gpio"}, legacy_no, any_yes),
+                                                "caps: advert ns needs advert or legacy");
 }
 
 
@@ -282,6 +315,7 @@ int main ()
 {
     test_invoke_plan();
     test_invoke_default_timeout();
+    test_invoke_timeout_rounding_and_alias();
     test_bridge_fallback();
     test_bridge_only_stub_namespaces();
     test_unavailable();

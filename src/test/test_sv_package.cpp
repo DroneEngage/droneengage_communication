@@ -267,6 +267,33 @@ bool test_bridge_actions ()
 }
 
 
+bool test_intermodule_only_types ()
+{
+    std::cout << "Testing: intermodule-only message block (P3-01, E7)..." << std::endl;
+
+    // nav-adapter pair (Phase 2) + the Phase-3 capability block are
+    // intermodule-only: blocked when they arrive from the server
+    for (const int t : {TYPE_AndruavMessage_NAV_ADAPTER_ACTION,
+                        TYPE_AndruavMessage_NAV_ADAPTER_STATUS,
+                        TYPE_AndruavMessage_MODULE_CAPABILITIES,
+                        TYPE_AndruavMessage_CAPABILITY_INVOKE,
+                        TYPE_AndruavMessage_CAPABILITY_RESULT,
+                        TYPE_AndruavMessage_MODULE_STATE})
+        ASSERT_TRUE(svIsIntermoduleOnlyMessageType(t));
+
+    // 1089 stays unblocked: it is the read-only GCS request (E7) and, like
+    // the status requests, needs no permission-map entry
+    ASSERT_FALSE(svIsIntermoduleOnlyMessageType(TYPE_AndruavMessage_UNIT_CAPABILITIES));
+
+    // unrelated traffic untouched
+    ASSERT_FALSE(svIsIntermoduleOnlyMessageType(TYPE_AndruavMessage_GPIO_ACTION));
+    ASSERT_FALSE(svIsIntermoduleOnlyMessageType(TYPE_AndruavMessage_RemoteExecute));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_persisted_shape ()
 {
     std::cout << "Testing: persisted {pkg,hash} round-trips the loader..." << std::endl;
@@ -296,6 +323,7 @@ int main ()
     if (!test_capability_map())     return 1;
     if (!test_event_name_mapping()) return 1;
     if (!test_bridge_actions())     return 1;
+    if (!test_intermodule_only_types()) return 1;
     if (!test_persisted_shape())    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;

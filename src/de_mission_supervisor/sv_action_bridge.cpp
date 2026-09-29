@@ -231,3 +231,17 @@ SvActionDispatch de::mission_supervisor::svBuildActionCommand (const SvRow& row)
     out.result = SvBridgeResult::UNSUPPORTED;
     return out;
 }
+
+
+bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_type)
+{
+    // nav-adapter pair (Phase 2) + the capability block (Phase 3, E7).
+    // UNIT_CAPABILITIES (1089) is deliberately NOT here: it is the only
+    // Phase-3 message a GCS may send (a read-only request).
+    return message_type == TYPE_AndruavMessage_NAV_ADAPTER_ACTION
+        || message_type == TYPE_AndruavMessage_NAV_ADAPTER_STATUS
+        || message_type == TYPE_AndruavMessage_MODULE_CAPABILITIES
+        || message_type == TYPE_AndruavMessage_CAPABILITY_INVOKE
+        || message_type == TYPE_AndruavMessage_CAPABILITY_RESULT
+        || message_type == TYPE_AndruavMessage_MODULE_STATE;
+}

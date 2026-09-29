@@ -42,6 +42,15 @@ struct SvActionDispatch
 /// row must be a manifest "action" row (`extra` holds "do" + "with")
 SvActionDispatch svBuildActionCommand (const SvRow& row);
 
+/**
+ * @brief message types that are intermodule-only and must be dropped when
+ * they arrive from the server side (README E7). The nav-adapter pair
+ * (6540/6541) plus the Phase-3 capability block (6542-6545): letting a GCS
+ * inject CAPABILITY_INVOKE straight to a module would bypass the
+ * permission map and the Supervisor entirely.
+ */
+bool svIsIntermoduleOnlyMessageType (const int message_type);
+
 } // namespace mission_supervisor
 } // namespace de
 

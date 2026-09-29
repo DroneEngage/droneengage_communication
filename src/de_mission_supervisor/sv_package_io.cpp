@@ -37,6 +37,19 @@ std::vector<std::string> de::mission_supervisor::svModuleClassesForCapability (c
     if (capability == "camera")         return {"camera"};
     if (capability == "gpio")           return {"gpio"};
     if (capability == "payload")        return {"gpio", "fcb"};
+    // telemetry actions land in de_mavlink's UDP proxy - fcb is
+    // mandatory for v2 runs anyway (it is the nav adapter)
+    if (capability == "telemetry")      return {"fcb"};
+    // comm.* is served by de_comm itself (Comm_Line_Set handler); de_comm
+    // is not in its own module list, so missingCapabilities treats "comm"
+    // as always present
+    if (capability == "comm")           return {"comm"};
+    // swarm commands are de_mavlink's swarm manager
+    if (capability == "swarm")          return {"fcb"};
+    // legacy namespace: pre-P1F files carried telemetry/swarm cmds under
+    // "p2p" even though no p2p module serves them - accept either a real
+    // p2p module or the fcb that actually serves the aliased actions
+    if (capability == "p2p")            return {"p2p", "fcb"};
     if (capability == "sdr")            return {"sdr"};
     if (capability == "sound")          return {"snd"};
     if (capability == "visual_tracker") return {"trk"};

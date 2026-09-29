@@ -1583,9 +1583,12 @@ void CSupervisor::dispatchActionRow (const SvCommand& c)
     }
 
     // dispatch exactly like a v1 module command: parser first (local
-    // handlers), then module forwarding, sender = self
+    // handlers), then module forwarding, sender = self. ty:"uv" marks the
+    // payload intermodule so receiving modules bypass the GCS permission
+    // check - v1 injected the same tag at plan upload (extractPlanModule).
     Json_de msg = {{ANDRUAV_PROTOCOL_MESSAGE_TYPE, d.msg_type},
-                   {ANDRUAV_PROTOCOL_MESSAGE_CMD, d.cmd}};
+                   {ANDRUAV_PROTOCOL_MESSAGE_CMD, d.cmd},
+                   {INTERMODULE_ROUTING_TYPE, CMD_TYPE_INTERMODULE}};
     const std::string sender = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
 
     std::cout << _LOG_CONSOLE_TEXT << "sv action " << row->extraString("do")
@@ -1890,7 +1893,10 @@ std::vector<std::string> CSupervisor::missingCapabilities (const SvPackage& pkg)
         bool satisfied = false;
         for (const std::string& cls : svModuleClassesForCapability(ns))
         {
-            if (de::comm::CUavosModulesManager::getInstance().hasAliveModuleOfClass(cls))
+            // de_comm serves "comm" itself (Comm_Line_Set handler) and is
+            // not in its own module list
+            if (cls == MODULE_CLASS_COMM
+                || de::comm::CUavosModulesManager::getInstance().hasAliveModuleOfClass(cls))
             {
                 satisfied = true;
                 break;

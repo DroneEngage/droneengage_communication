@@ -92,6 +92,10 @@ bool test_capability_map ()
     ASSERT_EQ(svModuleClassesForCapability("camera"),  (std::vector<std::string>{"camera"}));
     ASSERT_EQ(svModuleClassesForCapability("gpio"),    (std::vector<std::string>{"gpio"}));
     ASSERT_EQ(svModuleClassesForCapability("payload"), (std::vector<std::string>{"gpio", "fcb"}));
+    ASSERT_EQ(svModuleClassesForCapability("telemetry"), (std::vector<std::string>{"fcb"}));
+    ASSERT_EQ(svModuleClassesForCapability("comm"),    (std::vector<std::string>{"comm"}));
+    ASSERT_EQ(svModuleClassesForCapability("swarm"),   (std::vector<std::string>{"fcb"}));
+    ASSERT_EQ(svModuleClassesForCapability("p2p"),     (std::vector<std::string>{"p2p", "fcb"}));
     ASSERT_EQ(svModuleClassesForCapability("sdr"),     (std::vector<std::string>{"sdr"}));
     ASSERT_EQ(svModuleClassesForCapability("sound"),   (std::vector<std::string>{"snd"}));
     ASSERT_EQ(svModuleClassesForCapability("visual_tracker"), (std::vector<std::string>{"trk"}));
@@ -174,8 +178,78 @@ bool test_bridge_actions ()
     ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_SOUND_TEXT_TO_SPEECH);
     ASSERT_EQ(d.cmd["t"], "one");
 
-    // payload.release / sdr.scan / visual_tracker.* -> unsupported Phase 3
-    for (const char* act : {"payload.release", "sdr.scan", "visual_tracker.track"})
+    // telemetry.pause / telemetry.resume -> RemoteExecute TELEMETRYCTRL
+    row.extra = {{"do", "telemetry.pause"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_RemoteExecute);
+    ASSERT_EQ(d.cmd["C"], (unsigned int) RemoteCommand_TELEMETRYCTRL);
+    ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_PAUSE);
+
+    row.extra = {{"do", "telemetry.resume"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_RESUME);
+
+    // legacy p2p.* aliases resolve to the same wire command
+    row.extra = {{"do", "p2p.pause_telemetry"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_RemoteExecute);
+    ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_PAUSE);
+
+    // comm.set -> Communication_Line_Set (de_comm's own parser)
+    row.extra = {{"do", "comm.set"}, {"with", {{"ws", false}, {"wsd", 60}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_Communication_Line_Set);
+    ASSERT_EQ(d.cmd["ws"], false);
+    ASSERT_EQ(d.cmd["wsd"], 60u);
+    ASSERT_FALSE(d.cmd.contains("w2"));
+
+    row.extra = {{"do", "comm.set"}, {"with", {{"w2", true}, {"wd2", 30}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.cmd["w2"], true);
+    ASSERT_EQ(d.cmd["wd2"], 30u);
+    ASSERT_FALSE(d.cmd.contains("ws"));
+
+    // comm.set without ws/w2 -> BAD_ARGS
+    row.extra = {{"do", "comm.set"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
+
+    // swarm.make -> Make_Swarm
+    row.extra = {{"do", "swarm.make"}, {"with", {{"a", 1}, {"b", "leader1"}, {"h", 10}, {"v", 5}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_Make_Swarm);
+    ASSERT_EQ(d.cmd["a"], 1);
+    ASSERT_EQ(d.cmd["b"], "leader1");
+    ASSERT_EQ(d.cmd["h"], 10);
+    ASSERT_EQ(d.cmd["v"], 5);
+
+    // swarm.make without formation -> BAD_ARGS
+    row.extra = {{"do", "swarm.make"}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
+
+    // swarm.follow -> FollowHim_Request
+    row.extra = {{"do", "swarm.follow"}, {"with", {{"a", 0}, {"b", "leader1"}, {"c", "drone1"}, {"f", 1}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_FollowHim_Request);
+    ASSERT_EQ(d.cmd["a"], 0);
+    ASSERT_EQ(d.cmd["c"], "drone1");
+    ASSERT_EQ(d.cmd["f"], 1);
+
+    // swarm.follow without a/f -> BAD_ARGS
+    row.extra = {{"do", "swarm.follow"}, {"with", {{"a", 0}}}};
+    d = svBuildActionCommand(row);
+    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
+
+    // payload.release / sdr.scan / visual_tracker.* / unknown p2p.* -> unsupported Phase 3
+    for (const char* act : {"payload.release", "sdr.scan", "visual_tracker.track", "p2p.connect"})
     {
         row.extra = {{"do", act}};
         d = svBuildActionCommand(row);

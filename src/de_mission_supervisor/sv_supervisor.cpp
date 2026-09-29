@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <tuple>
 
 #include <plog/Log.h>
 
@@ -17,6 +18,9 @@
 #include "sv_package_io.hpp"
 #include "sv_package_model.hpp"
 #include "sv_action_bridge.hpp"
+#include "sv_action_dispatch.hpp"
+
+#include "../de_broker/de_capability_registry.hpp"
 
 #include "../de_common/de_databus/messages.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
@@ -66,7 +70,7 @@ static const char* svJournalKind (const std::string& l)
     const auto has = [&l](const char* s) { return l.find(s) != std::string::npos; };
     const auto pre = [&l](const char* s) { return l.rfind(s, 0) == 0; };
     if (pre("FAULT"))                                     return "FAULT";
-    if (pre("action ") || has(" action_id="))             return "ACTION";
+    if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";
     if (has("gate") && has("timed out"))                  return "GATE_TIMEOUT";
     if (has("gate") && has("released"))                   return "GATE_RELEASE";
@@ -90,6 +94,25 @@ static const char* svJournalKind (const std::string& l)
         || has(" failed"))                                return "ERROR";
     return "NOTE";
 }
+
+
+namespace
+{
+// P3-03: the dispatch planner's registry view over the de_comm registry
+// singleton - CSupervisor is the only file that knows both types, so the
+// registry and the dispatch layer stay decoupled (and the dispatch unit
+// test substitutes its own fake)
+class SvCapRegistryView final : public ISvCapRegistryView
+{
+    public:
+        bool hasAction (const std::string& ns, const std::string& act) const override
+        { return de::comm::CCapabilityRegistry::getInstance().hasAction(ns, act); }
+        std::string ownerModule (const std::string& ns) const override
+        { return de::comm::CCapabilityRegistry::getInstance().ownerModule(ns); }
+        Json_de advertOf (const std::string& ns) const override
+        { return de::comm::CCapabilityRegistry::getInstance().advertOf(ns); }
+};
+} // namespace
 
 
 // ---------------------------------------------------------------- init
@@ -1106,6 +1129,89 @@ void CSupervisor::onNavStatus (const Json_de& ms)
 }
 
 
+void CSupervisor::onCapabilityResult (const std::string& module_id,
+                                      const Json_de& ms)
+{
+    const std::string id = ms.value("id", "");
+    if (id.empty()) return;
+
+    const bool        ok  = ms.value("ok", false);
+    const std::string err = ms.value("err", "");
+
+    std::string label;
+    bool found = false;
+    bool late_after_timeout = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const SvPendingInvoke* p = m_invokes.find(id);
+        if (p != nullptr) label = p->label;
+        found = (m_invokes.onResult(id) == SvInvokeResult::FOUND);
+        late_after_timeout = !found && (m_timed_out_ids.count(id) != 0);
+
+        // P3-03: last-100 result store (the GCS surface lands in P3-04)
+        SvActionResult res;
+        res.id = id; res.ok = ok; res.err = err;
+        if (ms.contains("data")) res.data = ms["data"];
+        m_results.push_back(res);
+        while (m_results.size() > 100) m_results.pop_front();
+    }
+
+    if (found)
+    {
+        journalAppend("ACTION_RESULT " + id + (ok ? " ok" : " err: " + err) +
+                      (label.empty() ? "" : " (" + label + ")"));
+        if (!ok)
+            errorToGcs("action " + (label.empty() ? id : label) +
+                       " failed: " + err, NOTIFICATION_TYPE_WARNING);
+    }
+    else if (late_after_timeout)
+    {
+        // result arrived past the retry window - journaled, no other effect
+        journalAppend("ACTION_RESULT " + id + " late - already timed out");
+    }
+    else
+    {
+        // a 6544 for an invoke this process never sent (pre-restart) -
+        // never resend it, just record it
+        journalAppend("ACTION_RESULT " + id + " unknown (restart)");
+    }
+    (void) module_id;
+}
+
+
+void CSupervisor::onModuleState (const std::string& module_id,
+                                 const Json_de& ms)
+{
+    const std::string ns = ms.value("ns", "");
+    if (ns.empty() || !ms.contains("s") || !ms["s"].is_object()) return;
+
+    const int64_t now = nowMs();
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_core.hasPackage()) return;
+        const SvPackage& pkg = m_core.package();
+        // P3-03: journal only the namespaces the package declares it needs
+        if (std::find(pkg.required_caps.begin(), pkg.required_caps.end(), ns)
+            == pkg.required_caps.end())
+            return;
+        for (auto it = ms["s"].begin(); it != ms["s"].end(); ++it)
+        {
+            const std::string key = ns + "." + it.key();
+            auto seen = m_state_seen.find(key);
+            if (seen != m_state_seen.end() && seen->second == it.value())
+                continue;   // unchanged
+            m_state_seen[key] = it.value();
+            // at most one journal line per second per key
+            const int64_t last = m_state_journal_ms[key];
+            if (now - last < 1000) continue;
+            m_state_journal_ms[key] = now;
+            journalAppend("state " + key + " = " + it.value().dump());
+        }
+    }
+    (void) module_id;
+}
+
+
 void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
                                    const std::string& src)
 {
@@ -1251,6 +1357,8 @@ void CSupervisor::onTick ()
     bool status_now = false;
     std::string journal_target;
     int64_t journal_from = 0;
+    // P3-03: {id, module_id, invoke_ms} needing a same-id resend this tick
+    std::vector<std::tuple<std::string, std::string, Json_de>> invoke_resends;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onTick(now);
@@ -1316,6 +1424,37 @@ void CSupervisor::onTick ()
             cmds.push_back(SvCommand::error("start refused: FC mission check timed out"));
         }
 
+        // P3-03: pending capability invokes - one resend at dl+2 s, then
+        // ACTION_TIMEOUT. The sends happen after the lock is released.
+        {
+            std::vector<std::string> resend, timed_out;
+            m_invokes.tick(now, resend, timed_out);
+            for (const std::string& id : resend)
+            {
+                const SvPendingInvoke* p = m_invokes.find(id);
+                if (p == nullptr) continue;
+                invoke_resends.push_back({id, p->module_id, p->invoke_ms});
+                cmds.push_back(SvCommand::journal("ACTION_RETRY " + id));
+            }
+            for (const std::string& id : timed_out)
+            {
+                m_timed_out_ids.insert(id);
+                while (m_timed_out_ids.size() > 256)
+                    m_timed_out_ids.erase(m_timed_out_ids.begin());
+                cmds.push_back(SvCommand::journal("ACTION_TIMEOUT " + id));
+            }
+        }
+
+        // P3-03: capability dispatch state is package-scoped - drop it
+        // lazily once the package goes away (unload paths all lead here)
+        if (!m_core.hasPackage() &&
+            (!m_invokes.empty() || !m_state_seen.empty()))
+        {
+            m_invokes.clear();
+            m_state_seen.clear();
+            m_state_journal_ms.clear();
+        }
+
         // P2-11: coalesced run-state write - at most 5/s, latest wins
         if (m_persist_dirty && now - m_persist_last_ms >= SV_PERSIST_MIN_MS)
         {
@@ -1362,6 +1501,16 @@ void CSupervisor::onTick ()
         errorToGcs("FC mission load timed out - package not loaded");
     }
     execCommands(cmds);
+
+    // P3-03: resend timed-out invokes verbatim (same id - the module
+    // dedupes a duplicate delivery); a dead owner just drops out, the
+    // pending entry still hits its second deadline -> ACTION_TIMEOUT
+    for (const auto& r : invoke_resends)
+    {
+        de::comm::CUavosModulesManager::getInstance().sendIntermoduleToModule(
+            std::get<1>(r), TYPE_AndruavMessage_CAPABILITY_INVOKE,
+            std::get<2>(r));
+    }
 }
 
 
@@ -1572,17 +1721,58 @@ void CSupervisor::dispatchActionRow (const SvCommand& c)
         return;
     }
 
-    const SvActionDispatch d = svBuildActionCommand(*row);
-    if (d.result != SvBridgeResult::OK)
+    // P3-03 dispatch order: a registry advert for <ns>.<act> wins a 6543
+    // invoke to the owning module; else the Phase-2 legacy bridge; else
+    // the action is unavailable - journal, warn the GCS, mission continues
+    const SvDispatchPlan plan = svPlanActionDispatch(*row, c.action_id,
+                                                     SvCapRegistryView());
+
+    if (plan.kind == SvDispatchPlanKind::INVOKE)
     {
-        journalAppend("action " + row->extraString("do") + " skipped: " + d.note);
-        if (d.result == SvBridgeResult::UNSUPPORTED)
-            errorToGcs(d.note, NOTIFICATION_TYPE_WARNING);
-        else
-            errorToGcs("action " + row->extraString("do") + ": " + d.note);
+        // track BEFORE the send - a result can never arrive "unknown" for
+        // an invoke this process sent
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_invokes.add(c.action_id, plan.module_id,
+                          row->extraString("do"), plan.invoke_ms,
+                          plan.timeout_s, nowMs());
+        }
+        journalAppend("ACTION " + c.action_id + " " + row->extraString("do") +
+                      " -> invoke on " + plan.module_id);
+        if (!de::comm::CUavosModulesManager::getInstance()
+                .sendIntermoduleToModule(plan.module_id,
+                    TYPE_AndruavMessage_CAPABILITY_INVOKE, plan.invoke_ms))
+        {
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                m_invokes.onResult(c.action_id);   // drop the pending entry
+            }
+            journalAppend("ACTION " + c.action_id + " failed: module " +
+                          plan.module_id + " gone");
+            errorToGcs("action " + row->extraString("do") + ": module " +
+                       plan.module_id + " gone", NOTIFICATION_TYPE_WARNING);
+        }
         return;
     }
 
+    if (plan.kind == SvDispatchPlanKind::BRIDGE)
+    {
+        journalAppend("ACTION " + c.action_id + " via legacy bridge");
+        dispatchLegacyAction(*row, plan.bridge, c.action_id);
+        return;
+    }
+
+    // UNAVAILABLE
+    journalAppend("action " + row->extraString("do") + " unavailable: " +
+                  plan.note);
+    errorToGcs("action " + row->extraString("do") + " unavailable: " +
+               plan.note, NOTIFICATION_TYPE_WARNING);
+}
+
+
+void CSupervisor::dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
+                                        const std::string& action_id)
+{
     // dispatch exactly like a v1 module command: parser first (local
     // handlers), then module forwarding, sender = self. ty:"uv" marks the
     // payload intermodule so receiving modules bypass the GCS permission
@@ -1592,8 +1782,8 @@ void CSupervisor::dispatchActionRow (const SvCommand& c)
                    {INTERMODULE_ROUTING_TYPE, CMD_TYPE_INTERMODULE}};
     const std::string sender = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
 
-    std::cout << _LOG_CONSOLE_TEXT << "sv action " << row->extraString("do")
-              << " id=" << c.action_id << " -> " << msg.dump() << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    std::cout << _LOG_CONSOLE_TEXT << "sv action " << row.extraString("do")
+              << " id=" << action_id << " -> " << msg.dump() << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
     if (d.msg_type == TYPE_AndruavMessage_RemoteExecute)
         de::andruav_servers::CAndruavParser::getInstance().parseRemoteExecuteCommand(sender, msg);
@@ -1655,6 +1845,9 @@ void CSupervisor::sendStatus ()
             for (const auto& kv : pkg.missions)
                 missions.push_back(kv.first);
             j["missions"] = missions;
+            // P3-03: every "requires" namespace satisfied (registry or
+            // legacy module class) - the GCS shows a badge when false
+            j["caps_ok"] = missingCapabilities(pkg).empty();
         }
         // P2-08: paged mode - the FC holds only one mission segment
         if (m_paged) j["paged"] = true;
@@ -1889,20 +2082,29 @@ void CSupervisor::errorToGcs (const std::string& text, const int notification_ty
 std::vector<std::string> CSupervisor::missingCapabilities (const SvPackage& pkg) const
 {
     std::vector<std::string> missing;
+    const de::comm::CCapabilityRegistry& reg =
+        de::comm::CCapabilityRegistry::getInstance();
+    const SvCapRegistryView view;
     for (const std::string& ns : pkg.required_caps)
     {
-        bool satisfied = false;
-        for (const std::string& cls : svModuleClassesForCapability(ns))
-        {
-            // de_comm serves "comm" itself (Comm_Line_Set handler) and is
-            // not in its own module list
-            if (cls == MODULE_CLASS_COMM
-                || de::comm::CUavosModulesManager::getInstance().hasAliveModuleOfClass(cls))
+        // P3-03: registry first; the legacy fallback counts only
+        // non-advertising (pre-Phase-3) modules of a mapped class - a
+        // Phase-3 module that registered `ch` but did not advertise this
+        // namespace does NOT satisfy it
+        const bool satisfied = svCapabilitySatisfied(ns, view,
+            svModuleClassesForCapability(ns),
+            [&reg](const std::string& cls)
             {
-                satisfied = true;
-                break;
-            }
-        }
+                // de_comm serves "comm" itself (Comm_Line_Set handler) and
+                // is not in its own module list
+                if (cls == MODULE_CLASS_COMM) return true;
+                for (const std::string& mid :
+                     de::comm::CUavosModulesManager::getInstance().aliveModuleIdsOfClass(cls))
+                {
+                    if (!reg.moduleAdvertised(mid)) return true;
+                }
+                return false;
+            });
         if (!satisfied) missing.push_back(ns);
     }
     return missing;

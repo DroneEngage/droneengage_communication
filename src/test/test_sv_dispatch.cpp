@@ -1,0 +1,295 @@
+/**
+ * @file test_sv_dispatch.cpp
+ * @brief standalone test for the P3-03 action dispatch planner and the
+ *        pending-invoke tracker (sv_action_dispatch - pure, no IO).
+ *
+ * Covers the task's standalone cases:
+ *   - advertised invoke path        (registry has ns.act -> INVOKE/6543)
+ *   - legacy bridge fallback        (no advert, bridge builder exists)
+ *   - unavailable action            (neither advert nor bridge)
+ *   - timeout -> one same-id resend -> ACTION_TIMEOUT
+ *   - late result                   (result after the timeout)
+ *   - restart-unknown result        (result for an id never sent)
+ */
+
+#include <cstdio>
+#include <map>
+#include <string>
+
+#include "../de_mission_supervisor/sv_action_dispatch.hpp"
+#include "../de_mission_supervisor/sv_action_bridge.hpp"
+#include "../de_common/de_databus/messages.hpp"
+
+using namespace de::mission_supervisor;
+
+static int g_fails = 0;
+static int g_checks = 0;
+
+#define CHECK(cond, name) do { \
+    ++g_checks; \
+    if (!(cond)) { ++g_fails; \
+        std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, name); } \
+} while (0)
+
+
+// fake registry view - adverts keyed by ns, each owned by one module
+class FakeRegistry : public ISvCapRegistryView
+{
+    public:
+        std::map<std::string, Json_de>    adverts;   // ns -> advert
+        std::map<std::string, std::string> owners;   // ns -> module_id
+
+        bool hasAction (const std::string& ns, const std::string& act) const override
+        {
+            auto it = adverts.find(ns);
+            if (it == adverts.end() || !it->second.is_object()) return false;
+            const Json_de& a = it->second;
+            return a.contains("actions") && a["actions"].is_object()
+                   && a["actions"].contains(act);
+        }
+        std::string ownerModule (const std::string& ns) const override
+        {
+            auto it = owners.find(ns);
+            return (it == owners.end()) ? std::string() : it->second;
+        }
+        Json_de advertOf (const std::string& ns) const override
+        {
+            auto it = adverts.find(ns);
+            return (it == adverts.end()) ? Json_de() : it->second;
+        }
+};
+
+
+static SvRow actionRow (const std::string& what, const Json_de& with)
+{
+    SvRow r;
+    r.kind = "action";
+    r.at_seq = 5;
+    r.on = "reached";
+    r.extra = {{"do", what}, {"with", with}};
+    return r;
+}
+
+
+static void test_invoke_plan ()
+{
+    FakeRegistry reg;
+    reg.adverts["camera"] = {
+        {"schema", "de.cap/1"},
+        {"ns", "camera"},
+        {"module", "CAM1"},
+        {"actions", {
+            {"capture", {
+                {"desc", "Take photos"},
+                {"params", Json_de::object()},
+                {"timeout_s", 15}
+            }}
+        }}
+    };
+    reg.owners["camera"] = "CAM1";
+
+    const SvRow row = actionRow("camera.capture", {{"count", 3}});
+    const SvDispatchPlan p = svPlanActionDispatch(row, "run1:2:7", reg);
+
+    CHECK(p.kind == SvDispatchPlanKind::INVOKE, "invoke: plan kind");
+    CHECK(p.module_id == "CAM1",                 "invoke: owner module");
+    CHECK(p.timeout_s == 15,                     "invoke: advert timeout_s");
+    CHECK(p.invoke_ms.value("id", "") == "run1:2:7",  "invoke: id");
+    CHECK(p.invoke_ms.value("ns", "") == "camera",    "invoke: ns");
+    CHECK(p.invoke_ms.value("act", "") == "capture",  "invoke: act");
+    CHECK(p.invoke_ms["p"].value("count", 0) == 3,    "invoke: params verbatim");
+    CHECK(p.invoke_ms.value("dl", 0.0) == 15.0,       "invoke: dl = timeout_s");
+}
+
+
+static void test_invoke_default_timeout ()
+{
+    FakeRegistry reg;
+    reg.adverts["gpio"] = {
+        {"ns", "gpio"},
+        {"module", "GPIO1"},
+        {"actions", {{"write", {{"params", Json_de::object()}}}}}  // no timeout_s
+    };
+    reg.owners["gpio"] = "GPIO1";
+
+    const SvRow row = actionRow("gpio.write", {{"pin", 4}, {"value", 1}});
+    const SvDispatchPlan p = svPlanActionDispatch(row, "r:1:0", reg);
+
+    CHECK(p.kind == SvDispatchPlanKind::INVOKE, "default dl: kind");
+    CHECK(p.timeout_s == 10,                    "default dl: 10 s");
+    CHECK(p.invoke_ms.value("dl", 0.0) == 10.0, "default dl: dl field");
+}
+
+
+static void test_bridge_fallback ()
+{
+    FakeRegistry reg;   // empty - nothing advertised
+
+    // gpio.write has a legacy bridge builder
+    const SvRow row = actionRow("gpio.write", {{"pin", 4}, {"value", 1}});
+    const SvDispatchPlan p = svPlanActionDispatch(row, "r:1:1", reg);
+
+    CHECK(p.kind == SvDispatchPlanKind::BRIDGE,        "bridge: kind");
+    CHECK(p.bridge.msg_type == TYPE_AndruavMessage_GPIO_ACTION,
+                                                       "bridge: msg type");
+    CHECK(p.bridge.cmd.value("p", -1) == 4,            "bridge: pin");
+    CHECK(p.bridge.cmd.value("v", -1) == 1,            "bridge: value");
+}
+
+
+static void test_bridge_only_stub_namespaces ()
+{
+    // bridge-only namespaces (telemetry/comm/swarm/p2p) carry no real
+    // advert - even if a module advertised the ns stub-style, an action
+    // the advert does not list must fall back to the bridge
+    FakeRegistry reg;
+    reg.adverts["telemetry"] = {{"ns", "telemetry"},
+                                {"module", "NAV"},
+                                {"actions", Json_de::object()}};  // no "pause"
+    reg.owners["telemetry"] = "NAV";
+
+    const SvRow row = actionRow("telemetry.pause", Json_de::object());
+    const SvDispatchPlan p = svPlanActionDispatch(row, "r:1:2", reg);
+
+    CHECK(p.kind == SvDispatchPlanKind::BRIDGE, "stub ns: bridge fallback");
+    CHECK(p.bridge.msg_type == TYPE_AndruavMessage_RemoteExecute,
+                                                "stub ns: RemoteExecute");
+}
+
+
+static void test_unavailable ()
+{
+    FakeRegistry reg;   // empty
+
+    // sdr.* is a known-but-unsupported bridge stub -> UNAVAILABLE
+    const SvRow stub = actionRow("sdr.sweep", {{"freq", 433}});
+    const SvDispatchPlan p1 = svPlanActionDispatch(stub, "r:1:3", reg);
+    CHECK(p1.kind == SvDispatchPlanKind::UNAVAILABLE, "unavailable: sdr stub");
+    CHECK(!p1.note.empty(),                           "unavailable: note set");
+
+    // a completely unknown namespace -> UNAVAILABLE
+    const SvRow unknown = actionRow("warp.engage", Json_de::object());
+    const SvDispatchPlan p2 = svPlanActionDispatch(unknown, "r:1:4", reg);
+    CHECK(p2.kind == SvDispatchPlanKind::UNAVAILABLE, "unavailable: unknown ns");
+
+    // bad bridge args -> UNAVAILABLE with the bridge's note
+    const SvRow bad = actionRow("gpio.write", Json_de::object());
+    const SvDispatchPlan p3 = svPlanActionDispatch(bad, "r:1:5", reg);
+    CHECK(p3.kind == SvDispatchPlanKind::UNAVAILABLE, "unavailable: bad args");
+    CHECK(p3.note.find("gpio.write") != std::string::npos,
+                                                    "unavailable: bad-args note");
+}
+
+
+static void test_capability_satisfied ()
+{
+    // the "requires" check: a registry-owned namespace satisfies directly;
+    // the legacy class callback counts only non-advertising modules
+    FakeRegistry reg;
+    reg.adverts["camera"] = {{"ns", "camera"}, {"module", "CAM1"},
+                             {"actions", Json_de::object()}};
+    reg.owners["camera"] = "CAM1";
+
+    auto legacy_yes = [](const std::string&) { return true;  };
+    auto legacy_no  = [](const std::string&) { return false; };
+
+    // registry-owned -> satisfied even with no class mapping
+    CHECK(svCapabilitySatisfied("camera", reg, {}, legacy_no),
+                                                "caps: registry owns ns");
+
+    // registry miss, mapped class has a legacy module -> satisfied
+    CHECK(svCapabilitySatisfied("gpio", reg, {"gpio"}, legacy_yes),
+                                                "caps: legacy class hit");
+
+    // registry miss, mapped class holds only a Phase-3 module that did
+    // NOT advertise the ns (callback reports false) -> missing
+    CHECK(!svCapabilitySatisfied("gpio", reg, {"gpio"}, legacy_no),
+                                                "caps: Phase-3 module != advert");
+
+    // no advert, no module -> missing
+    CHECK(!svCapabilitySatisfied("sound", reg, {"snd"}, legacy_no),
+                                                "caps: nothing -> missing");
+
+    // "comm"-style always-present is the callback's business, not the pure
+    // checker's: an empty class list can never satisfy
+    CHECK(!svCapabilitySatisfied("comm", reg, {}, nullptr),
+                                                "caps: empty mapping missing");
+}
+
+
+static void test_tracker_resend_timeout ()
+{
+    SvInvokeTracker t;
+    const Json_de invoke = {{"id", "r:1:0"}, {"ns", "camera"},
+                            {"act", "capture"}, {"p", Json_de::object()},
+                            {"dl", 10.0}};
+    t.add("r:1:0", "CAM1", "camera.capture", invoke, 10, 1000);
+
+    std::vector<std::string> resend, timed_out;
+
+    // inside the window: nothing
+    t.tick(11000, resend, timed_out);
+    CHECK(resend.empty() && timed_out.empty(), "tick: before deadline quiet");
+
+    // deadline = 1000 + 10s + 2s = 13000
+    t.tick(13001, resend, timed_out);
+    CHECK(resend.size() == 1 && resend[0] == "r:1:0", "tick: first deadline resend");
+    CHECK(timed_out.empty(),                          "tick: no timeout yet");
+
+    // the resend carries the invoke verbatim (same id) via find()
+    const SvPendingInvoke* p = t.find("r:1:0");
+    CHECK(p != nullptr && p->invoke_ms == invoke && p->module_id == "CAM1",
+                                                "tick: resend payload verbatim");
+
+    // second window ends: timeout
+    resend.clear(); timed_out.clear();
+    t.tick(13001 + 12001, resend, timed_out);
+    CHECK(resend.empty(),                             "tick: only one resend");
+    CHECK(timed_out.size() == 1 && timed_out[0] == "r:1:0",
+                                                    "tick: timed out once");
+    CHECK(t.empty(),                                  "tick: pending dropped");
+}
+
+
+static void test_tracker_result_paths ()
+{
+    SvInvokeTracker t;
+    const Json_de invoke = {{"id", "r:1:0"}};
+    t.add("r:1:0", "CAM1", "camera.capture", invoke, 10, 0);
+
+    // normal result -> FOUND, pending gone
+    CHECK(t.onResult("r:1:0") == SvInvokeResult::FOUND, "result: FOUND");
+
+    // a second result for the same id -> LATE
+    CHECK(t.onResult("r:1:0") == SvInvokeResult::LATE, "result: dup is LATE");
+
+    // a result for an id never sent (pre-restart) -> LATE
+    CHECK(t.onResult("old:9:9") == SvInvokeResult::LATE, "result: unknown is LATE");
+
+    // result after the timeout boundary -> the tracker already dropped it;
+    // the caller's timed_out set classifies it as "late", the tracker just
+    // reports LATE here
+    t.add("r:1:1", "CAM1", "gpio.write", invoke, 10, 0);
+    std::vector<std::string> resend, timed_out;
+    t.tick(13000, resend, timed_out);          // resend
+    t.tick(26000, resend, timed_out);          // timeout, dropped
+    CHECK(t.onResult("r:1:1") == SvInvokeResult::LATE,
+                                                "result: post-timeout is LATE");
+}
+
+
+int main ()
+{
+    test_invoke_plan();
+    test_invoke_default_timeout();
+    test_bridge_fallback();
+    test_bridge_only_stub_namespaces();
+    test_unavailable();
+    test_capability_satisfied();
+    test_tracker_resend_timeout();
+    test_tracker_result_paths();
+
+    std::printf("%s: %d checks, %d failed\n",
+                (g_fails == 0) ? "PASS" : "FAIL", g_checks, g_fails);
+    return g_fails == 0 ? 0 : 1;
+}

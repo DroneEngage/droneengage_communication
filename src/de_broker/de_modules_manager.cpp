@@ -629,6 +629,22 @@ bool de::comm::CUavosModulesManager::hasAliveModuleOfClass(const std::string& mo
 }
 
 /**
+* @brief ids of alive modules of a class (P3-03: supervisor legacy fallback).
+*/
+std::vector<std::string> de::comm::CUavosModulesManager::aliveModuleIdsOfClass(const std::string& module_class) const
+{
+    std::vector<std::string> ids;
+    for (const auto& [module_id, module_ptr] : m_modules_list)
+    {
+        if (module_ptr->module_class.find(module_class) == 0 && !module_ptr->is_dead)
+        {
+            ids.push_back(module_id);
+        }
+    }
+    return ids;
+}
+
+/**
 * @brief handle TYPE_AndruavModule_ID messages.
 * Add/Update module definitions.
 * @param msg_cmd 
@@ -1231,14 +1247,31 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
         }
         break;
 
+        case TYPE_AndruavMessage_CAPABILITY_RESULT:
+        {
+            // P3-03: invoke result - route to the mission supervisor,
+            // forward to subscribed modules like the nav status above;
+            // never relayed to the comm server.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            mission_supervisor::CSupervisor::getInstance().onCapabilityResult(
+                sender ? sender->module_id : std::string(), ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
         case TYPE_AndruavMessage_MODULE_STATE:
         {
             // P3-02: namespace state update; the registry accepts it only
-            // from the owning module.
+            // from the owning module. P3-03: the supervisor journals state
+            // changes of required namespaces.
             const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
             if (sender != nullptr)
             {
                 CCapabilityRegistry::getInstance().onModuleState(sender->module_id, ms);
+                mission_supervisor::CSupervisor::getInstance().onModuleState(sender->module_id, ms);
             }
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
             {
@@ -1671,14 +1704,31 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
         }
         break;
 
+        case TYPE_AndruavMessage_CAPABILITY_RESULT:
+        {
+            // P3-03: invoke result - route to the mission supervisor,
+            // forward to subscribed modules like the nav status above;
+            // never relayed to the comm server.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            mission_supervisor::CSupervisor::getInstance().onCapabilityResult(
+                sender ? sender->module_id : std::string(), ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
         case TYPE_AndruavMessage_MODULE_STATE:
         {
             // P3-02: namespace state update; the registry accepts it only
-            // from the owning module.
+            // from the owning module. P3-03: the supervisor journals state
+            // changes of required namespaces.
             const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
             if (sender != nullptr)
             {
                 CCapabilityRegistry::getInstance().onModuleState(sender->module_id, ms);
+                mission_supervisor::CSupervisor::getInstance().onModuleState(sender->module_id, ms);
             }
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
             {

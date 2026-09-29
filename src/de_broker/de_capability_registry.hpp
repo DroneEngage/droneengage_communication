@@ -89,6 +89,9 @@ class CCapabilityRegistry
         Json_de                  stateOf     (const std::string& ns) const;   // state object; null when absent
         std::vector<std::string> namespaces  () const;
         std::string              ownerModule (const std::string& ns) const;   // "" when absent
+        /// module sent a `ch` (owns an entry or a fetch is pending) - a
+        /// Phase-3 module; legacy modules report false (P3-03 requires check)
+        bool                     moduleAdvertised (const std::string& module_id) const;
 
         // --------------------------------------------------------------
         // outbound plumbing - wired by CUavosModulesManager, replaced by tests

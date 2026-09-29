@@ -414,3 +414,15 @@ std::string de::comm::CCapabilityRegistry::ownerModule (const std::string& ns) c
     if (it == m_entries.end()) return std::string();
     return it->second.module_id;
 }
+
+
+bool de::comm::CCapabilityRegistry::moduleAdvertised (const std::string& module_id) const
+{
+    const std::lock_guard<std::mutex> lock(m_lock);
+    if (m_pending.find(module_id) != m_pending.end()) return true;
+    for (const auto& kv : m_entries)
+    {
+        if (kv.second.module_id == module_id) return true;
+    }
+    return false;
+}

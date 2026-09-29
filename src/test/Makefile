@@ -14,32 +14,40 @@ SV_PKG_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp \
                  $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
 CAP_SOURCES = $(SRCDIR)/de_broker/de_capability_registry.cpp \
               $(SRCDIR)/de_common/de_databus/cap_schema.cpp
+SV_DISPATCH_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_action_dispatch.cpp \
+                      $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
+SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model.o sv_core.o
 SV_PKG_OBJECTS = sv_package_model_io.o sv_package_io.o sv_action_bridge.o
 CAP_OBJECTS = de_capability_registry.o cap_schema.o
+SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
+SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
 SV_PKG_TARGET = test_sv_package
 CAP_TARGET = test_cap_registry
+SV_DISPATCH_TARGET = test_sv_dispatch
 
-.PHONY: all sv-core sv-package cap-registry run-sv-core run-sv-package run-cap-registry clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch run-sv-core run-sv-package run-cap-registry run-sv-dispatch clean help
 
-all: sv-core sv-package cap-registry
+all: sv-core sv-package cap-registry sv-dispatch
 
 sv-core: $(SV_CORE_TARGET)
 
 sv-package: $(SV_PKG_TARGET)
 
 cap-registry: $(CAP_TARGET)
+
+sv-dispatch: $(SV_DISPATCH_TARGET)
 
 $(SV_CORE_TARGET): $(SV_OBJECTS) $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
@@ -69,6 +77,16 @@ $(CAP_OBJECTS): $(CAP_SOURCES)
 $(CAP_TEST_OBJECTS): $(CAP_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(CAP_TEST_SOURCES)
 
+$(SV_DISPATCH_TARGET): $(SV_DISPATCH_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(SV_DISPATCH_OBJECTS): $(SV_DISPATCH_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_SOURCES) && \
+	mv sv_action_bridge.o sv_action_bridge_dsp.o
+
+$(SV_DISPATCH_TEST_OBJECTS): $(SV_DISPATCH_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_TEST_SOURCES)
+
 run-sv-core: $(SV_CORE_TARGET)
 	./$(SV_CORE_TARGET)
 
@@ -78,15 +96,19 @@ run-sv-package: $(SV_PKG_TARGET)
 run-cap-registry: $(CAP_TARGET)
 	./$(CAP_TARGET)
 
-test: sv-core sv-package cap-registry
+run-sv-dispatch: $(SV_DISPATCH_TARGET)
+	./$(SV_DISPATCH_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
+	./$(SV_DISPATCH_TARGET)
 
 run: test
 
 clean:
-	rm -f $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET)
+	rm -f $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -94,9 +116,11 @@ help:
 	@echo "  sv-core        - Build the supervisor core test"
 	@echo "  sv-package     - Build the package IO + action bridge test"
 	@echo "  cap-registry   - Build the capability registry test (P3-02)"
+	@echo "  sv-dispatch    - Build the action dispatch test (P3-03)"
 	@echo "  run-sv-core    - Build and run the supervisor core test"
 	@echo "  run-sv-package - Build and run the package IO test"
 	@echo "  run-cap-registry - Build and run the capability registry test"
+	@echo "  run-sv-dispatch  - Build and run the action dispatch test"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

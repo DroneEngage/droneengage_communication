@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -33,6 +34,8 @@
 #include "sv_types.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
+#include "sv_action_bridge.hpp"
+#include "sv_action_dispatch.hpp"
 
 namespace de
 {
@@ -74,6 +77,11 @@ class CSupervisor
         void onSupervisorAction (const std::string& sender, const Json_de& cmd);
         /// intermodule 6541 NAV_ADAPTER_STATUS (ms payload)
         void onNavStatus (const Json_de& ms);
+        /// P3-03: intermodule 6544 CAPABILITY_RESULT {id,ok,err,data}
+        void onCapabilityResult (const std::string& module_id, const Json_de& ms);
+        /// P3-03: intermodule 6545 MODULE_STATE {ns,s,full} - journals
+        ///  changes on required namespaces (<= 1 line/s/key)
+        void onModuleState (const std::string& module_id, const Json_de& ms);
         /// Sync_EventFire while v2 active (name already mapped to latch form)
         void onExternalEvent (const std::string& d, const Json_de& payload,
                               const std::string& src);
@@ -124,6 +132,9 @@ class CSupervisor
         void execCommands (const std::vector<SvCommand>& cmds);
         void sendNavAction (const Json_de& ms);
         void dispatchActionRow (const SvCommand& c);
+        /// P3-03: the Phase-2 bridge half of dispatchActionRow
+        void dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
+                                   const std::string& action_id);
         void emitEvent (const SvCommand& c);
         void sendStatus ();
         void sendJournalPage (const std::string& target, const int64_t from);
@@ -274,6 +285,29 @@ class CSupervisor
         bool        m_status_dirty = false;
         int64_t     m_status_last_ms = 0;
         std::set<std::string> m_gcs_seen;       // 1086 senders already greeted
+
+        // P3-03: pending capability invokes (6543) - deadline bookkeeping
+        // lives in the pure SvInvokeTracker; the shell owns the resends
+        SvInvokeTracker m_invokes;
+
+        // P3-03: last 100 action results (journal + future GCS surface)
+        struct SvActionResult
+        {
+            std::string id;
+            bool        ok = false;
+            std::string err;
+            Json_de     data;
+        };
+        std::deque<SvActionResult> m_results;
+
+        // P3-03: ids that timed out - a later 6544 with one of these is a
+        // "late result"; any other unknown id is "unknown (restart)"
+        std::set<std::string> m_timed_out_ids;
+
+        // P3-03: MODULE_STATE journaling - last value + last journal time,
+        // keyed "ns.key", watched only for required namespaces
+        std::map<std::string, Json_de>  m_state_seen;
+        std::map<std::string, int64_t>  m_state_journal_ms;
 
         std::thread m_tick_thread;
         std::atomic<bool> m_tick_exit {false};

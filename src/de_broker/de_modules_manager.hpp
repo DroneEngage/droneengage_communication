@@ -200,6 +200,20 @@ namespace comm
              */
             bool hasAliveModuleOfClass(const std::string& module_class, const std::string& exclude_module_id = "") const;
 
+            /**
+             * @brief ids of alive modules of a class (P3-03: the supervisor's
+             * legacy module-class required-capability fallback).
+             */
+            std::vector<std::string> aliveModuleIdsOfClass (const std::string& module_class) const;
+
+            /**
+             * @brief send an intermodule ("uv") message to ONE module by id.
+             * Used by the capability registry (6542 fetch) and the supervisor
+             * (6543 invoke).
+             * @return false when the module is unknown or dead.
+             */
+            bool sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms);
+
         public:
 
             void setMessageOnReceive (void (*onReceive)(const char *, int len))
@@ -214,12 +228,6 @@ namespace comm
         private:
             void consumerThreadFunc();
             void forwardMessageToModule (const char * message, const std::size_t datalength, const MODULE_ITEM_TYPE * module_item);
-            /**
-             * @brief send an intermodule ("uv") message to ONE module by id.
-             * Used by the capability registry (6542 fetch, 6543 invoke).
-             * @return false when the module is unknown or dead.
-             */
-            bool sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UDP);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_un* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UNIX_DGRAM);
 

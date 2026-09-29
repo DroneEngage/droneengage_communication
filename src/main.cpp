@@ -141,6 +141,11 @@ void scheduler ()
                 }
             }
 
+            // P3-02: capability registry housekeeping - 6542 fetch retries
+            // (5 s apart, max 3) and the coalesced MODULE_STATE deltas
+            de::comm::CCapabilityRegistry::getInstance().tick(
+                get_time_usec_monotonic() / 1000);
+
             // Send ID keepalive only when the link has been quiet — any other
             // outbound traffic already proves liveness. WebClient marks a unit
             // offline after 20 seconds of silence, so keep the gap well below that.

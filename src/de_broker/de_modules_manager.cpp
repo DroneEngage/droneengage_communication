@@ -31,6 +31,7 @@
 #include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
+#include "de_capability_registry.hpp"
 
 
 
@@ -109,6 +110,26 @@ bool de::comm::CUavosModulesManager::init (const std::string host, int listennin
         cUnixClient.init(brokerSocketPath.c_str(), chunkSize);
         cUnixClient.start();
     }
+
+    // P3-02: wire the capability registry to the real transports
+    CCapabilityRegistry& cap_registry = CCapabilityRegistry::getInstance();
+    cap_registry.fn_sendRequest = [this](const std::string& module_id)
+    {
+        sendIntermoduleToModule(module_id, TYPE_AndruavMessage_MODULE_CAPABILITIES,
+                                Json_de{{"r", true}});
+    };
+    cap_registry.fn_sendGcs = [](const std::string& target_party_id, const Json_de& ms)
+    {
+        de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
+            target_party_id.empty() ? std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS)
+                                    : target_party_id,
+            TYPE_AndruavMessage_UNIT_CAPABILITIES, ms);
+    };
+    cap_registry.fn_warnGcs = [](const std::string& text)
+    {
+        andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
+            std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_WARNING, text);
+    };
 
     return true;
 }
@@ -799,10 +820,15 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         if (msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true)
         {
             const Json &msg = createJSONID(false);
-            std::string msg_dump = msg.dump();    
+            std::string msg_dump = msg.dump();
             forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
         }
     }
+
+    // P3-02: the ID message may carry the advert hash "ch" - the registry
+    // fetches the adverts over 6542 when it is new or changed
+    CCapabilityRegistry::getInstance().onModuleId(
+        module_item->module_id, msg_cmd, get_time_usec_monotonic() / 1000);
 
     return updated;
 }
@@ -973,10 +999,15 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         if (msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true)
         {
             const Json &msg = createJSONID(false);
-            std::string msg_dump = msg.dump();    
+            std::string msg_dump = msg.dump();
             forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
         }
     }
+
+    // P3-02: the ID message may carry the advert hash "ch" - the registry
+    // fetches the adverts over 6542 when it is new or changed
+    CCapabilityRegistry::getInstance().onModuleId(
+        module_item->module_id, msg_cmd, get_time_usec_monotonic() / 1000);
 
     return updated;
 }
@@ -1175,6 +1206,40 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             // forward to other subscribed modules; never relay to the
             // comm server.
             mission_supervisor::CSupervisor::getInstance().onNavStatus(ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_MODULE_CAPABILITIES:
+        {
+            // P3-02: advert push / fetch reply. Feed the capability
+            // registry, then forward to subscribed modules like the nav
+            // status above; never relayed to the comm server.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            if (sender != nullptr)
+            {
+                CCapabilityRegistry::getInstance().onModuleCaps(
+                    sender->module_id, ms, get_time_usec_monotonic() / 1000);
+            }
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_MODULE_STATE:
+        {
+            // P3-02: namespace state update; the registry accepts it only
+            // from the owning module.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            if (sender != nullptr)
+            {
+                CCapabilityRegistry::getInstance().onModuleState(sender->module_id, ms);
+            }
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
             {
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
@@ -1581,6 +1646,40 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             // forward to other subscribed modules; never relay to the
             // comm server.
             mission_supervisor::CSupervisor::getInstance().onNavStatus(ms);
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_MODULE_CAPABILITIES:
+        {
+            // P3-02: advert push / fetch reply. Feed the capability
+            // registry, then forward to subscribed modules like the nav
+            // status above; never relayed to the comm server.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            if (sender != nullptr)
+            {
+                CCapabilityRegistry::getInstance().onModuleCaps(
+                    sender->module_id, ms, get_time_usec_monotonic() / 1000);
+            }
+            if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
+            {
+                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_MODULE_STATE:
+        {
+            // P3-02: namespace state update; the registry accepts it only
+            // from the owning module.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            if (sender != nullptr)
+            {
+                CCapabilityRegistry::getInstance().onModuleState(sender->module_id, ms);
+            }
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
             {
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
@@ -1996,6 +2095,8 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
                 //TODO Event Module Warning
                 module_item->is_dead = true;
                 dead_found = true;
+                // P3-02: drop its capability registry entries + state
+                CCapabilityRegistry::getInstance().onModuleRemoved(module_item->module_id);
                 if (m_status.is_online())
                 {
                     std::string log_msg = std::string("Module " + module_item->module_id + " is not responding.");
@@ -2093,6 +2194,9 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
         // P2-12: back online - re-announce the v2 supervisor state to GCSs
         mission_supervisor::CSupervisor::getInstance().onGcsSeen();
 
+        // P3-02: push the capability registry snapshot to all GCS
+        CCapabilityRegistry::getInstance().onServerConnected();
+
         // a plan reloaded from de_plan.json at boot could not be reported
         // while offline: echo its plan_hash on the first registration so the
         // GCS can detect it differs from the plan it last uploaded.
@@ -2167,4 +2271,67 @@ Json de::comm::CUavosModulesManager::getModuleListAsJSON ()
     }
 
     return modules;
+}
+
+/**
+ * @brief send an intermodule message to ONE module by id (P3-02).
+ * The envelope is ty:"uv" + our key so receiving modules treat it as
+ * intermodule traffic (same shape the Phase-2 nav adapter uses).
+ */
+bool de::comm::CUavosModulesManager::sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms)
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    auto it = m_modules_list.find(module_id);
+    if (it == m_modules_list.end() || it->second->is_dead)
+    {
+        return false;
+    }
+
+    Json_de json_msg = {
+        {INTERMODULE_MODULE_KEY, std::string("de_comm")},
+        {INTERMODULE_ROUTING_TYPE, CMD_TYPE_INTERMODULE},
+        {ANDRUAV_PROTOCOL_MESSAGE_TYPE, message_type},
+        {ANDRUAV_PROTOCOL_MESSAGE_CMD, ms}
+    };
+    const std::string text = json_msg.dump();
+    forwardMessageToModule(text.c_str(), text.length(), it->second.get());
+    return true;
+}
+
+
+MODULE_ITEM_TYPE * de::comm::CUavosModulesManager::findModuleByAddress (const struct sockaddr_in* ssock) const
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    for (const auto& kv : m_modules_list)
+    {
+        const MODULE_ITEM_TYPE* item = kv.second.get();
+        if (item->transport != TRANSPORT_TYPE::UDP || !item->m_module_address) continue;
+        const struct sockaddr_in* a = item->m_module_address.get();
+        if (a->sin_port == ssock->sin_port
+            && a->sin_addr.s_addr == ssock->sin_addr.s_addr)
+        {
+            return kv.second.get();
+        }
+    }
+    return nullptr;
+}
+
+
+MODULE_ITEM_TYPE * de::comm::CUavosModulesManager::findModuleByAddress (const struct sockaddr_un* ssock) const
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    for (const auto& kv : m_modules_list)
+    {
+        const MODULE_ITEM_TYPE* item = kv.second.get();
+        if (item->transport != TRANSPORT_TYPE::UNIX_DGRAM || !item->m_module_unix_address) continue;
+        if (strncmp(item->m_module_unix_address->sun_path, ssock->sun_path,
+                    sizeof(ssock->sun_path)) == 0)
+        {
+            return kv.second.get();
+        }
+    }
+    return nullptr;
 }

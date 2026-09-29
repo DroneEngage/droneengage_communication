@@ -21,7 +21,11 @@ wiki/local_wiki
 # standalone test build outputs
 src/test/test_sv_core
 src/test/test_sv_package
+src/test/test_cap_registry
 src/test/*.o
 de_package.json
+de_run.last.json
 de_comm.config.module.p205.json
+de_comm.config.module.p208.json
+de_comm.config.module.p210.json
 demo_state/

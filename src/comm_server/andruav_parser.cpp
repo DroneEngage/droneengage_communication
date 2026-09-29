@@ -14,6 +14,7 @@
 #include "andruav_facade.hpp"
 #include "andruav_parser.hpp"
 #include "andruav_permission_map.hpp"
+#include "../de_broker/de_capability_registry.hpp"
 
 void de::andruav_servers::CAndruavParser::parseCommand(
     const std::string &sender_party_id, const int &command_type,
@@ -491,6 +492,27 @@ void de::andruav_servers::CAndruavParser::parseCommand(
 
     mission_supervisor::CSupervisor::getInstance().onSupervisorAction(
         sender_party_id, jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD]);
+  } break;
+
+  case TYPE_AndruavMessage_UNIT_CAPABILITIES: {
+    /**
+     * @brief P3-02: read-only request {r:true} - answer with the unit's
+     *  capability registry snapshot. Not in the permission map (same as
+     *  the status requests); a capability result never arrives this way
+     *  because 6544 is intermodule-only.
+     */
+
+    de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();
+    de::ANDRUAV_UNIT_INFO &unit_info = andruavMe.getUnitInfo();
+
+    if (unit_info.is_gcs_blocked)
+      break;
+
+    const Json_de &cap_cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
+    if (cap_cmd.is_object() && cap_cmd.value("r", false) == true)
+    {
+      de::comm::CCapabilityRegistry::getInstance().onGcsRequest(sender_party_id);
+    }
   } break;
   }
 }

@@ -1,0 +1,296 @@
+/**
+ * @file test_cap_registry.cpp
+ * @brief standalone tests for CCapabilityRegistry (P3-02).
+ *
+ * The registry's outbound traffic is injected (fn_sendRequest / fn_sendGcs /
+ * fn_warnGcs), so this test needs no sockets or de_comm objects.
+ *
+ * Build & run:  make -C src/test cap-registry   &&   ./src/test/test_cap_registry
+ */
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../de_common/helpers/json_nlohmann.hpp"
+#include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/cap_schema.hpp"
+#include "../de_broker/de_capability_registry.hpp"
+
+using Json = nlohmann::json;
+using de::comm::CCapabilityRegistry;
+
+#define ASSERT_TRUE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::cerr << "ASSERTION FAILED: " << #condition << " at line " << __LINE__ << std::endl; \
+            return false; \
+        } \
+    } while(0)
+
+#define ASSERT_FALSE(condition) ASSERT_TRUE(!(condition))
+#define ASSERT_EQ(val1, val2) ASSERT_TRUE((val1) == (val2))
+
+
+// captured outbound traffic
+static std::vector<std::string> g_requests;      // module ids fetched
+static std::vector<Json>        g_gcs;           // 1089 reports
+static std::vector<std::string> g_warnings;
+
+static void wire (CCapabilityRegistry& reg)
+{
+    reg.reset();
+    g_requests.clear();
+    g_gcs.clear();
+    g_warnings.clear();
+    reg.fn_sendRequest = [](const std::string& m) { g_requests.push_back(m); };
+    reg.fn_sendGcs     = [](const std::string& t, const Json& j) { g_gcs.push_back({{"t", t}, {"ms", j}}); };
+    reg.fn_warnGcs     = [](const std::string& w) { g_warnings.push_back(w); };
+}
+
+
+static std::string advertOf (const std::string& ns, const std::string& module)
+{
+    Json advert = {
+        {"schema", "de.cap/1"},
+        {"ns",     ns},
+        {"module", module},
+        {"ver",    "1.0"},
+        {"actions", {
+            {"do_it", {
+                {"params", {
+                    {"count", {{"type","int"},{"min",1},{"max",5}}}
+                }}
+            }}
+        }}
+    };
+    return advert.dump();
+}
+
+static Json idMsg (const std::string& ch)
+{
+    return Json{{"ch", ch}};
+}
+
+
+bool test_fetch_on_registration ()
+{
+    std::cout << "Testing: registration ch triggers a fetch..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    reg.onModuleId("mod1", idMsg("abc123"), 1000);
+    ASSERT_EQ(g_requests.size(), 1u);
+    ASSERT_EQ(g_requests[0], "mod1");
+
+    // same ch on a re-registration: no second fetch
+    reg.onModuleId("mod1", idMsg("abc123"), 2000);
+    ASSERT_EQ(g_requests.size(), 1u);
+
+    // legacy module (no ch): no fetch
+    reg.onModuleId("mod2", Json::object(), 2000);
+    ASSERT_EQ(g_requests.size(), 1u);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_fetch_retries ()
+{
+    std::cout << "Testing: fetch retry - 3 tries, 5 s apart..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    reg.onModuleId("mod1", idMsg("abc123"), 0);      // try 1 (immediate)
+    ASSERT_EQ(g_requests.size(), 1u);
+
+    reg.tick(4000);                                 // too early
+    ASSERT_EQ(g_requests.size(), 1u);
+    reg.tick(5001);                                 // try 2
+    ASSERT_EQ(g_requests.size(), 2u);
+    reg.tick(10001);                                // try 3
+    ASSERT_EQ(g_requests.size(), 3u);
+    reg.tick(15001);                                // exhausted -> warning
+    ASSERT_EQ(g_requests.size(), 3u);
+    ASSERT_EQ(g_warnings.size(), 1u);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_advert_ingest ()
+{
+    std::cout << "Testing: advert ingest, hash check, deltas..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv = advertOf("camera", "mod1");
+    // wrong ch -> dropped + warning, nothing registered
+    reg.onModuleCaps("mod1", Json{{"caps", Json::array({adv})}, {"ch", "deadbeef"}}, 1000);
+    ASSERT_TRUE(reg.namespaces().empty());
+    ASSERT_EQ(g_warnings.size(), 1u);
+
+    // correct ch -> registered + caps delta
+    Json push = Json{{"caps", Json::array({adv})}};
+    const std::string real_ch = de::comm::capAdvertHash({adv});
+    push["ch"] = real_ch;
+    reg.onModuleCaps("mod1", push, 1000);
+
+    ASSERT_EQ(reg.namespaces().size(), 1u);
+    ASSERT_TRUE(reg.hasAction("camera", "do_it"));
+    ASSERT_EQ(reg.ownerModule("camera"), "mod1");
+    ASSERT_FALSE(reg.advertOf("camera").is_null());
+    ASSERT_TRUE(reg.advertOf("camera")["ns"] == "camera");
+    ASSERT_EQ(g_gcs.size(), 1u);
+    ASSERT_TRUE(g_gcs[0]["ms"]["caps"]["camera"]["ch"] == real_ch);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_namespace_conflict ()
+{
+    std::cout << "Testing: namespace conflict rejected, same-module adverts kept..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv_cam = advertOf("camera", "mod1");
+    const std::string adv_sdr = advertOf("sdr", "mod1");
+    const std::string ch1 = de::comm::capAdvertHash({adv_cam, adv_sdr});
+    reg.onModuleCaps("mod1", Json{{"caps", {adv_cam, adv_sdr}}, {"ch", ch1}}, 0);
+    ASSERT_EQ(reg.namespaces().size(), 2u);
+
+    // mod2 claims camera -> refused; its other advert still lands
+    g_warnings.clear();
+    const std::string adv_cam2 = advertOf("camera", "mod2");
+    const std::string adv_gpio = advertOf("gpio", "mod2");
+    const std::string ch2 = de::comm::capAdvertHash({adv_cam2, adv_gpio});
+    reg.onModuleCaps("mod2", Json{{"caps", {adv_cam2, adv_gpio}}, {"ch", ch2}}, 0);
+
+    ASSERT_EQ(reg.ownerModule("camera"), "mod1");   // conflict refused
+    ASSERT_EQ(reg.ownerModule("gpio"), "mod2");     // other advert accepted
+    ASSERT_FALSE(g_warnings.empty());
+    ASSERT_TRUE(g_warnings[0].find("already used by") != std::string::npos);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_module_death ()
+{
+    std::cout << "Testing: module death removes entries + state..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv = advertOf("camera", "mod1");
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"recording",true}}}});
+    ASSERT_FALSE(reg.stateOf("camera").is_null());
+
+    g_gcs.clear();
+    reg.onModuleRemoved("mod1");
+    ASSERT_TRUE(reg.namespaces().empty());
+    ASSERT_TRUE(reg.stateOf("camera").is_null());
+    // delta: caps.camera == null AND state.camera == null
+    ASSERT_EQ(g_gcs.size(), 1u);
+    ASSERT_TRUE(g_gcs[0]["ms"]["caps"]["camera"].is_null());
+    ASSERT_TRUE(g_gcs[0]["ms"]["state"]["camera"].is_null());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_state_ownership_and_merge ()
+{
+    std::cout << "Testing: state ownership + merge vs full..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv = advertOf("camera", "mod1");
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+
+    // owner merges keys
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"a",1}}}});
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"b",2}}}});
+    Json st = reg.stateOf("camera");
+    ASSERT_EQ(st["a"], 1);
+    ASSERT_EQ(st["b"], 2);
+
+    // full replaces
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"c",3}}},{"full",true}});
+    st = reg.stateOf("camera");
+    ASSERT_FALSE(st.contains("a"));
+    ASSERT_EQ(st["c"], 3);
+
+    // non-owner is dropped
+    reg.onModuleState("mod2", Json{{"ns","camera"},{"s",{{"c",9}}}});
+    ASSERT_EQ(reg.stateOf("camera")["c"], 3);
+
+    // unknown ns is dropped
+    reg.onModuleState("mod2", Json{{"ns","other"},{"s",{{"x",1}}}});
+    ASSERT_TRUE(reg.stateOf("other").is_null());
+
+    // state delta flush: coalesced, sent on tick (<= 2/s)
+    g_gcs.clear();
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"c",4}}}});
+    reg.tick(600);                                   // first flush goes
+    ASSERT_EQ(g_gcs.size(), 1u);
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"c",5}}}});
+    reg.tick(700);                                   // < 500 ms: no send
+    ASSERT_EQ(g_gcs.size(), 1u);
+    reg.tick(1200);                                  // >= 500 ms: flush
+    ASSERT_EQ(g_gcs.size(), 2u);
+    ASSERT_EQ(g_gcs.back()["ms"]["state"]["camera"]["c"], 5);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_gcs_full_snapshot ()
+{
+    std::cout << "Testing: 1089 {r:true} full snapshot + bridge stubs..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    const std::string adv = advertOf("camera", "mod1");
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+    reg.onModuleState("mod1", Json{{"ns","camera"},{"s",{{"recording",true}}}});
+    g_gcs.clear();
+
+    reg.onGcsRequest("gcs_42");
+    ASSERT_EQ(g_gcs.size(), 1u);
+    const Json& ms = g_gcs[0]["ms"];
+    ASSERT_EQ(g_gcs[0]["t"], "gcs_42");
+    ASSERT_TRUE(ms["full"] == true);
+    ASSERT_TRUE(ms["caps"]["camera"]["advert"]["ns"] == "camera");
+    ASSERT_EQ(ms["state"]["camera"]["recording"], true);
+    // bridge-only namespaces present with src:bridge and no advert
+    ASSERT_TRUE(ms["caps"]["telemetry"]["src"] == "bridge");
+    ASSERT_FALSE(ms["caps"]["telemetry"].contains("advert"));
+    ASSERT_TRUE(ms["caps"]["swarm"]["src"] == "bridge");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+int main ()
+{
+    std::cout << "=== Capability registry tests (P3-02) ===" << std::endl;
+
+    if (!test_fetch_on_registration())      return 1;
+    if (!test_fetch_retries())              return 1;
+    if (!test_advert_ingest())              return 1;
+    if (!test_namespace_conflict())         return 1;
+    if (!test_module_death())               return 1;
+    if (!test_state_ownership_and_merge())  return 1;
+    if (!test_gcs_full_snapshot())          return 1;
+
+    std::cout << "=== all tests passed ===" << std::endl;
+    return 0;
+}

@@ -20,6 +20,7 @@ using Json = nlohmann::json;
 #include "udpCommunicator.hpp"
 #include "unixDgramCommunicator.hpp"
 #include "andruav_message_buffer.hpp"
+#include "de_capability_registry.hpp"
 
 
 #define MODULE_CLASS_COMM                       "comm"
@@ -213,6 +214,12 @@ namespace comm
         private:
             void consumerThreadFunc();
             void forwardMessageToModule (const char * message, const std::size_t datalength, const MODULE_ITEM_TYPE * module_item);
+            /**
+             * @brief send an intermodule ("uv") message to ONE module by id.
+             * Used by the capability registry (6542 fetch, 6543 invoke).
+             * @return false when the module is unknown or dead.
+             */
+            bool sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UDP);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_un* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UNIX_DGRAM);
 
@@ -239,6 +246,14 @@ namespace comm
 
             
             void checkLicenseStatus(MODULE_ITEM_TYPE * module_item);
+
+            /**
+             * @brief map a sender socket address back to its registered
+             * module (P3-02: the advert/state sender's identity).
+             * @return nullptr when the sender is not a known module.
+             */
+            MODULE_ITEM_TYPE * findModuleByAddress (const struct sockaddr_in* ssock) const;
+            MODULE_ITEM_TYPE * findModuleByAddress (const struct sockaddr_un* ssock) const;
 
         private:
 

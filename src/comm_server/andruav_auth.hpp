@@ -14,7 +14,11 @@
 
 using Json_de = nlohmann::json;
 
-// url commands 
+// auth http request timeouts (seconds). Connect matches MIN_RECONNECT_RATE_US.
+#define AUTH_CONNECT_TIMEOUT_SEC        10L
+#define AUTH_REQUEST_TIMEOUT_SEC        30L
+
+// url commands
 #define AUTH_AGENT_LOGIN_COMMAND        "/agent/al"
 #define AUTH_AGENT_HARDWARE_COMMAND     "/agent/ah"
 

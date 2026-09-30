@@ -23,6 +23,7 @@
 #include "version.h"
 #include "./de_common/helpers/colors.hpp"
 #include "./de_common/helpers/helpers.hpp"
+#include "./de_common/helpers/shutdown_signal.hpp"
 #include "./de_common/helpers/util_rpi.hpp"
 #include "./de_common/helpers/getopt_cpp.hpp"
 
@@ -68,7 +69,6 @@ static std::string localConfigName = "de_comm.local";
 // This is a timestamp used as instance unique number. if changed then communicator module knows module has restarted.
 std::time_t instance_time_stamp;
 
-void quit_handler( int sig );
 /**
  * @brief display version info
  * 
@@ -588,13 +588,15 @@ void init (int argc, char *argv[])
 
     instance_time_stamp = std::time(nullptr);
 
+    // once per process, before any thread starts (not thread-safe).
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
     initArguments (argc, argv);
 
     // Reading Configuration
     std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "=================== " << "STARTING DroneEngage COMMUNICATOR ===================" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
-    signal(SIGINT,quit_handler);
-    signal(SIGTERM,quit_handler);
+    de::shutdown::installHandlers();
 	
     
     cConfigFile.initConfigFile (configName.c_str());
@@ -684,7 +686,7 @@ void loop() {
         std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING:: use_local_comm_server is true but \"local_comm_server_ip\"/\"local_comm_server_port\" are missing. Falling back to Auth server." << _NORMAL_CONSOLE_TEXT_ << std::endl;
     }
 
-    while (!de::STATUS::getInstance().m_exit_me) {
+    while (!de::STATUS::getInstance().m_exit_me && !de::shutdown::requested()) {
 
         if (connect_local)
         {
@@ -735,6 +737,14 @@ void uninit ()
         // Handle the exception gracefully (e.g., log the error, attempt recovery)
     }
 
+    // after the scheduler and broker stop feeding it: joins the tick thread
+    // (a joinable static std::thread aborts exit()) and syncs the journal.
+    de::mission_supervisor::CSupervisor::getInstance().uninit();
+
+    // all curl users (auth on this thread, hardware validation on the broker
+    // thread) are stopped by now.
+    curl_global_cleanup();
+
     #ifdef DEBUG
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: Unint_after Stop" << _NORMAL_CONSOLE_TEXT_ << std::endl;
     #endif
@@ -744,28 +754,6 @@ void uninit ()
 }
 
 
-// ------------------------------------------------------------------------------
-//   Quit Signal Handler
-// ------------------------------------------------------------------------------
-// this function is called when you press Ctrl-C
-void quit_handler( int sig )
-{
-	std::cout << _INFO_CONSOLE_TEXT << std::endl << "TERMINATING AT USER REQUEST" <<  _NORMAL_CONSOLE_TEXT_ << std::endl;
-	
-	try 
-    {
-        uninit();
-	}
-	catch (int error)
-    {
-        #ifdef DEBUG
-            std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: quit_handler" << std::to_string(error)<< _NORMAL_CONSOLE_TEXT_ << std::endl;
-        #endif
-
-    }
-
-    exit(0);
-}
 
 
 
@@ -779,5 +767,7 @@ int main (int argc, char *argv[])
     init (argc, argv);
 
     loop();
+
+    uninit();
 
 }

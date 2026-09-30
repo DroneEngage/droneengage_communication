@@ -163,11 +163,18 @@ bool de::andruav_servers::CAndruavAuthenticator::getAuth (std::string url, std::
     CURL *easyhandle = curl_easy_init();
 
  
-    if(!easyhandle) return CURLE_FAILED_INIT;
+    if(!easyhandle) return false;
     /* Set the default value: strict certificate check please */
     curl_easy_setopt(easyhandle, CURLOPT_URL, url.c_str());
 
     curl_easy_setopt(easyhandle, CURLOPT_DEFAULT_PROTOCOL, "https");
+
+    /* Bound the request: without timeouts an unreachable auth server blocks
+       the main loop (and a graceful shutdown) for minutes.
+       NOSIGNAL is required for timeouts in multithreaded programs. */
+    curl_easy_setopt(easyhandle, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easyhandle, CURLOPT_CONNECTTIMEOUT, AUTH_CONNECT_TIMEOUT_SEC);
+    curl_easy_setopt(easyhandle, CURLOPT_TIMEOUT, AUTH_REQUEST_TIMEOUT_SEC);
 
     /* Set Content-Type header for URL-encoded POST data */
     struct curl_slist *headers = NULL;
@@ -222,7 +229,6 @@ bool de::andruav_servers::CAndruavAuthenticator::getAuth (std::string url, std::
     
     /* free headers */ 
     curl_slist_free_all(headers);
-    curl_global_cleanup();
 
     if (res == CURLE_OK)
     {

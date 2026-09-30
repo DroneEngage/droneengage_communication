@@ -2405,6 +2405,11 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 m_stack.push_back(f);
                 m_activation_serial = std::max(m_activation_serial, f.activation_no);
             }
+        // the run file is written coalesced: the saved serials can lag
+        // the last increments. Skip ahead so a new activation never
+        // re-uses an action id and an emit never re-uses a nonce
+        m_activation_serial += SV_RESTORE_SERIAL_SKIP;
+        m_emit_counter += SV_RESTORE_SERIAL_SKIP;
         m_fc_mode = fc_mode;
         m_fc_armed = armed;
         m_fc_flying = flying;

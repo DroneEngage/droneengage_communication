@@ -145,6 +145,13 @@ struct SvRow
 /// max concurrently active sensor missions (README S3)
 constexpr int SV_SENSOR_SLOTS = 4;
 
+/// restore skip-ahead for the run-scoped serials (emit nonce counter,
+/// activation serial). The run file is written coalesced (<= 5/s), so a
+/// reboot can lose the last few increments; re-using one would make a
+/// receiver drop an emit as a duplicate (64-entry nonce cache) or the
+/// idempotency store answer a fresh action id with a stale result.
+constexpr int SV_RESTORE_SERIAL_SKIP = 64;
+
 enum class SvSensorStepKind
 {
     DO,         // {do:"ns.act", with, timeout, on_error} - capability invoke

@@ -59,6 +59,7 @@ inline const char* svSensorSlotStateName (const SvSensorSlotState s)
 struct SvSensorSlot
 {
     const SvMission* mission = nullptr;
+    uint64_t        uid = 0;                    // in-memory identity (loops)
     int             activation_no = 0;          // lane-wide serial per pass
     int             cursor = 0;                 // index into mission->steps
     SvSensorSlotState state = SvSensorSlotState::RUNNING;
@@ -178,8 +179,10 @@ class CSensorLane
         /// the mission id holding claim `ns`, "" when free
         std::string holderOf (const std::string& ns,
                               const SvSensorSlot* ignore) const;
-        /// suspended slots whose claims are free again resume with a
-        /// fresh deadline
+        /// suspended slots whose claims are free again resume: the
+        /// suspension's on_exit undid whatever the pass had set up, so
+        /// the pass restarts at step 0 as a new activation (a repeat
+        /// mission still pacing waits out repeat_min_s first)
         void recheckSuspended (const int64_t now_ms,
                                std::vector<SvCommand>& cmds);
         /// suspend a claim loser: on_exit runs, cursor kept
@@ -188,6 +191,14 @@ class CSensorLane
         /// run_id:s:<mission>:<activation_no>:<step_index> (S action ids)
         std::string makeActionId (const SvSensorSlot& s,
                                   const int step_index) const;
+        /// index of the first slot matching `pred` whose uid is not in
+        /// `seen`, -1 when none. Loops over slots use it instead of an
+        /// index walk: any step may erase or append slots (endPass,
+        /// branch targets, resumes), so indices shift under the loop.
+        template <typename Pred>
+        int nextUnseen (const std::vector<uint64_t>& seen, Pred pred) const;
+        /// append a new slot with a fresh uid; returns its index
+        int pushSlot (SvSensorSlot s);
 
     protected:
 
@@ -195,6 +206,7 @@ class CSensorLane
         std::string      m_run_id;
         int              m_activation_serial = 0;  // lane-wide pass counter
         int              m_emit_counter = 0;
+        uint64_t         m_slot_uid_seq = 0;
         std::vector<SvSensorSlot> m_slots;
 };
 

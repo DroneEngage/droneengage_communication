@@ -3138,7 +3138,9 @@ bool test_p211_missed_rows_late_emit ()
         {
             ASSERT_EQ(c.name, "go.mark");
             ASSERT_TRUE(c.payload.value("late", false));
-            ASSERT_TRUE(!c.nonce.empty());
+            // the saved counter can lag the last emit (coalesced run-file
+            // write): restore skips 64 ahead so a nonce is never re-used
+            ASSERT_EQ(c.nonce, "r2:e65");
         }
     // no action dispatch, no goto
     ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);

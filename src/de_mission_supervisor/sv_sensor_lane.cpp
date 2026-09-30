@@ -33,6 +33,27 @@ CSensorLane::CSensorLane ()
 }
 
 
+template <typename Pred>
+int CSensorLane::nextUnseen (const std::vector<uint64_t>& seen, Pred pred) const
+{
+    for (int i = 0; i < (int) m_slots.size(); ++i)
+    {
+        if (std::find(seen.begin(), seen.end(), m_slots[i].uid) != seen.end())
+            continue;
+        if (pred(m_slots[i])) return i;
+    }
+    return -1;
+}
+
+
+int CSensorLane::pushSlot (SvSensorSlot s)
+{
+    s.uid = ++m_slot_uid_seq;
+    m_slots.push_back(s);
+    return (int) m_slots.size() - 1;
+}
+
+
 void CSensorLane::bindPackage (const SvPackage* pkg)
 {
     m_pkg = pkg;
@@ -119,47 +140,48 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         }
 
     // then the waiting steps: gate stores the payload and advances,
-    // branch ends the pass and activates its target
-    for (int i = 0; i < (int) m_slots.size(); )
+    // branch ends the pass and activates its target. Each slot is
+    // visited once by identity - a release may erase slots (endPass) or
+    // add/resume others, which shifts any index walk
+    const auto waiting = [&name] (const SvSensorSlot& s)
+    {
+        if (s.state != SvSensorSlotState::RUNNING || s.mission == nullptr ||
+            s.cursor < 0 || s.cursor >= (int) s.mission->steps.size())
+            return false;
+        const SvSensorStep& st = s.mission->steps[s.cursor];
+        return (st.k == SvSensorStepKind::GATE ||
+                st.k == SvSensorStepKind::BRANCH) && st.event == name;
+    };
+    std::vector<uint64_t> seen;
+    for (int i = nextUnseen(seen, waiting); i >= 0;
+         i = nextUnseen(seen, waiting))
     {
         SvSensorSlot& s = m_slots[i];
-        bool freed = false;
-        if (s.state == SvSensorSlotState::RUNNING && s.mission != nullptr &&
-            s.cursor >= 0 && s.cursor < (int) s.mission->steps.size())
+        seen.push_back(s.uid);
+        // S8: an event releases only when it arrives at or after the
+        // step entry (same tick counts)
+        if (now_ms < s.step_entered_ms) continue;
+
+        const SvSensorStep& st = s.mission->steps[s.cursor];
+        const SvMission* mm = s.mission;
+        s.released[st.id] = payload;
+        if (st.k == SvSensorStepKind::GATE)
         {
-            const SvSensorStep& st = s.mission->steps[s.cursor];
-            const bool waits = (st.k == SvSensorStepKind::GATE ||
-                                st.k == SvSensorStepKind::BRANCH) &&
-                               st.event == name;
-            // S8: an event releases only when it arrives at or after the
-            // step entry - sequential inputs make that automatic; the
-            // timestamp guard documents the edge window
-            if (waits && now_ms >= s.step_entered_ms)
-            {
-                s.released[st.id] = payload;
-                const SvMission* mm = s.mission;   // capture: endPass may erase
-                if (st.k == SvSensorStepKind::GATE)
-                {
-                    cmds.push_back(SvCommand::journal("S: " + mm->id +
-                            " gate " + st.id + " released by " + name));
-                    ++s.cursor;
-                    advanceSlot(i, now_ms, cmds);
-                    freed = (i >= (int) m_slots.size()) ||
-                            m_slots[i].mission != mm;
-                }
-                else
-                {
-                    cmds.push_back(SvCommand::journal("S: " + mm->id +
-                            " branch " + st.id + " -> " + st.then_mission));
-                    const std::string target = st.then_mission;
-                    // end this pass first so a conflicting target sees
-                    // the claims it needs released
-                    freed = endPass(i, now_ms, cmds);
-                    activateBranchTarget(target, name, payload, now_ms, cmds);
-                }
-            }
+            cmds.push_back(SvCommand::journal("S: " + mm->id +
+                    " gate " + st.id + " released by " + name));
+            ++s.cursor;
+            advanceSlot(i, now_ms, cmds);
         }
-        if (!freed) ++i;
+        else
+        {
+            cmds.push_back(SvCommand::journal("S: " + mm->id +
+                    " branch " + st.id + " -> " + st.then_mission));
+            const std::string target = st.then_mission;
+            // end this pass first so a conflicting target sees
+            // the claims it needs released
+            endPass(i, now_ms, cmds);
+            activateBranchTarget(target, name, payload, now_ms, cmds);
+        }
     }
     return cmds;
 }
@@ -242,13 +264,13 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
     s.trigger_payload = trigger_payload.is_object() ? trigger_payload
                                                     : Json_de::object();
     s.pass_started_ms = now_ms;
-    m_slots.push_back(s);
+    const int si = pushSlot(s);
 
     cmds.push_back(SvCommand::journal("S: " + mission.id + " activated (act " +
             std::to_string(s.activation_no) + ", by " +
             (trigger_event.empty() ? "manual" : trigger_event) + ")"));
     cmds.push_back(SvCommand::status());
-    advanceSlot((int) m_slots.size() - 1, now_ms, cmds);
+    advanceSlot(si, now_ms, cmds);
     return cmds;
 }
 
@@ -310,21 +332,23 @@ std::vector<SvCommand> CSensorLane::onTick (const int64_t now_ms)
 {
     std::vector<SvCommand> cmds;
 
-    for (int i = 0; i < (int) m_slots.size(); )
+    // by identity, once per slot: a timeout may free a slot and resume
+    // or activate others (branch else-target), shifting indices
+    const auto due = [now_ms] (const SvSensorSlot& s)
     {
-        const SvSensorSlot& s = m_slots[i];
-        bool freed = false;
-        if (s.state == SvSensorSlotState::RUNNING &&
-            s.deadline_ms >= 0 && now_ms >= s.deadline_ms)
-        {
-            freed = stepTimedOut(i, now_ms, cmds);
-        }
-        else if (s.state == SvSensorSlotState::WAIT_REPEAT &&
-                 now_ms >= s.repeat_at_ms)
-        {
-            freed = startNextPass(i, now_ms, cmds);
-        }
-        if (!freed) ++i;
+        return (s.state == SvSensorSlotState::RUNNING &&
+                s.deadline_ms >= 0 && now_ms >= s.deadline_ms) ||
+               (s.state == SvSensorSlotState::WAIT_REPEAT &&
+                now_ms >= s.repeat_at_ms);
+    };
+    std::vector<uint64_t> seen;
+    for (int i = nextUnseen(seen, due); i >= 0; i = nextUnseen(seen, due))
+    {
+        seen.push_back(m_slots[i].uid);
+        if (m_slots[i].state == SvSensorSlotState::RUNNING)
+            stepTimedOut(i, now_ms, cmds);
+        else
+            startNextPass(i, now_ms, cmds);
     }
     recheckSuspended(now_ms, cmds);
     return cmds;
@@ -341,15 +365,19 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
 
     if (!saved_sensor.is_object() || m_pkg == nullptr) return cmds;
 
+    // both serials must stay unique across a reboot: receivers drop a
+    // duplicated emit by (sender|event|nonce), and a re-used activation
+    // number re-uses action ids the idempotency store already answered.
+    // The run file is written coalesced, so the saved values can lag
+    // the last increments - skip ahead past anything that was lost
     if (saved_sensor.contains("activation_no") &&
         saved_sensor["activation_no"].is_number())
-        m_activation_serial = saved_sensor["activation_no"].get<int>();
-    // emit nonces must stay unique across a reboot: receivers drop a
-    // duplicated delivery by (sender|event|nonce), so a reset counter
-    // would silently swallow the first post-restore reports
+        m_activation_serial = saved_sensor["activation_no"].get<int>() +
+                              SV_RESTORE_SERIAL_SKIP;
     if (saved_sensor.contains("emit_counter") &&
         saved_sensor["emit_counter"].is_number())
-        m_emit_counter = saved_sensor["emit_counter"].get<int>();
+        m_emit_counter = saved_sensor["emit_counter"].get<int>() +
+                         SV_RESTORE_SERIAL_SKIP;
 
     int restored = 0;
     if (saved_sensor.contains("slots") && saved_sensor["slots"].is_array())
@@ -379,6 +407,7 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
             for (auto& kv : sj["released_payloads"].items())
                 s.released[kv.key()] = kv.value();
         s.pending_action_id = sj.value("pending_action_id", "");
+        s.exit_done = sj.value("exit_done", false);
         s.pass_started_ms = now_ms;
 
         if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
@@ -411,12 +440,11 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
                                           (int64_t) SV_SENSOR_RESTORE_MIN_MS);
             s.deadline_ms = now_ms +
                     std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
-            m_slots.push_back(s);
+            const int si = pushSlot(s);
             ++restored;
             // a pending do is re-dispatched with the SAME action id -
             // the module dedupes a double delivery (P2-11); a cursor at
             // an emit step walks on (emits never wait)
-            const int si = (int) m_slots.size() - 1;
             if (s.cursor < (int) m->steps.size() &&
                 m->steps[s.cursor].k == SvSensorStepKind::EMIT)
             {
@@ -443,7 +471,7 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
             }
             continue;
         }
-        m_slots.push_back(s);
+        pushSlot(s);
         ++restored;
     }
 
@@ -756,20 +784,56 @@ std::string CSensorLane::holderOf (const std::string& ns,
 void CSensorLane::recheckSuspended (const int64_t now_ms,
                                   std::vector<SvCommand>& cmds)
 {
-    for (int i = 0; i < (int) m_slots.size(); ++i)
+    // by identity: a resumed pass may walk off its end and free its slot
+    const auto resumable = [this] (const SvSensorSlot& s)
+    {
+        return s.state == SvSensorSlotState::SUSPENDED && s.mission != nullptr &&
+               claimsFreeFor(*s.mission, &s);
+    };
+    std::vector<uint64_t> seen;
+    for (int i = nextUnseen(seen, resumable); i >= 0;
+         i = nextUnseen(seen, resumable))
     {
         SvSensorSlot& s = m_slots[i];
-        if (s.state != SvSensorSlotState::SUSPENDED || s.mission == nullptr)
-            continue;
-        if (!claimsFreeFor(*s.mission, &s)) continue;
+        seen.push_back(s.uid);
+        const SvMission* m = s.mission;
 
+        // the suspension ran on_exit, which undid what this pass had set
+        // up (a started scan, a tuned receiver) - resuming at the kept
+        // cursor would wait on a capability that is switched off. The
+        // pass restarts at step 0 as a new activation; a pending do's
+        // result was dropped while suspended and its id is not re-used.
+        // A repeat mission keeps its pacing between pass starts.
+        const int64_t paced_at = (m->end_state == "repeat")
+            ? s.pass_started_ms + (int64_t) (m->repeat_min_s * 1000.0)
+            : now_ms;
+        s.pending_action_id.clear();
+        s.released.clear();
+        s.deadline_ms = -1;
+        if (paced_at > now_ms)
+        {
+            // nothing set up again yet: on_exit stays done until the
+            // next pass starts (startNextPass re-arms it)
+            s.state = SvSensorSlotState::WAIT_REPEAT;
+            s.cursor = (int) m->steps.size();
+            s.repeat_at_ms = paced_at;
+            cmds.push_back(SvCommand::journal("S: " + m->id +
+                    " resumed - claims free, next pass in " +
+                    std::to_string((int) ((paced_at - now_ms) / 1000)) + " s"));
+            cmds.push_back(SvCommand::status());
+            continue;
+        }
+
+        s.activation_no = ++m_activation_serial;
+        s.cursor = 0;
         s.state = SvSensorSlotState::RUNNING;
-        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
-                " resumed - claims free (act " +
+        s.step_entered_ms = -1;
+        s.pass_started_ms = now_ms;
+        s.exit_done = false;
+        cmds.push_back(SvCommand::journal("S: " + m->id +
+                " resumed - claims free, pass restarts (act " +
                 std::to_string(s.activation_no) + ")"));
         cmds.push_back(SvCommand::status());
-        // resume at the kept cursor with a fresh deadline; a pending do
-        // re-dispatches the same action id
         advanceSlot(i, now_ms, cmds);
     }
 }
@@ -829,6 +893,9 @@ Json_de CSensorLane::serializeState (const int64_t now_ms) const
         for (const auto& kv : s.released) released[kv.first] = kv.second;
         sj["released_payloads"] = released;
         sj["pending_action_id"] = s.pending_action_id;
+        // a suspended slot already ran on_exit - a stop after restore
+        // must not run it again
+        sj["exit_done"] = s.exit_done;
         slots.push_back(sj);
     }
     j["slots"] = slots;

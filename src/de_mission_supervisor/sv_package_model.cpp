@@ -43,6 +43,18 @@ int optInt (const Json_de& j, const char* key, const int dflt)
     return j[key].get<int>();
 }
 
+double optNumber (const Json_de& j, const char* key, const double dflt)
+{
+    if (!j.contains(key) || !j[key].is_number()) return dflt;
+    return j[key].get<double>();
+}
+
+std::string optString (const Json_de& j, const char* key, const std::string& dflt)
+{
+    if (!j.contains(key) || !j[key].is_string()) return dflt;
+    return j[key].get<std::string>();
+}
+
 } // namespace
 
 
@@ -123,6 +135,23 @@ const SvRow* SvPackage::rowAt (const int index) const
 }
 
 
+// ------------------------------------------------------------------ SU-02
+
+bool SvPackage::hasSensorMissions () const
+{
+    for (const auto& kv : missions)
+        if (kv.second.is_sensor) return true;
+    return false;
+}
+
+bool SvPackage::hasFlightMissions () const
+{
+    for (const auto& kv : missions)
+        if (!kv.second.is_sensor) return true;
+    return false;
+}
+
+
 // --------------------------------------------------------------------
 
 static SvTrigger parseTrigger (const Json_de& j, const std::string& path)
@@ -186,6 +215,61 @@ static SvRow parseRow (const Json_de& j, const int index)
     return r;
 }
 
+// SU-02: one sensor step ({k:"do"|"gate"|"branch"|"emit", ...})
+static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
+{
+    SvSensorStep s;
+    s.id = reqString(j, path.c_str(), "id");
+    const std::string k = reqString(j, path.c_str(), "k");
+
+    if (k == "do")
+    {
+        s.k = SvSensorStepKind::DO;
+        s.action = reqString(j, path.c_str(), "do");
+        if (s.action.find('.') == std::string::npos)
+            fail(path, "'do' must be '<ns>.<act>'");
+        s.with = (j.contains("with") && j["with"].is_object()) ? j["with"]
+                                                              : Json_de::object();
+        s.timeout_s = optNumber(j, "timeout", 10);
+        if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
+        s.on_error = optString(j, "on_error", "end");
+        if (s.on_error != "continue" && s.on_error != "end")
+            fail(path, "unknown on_error '" + s.on_error + "'");
+    }
+    else if (k == "gate")
+    {
+        s.k = SvSensorStepKind::GATE;
+        s.event = reqString(j, path.c_str(), "event");
+        s.timeout_s = optNumber(j, "timeout", 0);
+        if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
+        s.on_timeout = optString(j, "on_timeout", "continue");
+        if (s.on_timeout != "continue" && s.on_timeout != "end")
+            fail(path, "unknown on_timeout '" + s.on_timeout + "'");
+        if (j.contains("when")) s.when = j["when"];   // P4A-02, copied as-is
+    }
+    else if (k == "branch")
+    {
+        s.k = SvSensorStepKind::BRANCH;
+        s.event = reqString(j, path.c_str(), "event");
+        s.timeout_s = optNumber(j, "timeout", 0);
+        if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
+        s.then_mission = reqString(j, path.c_str(), "then");
+        s.else_mission = optString(j, "else", "standby");
+    }
+    else if (k == "emit")
+    {
+        s.k = SvSensorStepKind::EMIT;
+        s.event = reqString(j, path.c_str(), "event");
+        if (j.contains("payload") && j["payload"].is_object())
+            s.payload = j["payload"];
+        s.payload_from = optString(j, "payload_from", "");
+    }
+    else
+        fail(path, "unknown step kind '" + k + "'");
+    return s;
+}
+
+
 static SvMission parseMission (const Json_de& j, const std::string& id)
 {
     const std::string path = "missions." + id;
@@ -203,9 +287,47 @@ static SvMission parseMission (const Json_de& j, const std::string& id)
         if (m.seg_start < 1 || m.seg_end < m.seg_start)
             fail(path + ".segment", "bad range");
     }
+    m.is_sensor = j.contains("sensor") && j["sensor"].is_boolean() &&
+                  j["sensor"].get<bool>();
     m.end_state = reqString(j, path.c_str(), "end_state");
-    if (m.end_state != "hold" && m.end_state != "rtl" && m.end_state != "land")
-        fail(path, "unknown end_state '" + m.end_state + "'");
+    if (m.is_sensor)
+    {
+        // S11: no flight contingencies in a sensor mission
+        if (m.hasSegment())
+            fail(path, "a sensor mission cannot have an FC segment");
+        if (j.contains("end_backstop"))
+            fail(path, "a sensor mission cannot have 'end_backstop'");
+        if (m.end_state != "hold" && m.end_state != "repeat")
+            fail(path, "unknown end_state '" + m.end_state +
+                       "' for a sensor mission");
+        m.repeat_min_s = optNumber(j, "repeat_min_s", 5);
+        if (m.end_state == "repeat" && m.repeat_min_s < 1)
+            fail(path, "'repeat_min_s' must be >= 1");
+        if (j.contains("claims") && j["claims"].is_array())
+            for (const Json_de& c : j["claims"])
+                if (c.is_string()) m.claims.push_back(c.get<std::string>());
+        if (j.contains("on_exit") && j["on_exit"].is_array())
+            for (const Json_de& x : j["on_exit"])
+            {
+                if (!x.is_object()) continue;
+                SvExitAction xa;
+                xa.action = reqString(x, (path + ".on_exit").c_str(), "do");
+                if (x.contains("with") && x["with"].is_object())
+                    xa.with = x["with"];
+                m.on_exit.push_back(xa);
+            }
+        if (!j.contains("steps") || !j["steps"].is_array())
+            fail(path, "missing array 'steps'");
+        int i = 0;
+        for (const Json_de& s : j["steps"])
+            m.steps.push_back(parseSensorStep(
+                s, path + ".steps[" + std::to_string(i++) + "]"));
+    }
+    else
+    {
+        if (m.end_state != "hold" && m.end_state != "rtl" && m.end_state != "land")
+            fail(path, "unknown end_state '" + m.end_state + "'");
+    }
     if (j.contains("end_backstop") && j["end_backstop"].is_object())
     {
         const Json_de& b = j["end_backstop"];
@@ -219,13 +341,65 @@ static SvMission parseMission (const Json_de& j, const std::string& id)
 }
 
 
+// SU-02 loader rules (task spec 1): step ids unique; payload_from names an
+// earlier gate/branch step or "trigger"; branch targets exist or "standby";
+// end_state "repeat" needs at least one gate or branch step
+static void validateSensorMission (const SvMission& m, const SvPackage& pkg)
+{
+    const std::string path = "missions." + m.id;
+    std::set<std::string> ids;
+    int gates = 0;
+    for (int i = 0; i < (int) m.steps.size(); ++i)
+    {
+        const SvSensorStep& s = m.steps[i];
+        const std::string sp = path + ".steps[" + std::to_string(i) + "]";
+        if (!ids.insert(s.id).second)
+            fail(sp, "duplicate step id '" + s.id + "'");
+        if (s.k == SvSensorStepKind::GATE || s.k == SvSensorStepKind::BRANCH)
+            ++gates;
+        if (s.k == SvSensorStepKind::BRANCH)
+        {
+            for (const std::string& t : {s.then_mission, s.else_mission})
+            {
+                if (t.empty() || t == "standby") continue;
+                if (pkg.missions.find(t) == pkg.missions.end())
+                    fail(sp, "branch target '" + t + "' is not a mission");
+            }
+        }
+        if (s.k == SvSensorStepKind::EMIT && !s.payload_from.empty() &&
+            s.payload_from != "trigger")
+        {
+            // must name an earlier gate or branch step of the same mission
+            bool ok = false;
+            for (int p = 0; p < i; ++p)
+            {
+                if (m.steps[p].id == s.payload_from &&
+                    (m.steps[p].k == SvSensorStepKind::GATE ||
+                     m.steps[p].k == SvSensorStepKind::BRANCH))
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok)
+                fail(sp, "payload_from '" + s.payload_from +
+                         "' is not an earlier gate/branch step");
+        }
+    }
+    if (m.end_state == "repeat" && gates == 0)
+        fail(path, "end_state 'repeat' needs a gate or branch step");
+}
+
+
 SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
 {
     if (!j.is_object()) fail("$", "package must be an object");
 
     const std::string schema = reqString(j, "$", "schema");
-    if (schema != "de.package/2")
-        fail("$.schema", "expected 'de.package/2', got '" + schema + "'");
+    // SU-02: 2.1 is the 2.0 format plus sensor missions
+    if (schema != "de.package/2" && schema != "de.package/2.1")
+        fail("$.schema", "expected 'de.package/2' or 'de.package/2.1', got '" +
+             schema + "'");
 
     SvPackage pkg;
     pkg.op   = reqString(j, "$", "op");
@@ -276,6 +450,8 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     for (const auto& kv : pkg.missions)
     {
         const SvMission& m = kv.second;
+        if (m.is_sensor)
+            validateSensorMission(m, pkg);
         if (!m.hasSegment()) continue;
         if (m.seg_end > fc_count)
             fail("missions." + m.id + ".segment", "end beyond fc_items");
@@ -286,6 +462,14 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
                 fail("missions", "segments of '" + m.id + "' and '" + kv2.first + "' overlap");
         }
     }
+
+    // SU-02: sensor claims are capability requirements too - a mission
+    // claiming "sdr" needs the namespace like a "requires" entry does
+    for (const auto& kv : pkg.missions)
+        for (const std::string& ns : kv.second.claims)
+            if (std::find(pkg.required_caps.begin(), pkg.required_caps.end(), ns)
+                == pkg.required_caps.end())
+                pkg.required_caps.push_back(ns);
 
     pkg.events   = (j.contains("events")   && j["events"].is_object())   ? j["events"]   : Json_de::object();
     pkg.handlers = (j.contains("handlers") && j["handlers"].is_object()) ? j["handlers"] : Json_de::object();

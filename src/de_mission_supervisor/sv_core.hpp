@@ -153,6 +153,8 @@ struct SvResyncDecision
     std::string reason;         // pause reason / fault text
     bool clear_stack = false;   // contingency/mismatch drops the stack
     bool guided_frame = false;  // restore the stacked pre-guided mission
+    bool nav_idle = false;      // SU-02: RUNNING with an idle nav lane
+                                // (sensor package, vehicle disarmed)
 };
 
 /// P2-11 decision table (pure, tested):
@@ -525,6 +527,10 @@ class CSupervisorCore
         std::string     m_fc_mode;
         bool            m_fc_armed  = false;
         bool            m_fc_flying = false;
+        // SU-02: a mode report (or a restore) told us the armed state -
+        // flight activations are refused while disarmed only once the
+        // state is actually known (a static unit never reports one)
+        bool            m_fc_state_known = false;
 
         // P2-10: pause bookkeeping - why we paused + the last FC current
         // seq at that moment (resume goes to svResumeTarget(pause_seq))

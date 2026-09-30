@@ -35,6 +35,7 @@
 #include "sv_package_file.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
+#include "sv_sensor_lane.hpp"
 #include "sv_action_bridge.hpp"
 #include "sv_action_dispatch.hpp"
 
@@ -133,6 +134,13 @@ class CSupervisor
         void execCommands (const std::vector<SvCommand>& cmds);
         void sendNavAction (const Json_de& ms);
         void dispatchActionRow (const SvCommand& c);
+        /// SU-02: a sensor-lane DISPATCH_ACTION (row_index<0) - the same
+        /// INVOKE/BRIDGE planning on a synthetic row carrying do+with
+        void dispatchSensorAction (const SvCommand& c);
+        /// the shared execute half of dispatchActionRow/SensorAction:
+        /// INVOKE -> 6543 + tracker, BRIDGE -> legacy action, else warn
+        void execDispatchPlan (const SvRow& row, const SvDispatchPlan& plan,
+                               const std::string& action_id);
         /// P3-03: the Phase-2 bridge half of dispatchActionRow
         void dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
                                    const std::string& action_id);
@@ -144,6 +152,18 @@ class CSupervisor
         void sendPlan (const std::string& target, const std::string& mission);
 
         // -------- helpers
+        /// SU-02: fresh lane bound to the loaded package (call sites hold
+        /// the lock; package() must already be set)
+        void bindSensorLane ();
+        /// SU-02: drop the lane entirely (package unload paths; the lock
+        /// is held) - a lane must be empty by then, slots point into the
+        /// package
+        void resetSensorLane ();
+        /// SU-02: terminal engine state -> sensor on_exit exactly once
+        /// (called at the end of every execCommands batch)
+        void sensorStopIfTerminal ();
+        /// SU-02: feed the run file's "sensor" object once per run
+        void restoreSensorLane (const Json_de& saved);
         void journalAppend (const std::string& line);
         /// P2-12: append the formatted line to the current journal file
         /// (<de_journal_dir>/<run_id>.log or <hash-prefix>.pre.log) and
@@ -186,6 +206,16 @@ class CSupervisor
         mutable std::recursive_mutex m_lock;
 
         CSupervisorCore  m_core;
+        // SU-02: the sensor lane (de.package/2.1) - up to 4 sensor
+        // missions next to the nav lane; its mission pointers index
+        // into m_core's package, so it is rebound on every load and
+        // reset on every unload
+        CSensorLane      m_sensor_lane;
+        bool             m_sensor_stopped = true;   // on_exit already ran
+        bool             m_sensor_restored = false; // run-file "sensor" fed
+        // SU-02: the loaded package has FC segments - a static package
+        // never produces a nav-adapter message (NAV_UNLOAD included)
+        bool             m_pkg_needs_fcb = true;
 
         std::string      m_package_file_path;   // config de_package_file
         // restores the previous package file when a new load fails

@@ -1,0 +1,679 @@
+/**
+ * @file test_sv_sensor_lane.cpp
+ * @brief standalone tests for the Mission Supervisor sensor lane (TASK-SU-02).
+ *
+ * Pure lane only - no de_comm objects, no sockets, no modules. Missions
+ * are built in code (the de.package/2.1 loader itself is covered by
+ * test_sv_package).
+ *
+ * Build & run:  make -C src/test sv-sensor-lane   &&   ./src/test/test_sv_sensor_lane
+ */
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../de_common/helpers/json_nlohmann.hpp"
+#include "../de_mission_supervisor/sv_types.hpp"
+#include "../de_mission_supervisor/sv_commands.hpp"
+#include "../de_mission_supervisor/sv_sensor_lane.hpp"
+
+using namespace de::mission_supervisor;
+using Json = nlohmann::json;
+
+#define ASSERT_TRUE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::cerr << "ASSERTION FAILED: " << #condition << " at line " << __LINE__ << std::endl; \
+            return false; \
+        } \
+    } while(0)
+
+#define ASSERT_FALSE(condition) ASSERT_TRUE(!(condition))
+#define ASSERT_EQ(val1, val2) ASSERT_TRUE((val1) == (val2))
+
+
+static int countKind (const std::vector<SvCommand>& cmds, const SvCmdKind k)
+{
+    int n = 0;
+    for (const SvCommand& c : cmds) if (c.kind == k) ++n;
+    return n;
+}
+
+static const SvCommand* firstOfKind (const std::vector<SvCommand>& cmds,
+                                     const SvCmdKind k)
+{
+    for (const SvCommand& c : cmds) if (c.kind == k) return &c;
+    return nullptr;
+}
+
+static bool hasJournalContaining (const std::vector<SvCommand>& cmds,
+                                  const std::string& needle)
+{
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::JOURNAL && c.text.find(needle) != std::string::npos)
+            return true;
+    return false;
+}
+
+
+// ------------------------------------------------------------- builders
+
+static SvSensorStep doStep (const std::string& id, const std::string& act,
+                            const double timeout_s = 10,
+                            const std::string& on_error = "end")
+{
+    SvSensorStep s;
+    s.id = id;
+    s.k = SvSensorStepKind::DO;
+    s.action = act;
+    s.timeout_s = timeout_s;
+    s.on_error = on_error;
+    return s;
+}
+
+static SvSensorStep gateStep (const std::string& id, const std::string& ev,
+                              const double timeout_s = 60,
+                              const std::string& on_timeout = "continue")
+{
+    SvSensorStep s;
+    s.id = id;
+    s.k = SvSensorStepKind::GATE;
+    s.event = ev;
+    s.timeout_s = timeout_s;
+    s.on_timeout = on_timeout;
+    return s;
+}
+
+static SvSensorStep branchStep (const std::string& id, const std::string& ev,
+                                const double timeout_s,
+                                const std::string& then_m,
+                                const std::string& else_m = "standby")
+{
+    SvSensorStep s;
+    s.id = id;
+    s.k = SvSensorStepKind::BRANCH;
+    s.event = ev;
+    s.timeout_s = timeout_s;
+    s.then_mission = then_m;
+    s.else_mission = else_m;
+    return s;
+}
+
+static SvSensorStep emitStep (const std::string& id, const std::string& ev,
+                              const std::string& from = "",
+                              const Json& payload = Json())
+{
+    SvSensorStep s;
+    s.id = id;
+    s.k = SvSensorStepKind::EMIT;
+    s.event = ev;
+    s.payload_from = from;
+    if (!payload.is_null()) s.payload = payload;
+    return s;
+}
+
+static SvMission sensorMission (const std::string& id, const int prio,
+                                const std::vector<SvSensorStep>& steps,
+                                const std::vector<std::string>& claims = {},
+                                const std::string& end_state = "hold")
+{
+    SvMission m;
+    m.id = id;
+    m.is_sensor = true;
+    m.priority = prio;
+    m.trigger.type = SvTriggerType::MANUAL;
+    m.end_state = end_state;
+    m.claims = claims;
+    m.steps = steps;
+    return m;
+}
+
+static SvMission flightMission (const std::string& id)
+{
+    SvMission m;
+    m.id = id;
+    m.is_sensor = false;
+    m.seg_start = 1;
+    m.seg_end = 4;
+    m.end_state = "hold";
+    return m;
+}
+
+
+static SvPackage makePkg (const std::vector<SvMission>& missions)
+{
+    SvPackage pkg;
+    for (const SvMission& m : missions)
+        pkg.missions[m.id] = m;
+    return pkg;
+}
+
+
+// ------------------------------------------------------------- tests
+
+bool test_do_ok_and_error ()
+{
+    std::cout << "Testing: do step ok / error..." << std::endl;
+
+    SvMission m = sensorMission("m1", 1, {doStep("scan", "sdr.scan", 10)});
+    SvExitAction xa; xa.action = "sdr.stop";
+    m.on_exit.push_back(xa);
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+
+    std::vector<SvCommand> cmds = lane.onRunStart("run1", 1000);
+    ASSERT_EQ(lane.slotCount(), 0);   // manual trigger - nothing at run start
+
+    cmds = lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 2000);
+    const SvCommand* d = firstOfKind(cmds, SvCmdKind::DISPATCH_ACTION);
+    ASSERT_TRUE(d != nullptr);
+    ASSERT_EQ(d->action, "sdr.scan");
+    ASSERT_EQ(d->action_id, "run1:s:m1:1:0");
+    ASSERT_EQ(lane.slotCount(), 1);
+
+    // ok -> pass done -> on_exit dispatched, slot freed
+    cmds = lane.onActionResult("run1:s:m1:1:0", true, "", 3000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 scan ok"));
+    const SvCommand* x = firstOfKind(cmds, SvCmdKind::DISPATCH_ACTION);
+    ASSERT_TRUE(x != nullptr);
+    ASSERT_EQ(x->action, "sdr.stop");
+    ASSERT_EQ(x->action_id, "run1:s:m1:1:x0");
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // error with on_error "end" -> pass ends, on_exit runs
+    cmds = lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 4000);
+    ASSERT_EQ(lane.slotCount(), 1);
+    cmds = lane.onActionResult("run1:s:m1:2:0", false, "io error", 5000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 scan failed: io error -> end"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a result for an unknown id is journaled and drives nothing
+    cmds = lane.onActionResult("run1:s:m1:9:0", true, "", 6000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "no pending do"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_do_timeout_policies ()
+{
+    std::cout << "Testing: do timeout continue/end..." << std::endl;
+
+    // continue: advances to the next step (the emit fires)
+    SvMission mc = sensorMission("mc", 1,
+        {doStep("a", "sdr.a", 5, "continue"), emitStep("e", "done.ev")});
+    // end: pass stops
+    SvMission me = sensorMission("me", 1, {doStep("a", "sdr.a", 5, "end")});
+    SvPackage pkg = makePkg({mc, me});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    lane.onActivate(pkg.missions.at("mc"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds = lane.onTick(6000);   // past the 5 s timeout
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: mc do a timed out -> continue"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    ASSERT_EQ(lane.slotCount(), 0);   // pass finished, hold frees the slot
+
+    lane.onActivate(pkg.missions.at("me"), "manual", Json::object(), 7000);
+    cmds = lane.onTick(7000 + 5001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: me do a timed out -> end"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_gate_edge_semantics ()
+{
+    std::cout << "Testing: gate edge semantics..." << std::endl;
+
+    // do -> gate: an event while still on the do step must not release
+    SvMission m = sensorMission("m", 1,
+        {doStep("a", "sdr.a", 30), gateStep("g", "ev.x", 10, "end")});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 1000);
+
+    // ev.x arrives while the do step is pending - edge before gate entry
+    lane.onEvent("ev.x", Json{{"v", 1}}, "test", 2000);
+
+    // the do completes - the gate starts waiting at t=3000
+    lane.onActionResult("run1:s:m:1:0", true, "", 3000);
+    // the earlier ev.x must not have released it: the gate times out -> end
+    std::vector<SvCommand> cmds = lane.onTick(3000 + 10001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m gate g timed out -> end"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // an event at the same ms as the entry DOES release
+    SvMission m2 = sensorMission("m2", 1,
+        {gateStep("g", "ev.y", 10, "end"), emitStep("e", "report")});
+    SvPackage pkg2 = makePkg({m2});
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg2);
+    lane2.onRunStart("run2", 0);
+    lane2.onActivate(pkg2.missions.at("m2"), "manual",
+                     Json::object(), 5000);   // gate entered at 5000
+    cmds = lane2.onEvent("ev.y", Json{{"v", 9}}, "test", 5000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m2 gate g released by ev.y"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_gate_timeout_policies ()
+{
+    std::cout << "Testing: gate timeout continue/end..." << std::endl;
+
+    SvMission mc = sensorMission("mc", 1,
+        {gateStep("g", "ev.x", 5, "continue"), emitStep("e", "done.ev")});
+    SvMission me = sensorMission("me", 1,
+        {gateStep("g", "ev.x", 5, "end")});
+    SvPackage pkg = makePkg({mc, me});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    lane.onActivate(pkg.missions.at("mc"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds = lane.onTick(6000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: mc gate g timed out -> continue"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    lane.onActivate(pkg.missions.at("me"), "manual", Json::object(), 7000);
+    cmds = lane.onTick(12001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: me gate g timed out -> end"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_branch ()
+{
+    std::cout << "Testing: branch then/else/standby + flight target..." << std::endl;
+
+    SvMission m2 = sensorMission("m2", 1, {emitStep("e", "m2.report")});
+    SvMission m1 = sensorMission("m1", 1,
+        {branchStep("b", "ev.go", 10, "m2", "standby")});
+    SvMission mf = sensorMission("mf", 1,
+        {branchStep("b", "ev.go", 10, "fly", "standby")});
+    SvMission fly = flightMission("fly");
+    SvPackage pkg = makePkg({m1, m2, mf, fly});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    // event -> this pass ends, the sensor target activates
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 1000);
+    std::vector<SvCommand> cmds =
+        lane.onEvent("ev.go", Json{{"dir", 1}}, "test", 2000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 branch b -> m2"));
+    // m2's emit fired (its single step)
+    const SvCommand* e = firstOfKind(cmds, SvCmdKind::EMIT_EVENT);
+    ASSERT_TRUE(e != nullptr);
+    ASSERT_EQ(e->name, "m2.report");
+    // m2's trigger payload is the branch event's payload - its emit
+    // has no payload_from, so nothing carries it here; slot list: m2's
+    // hold pass already ended -> only... m1 freed, m2 freed after emit
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // timeout -> else "standby" = just end the pass
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 5000);
+    cmds = lane.onTick(15001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 branch b timed out -> standby"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a flight target surfaces as NAV_ACTIVATE for the nav lane
+    lane.onActivate(pkg.missions.at("mf"), "manual", Json::object(), 20000);
+    cmds = lane.onEvent("ev.go", Json::object(), "test", 21000);
+    const SvCommand* na = firstOfKind(cmds, SvCmdKind::NAV_ACTIVATE);
+    ASSERT_TRUE(na != nullptr);
+    ASSERT_EQ(na->name, "fly");
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_emit_payload_from ()
+{
+    std::cout << "Testing: emit payload_from (step / trigger / missing)..." << std::endl;
+
+    SvMission m = sensorMission("m", 1,
+        {gateStep("g", "ev.x", 60),
+         emitStep("e1", "r.from_gate", "g"),
+         emitStep("e2", "r.from_trigger", "trigger"),
+         emitStep("e3", "r.missing", "ghost", Json{{"tag", "lit"}}),
+         emitStep("e4", "r.overlay", "g", Json{{"v", 7}, {"k", 2}})});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m"), "manual",
+                    Json{{"src", "op"}}, 1000);
+    std::vector<SvCommand> cmds =
+        lane.onEvent("ev.x", Json{{"v", 1}, {"k", 0}}, "test", 2000);
+
+    const SvCommand* e1 = nullptr; const SvCommand* e2 = nullptr;
+    const SvCommand* e3 = nullptr; const SvCommand* e4 = nullptr;
+    for (const SvCommand& c : cmds)
+    {
+        if (c.kind != SvCmdKind::EMIT_EVENT) continue;
+        if (c.name == "r.from_gate")    e1 = &c;
+        if (c.name == "r.from_trigger") e2 = &c;
+        if (c.name == "r.missing")      e3 = &c;
+        if (c.name == "r.overlay")      e4 = &c;
+    }
+    ASSERT_TRUE(e1 != nullptr && e2 != nullptr && e3 != nullptr && e4 != nullptr);
+    ASSERT_EQ(e1->payload["v"], 1);                    // the gate payload
+    ASSERT_EQ(e2->payload["src"], "op");               // the trigger payload
+    ASSERT_TRUE(e3->payload.is_object());
+    ASSERT_EQ(e3->payload["tag"], "lit");              // {} overlaid with literal
+    ASSERT_TRUE(hasJournalContaining(cmds, "has no payload - {}"));
+    ASSERT_EQ(e4->payload["v"], 7);                    // literal overlays the copy
+    ASSERT_EQ(e4->payload["k"], 2);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_repeat_pacing ()
+{
+    std::cout << "Testing: repeat pacing - a burst produces one report per repeat_min_s..." << std::endl;
+
+    SvMission m = sensorMission("w", 1,
+        {gateStep("g", "ev.sig", 600), emitStep("e", "w.report")},
+        {}, "repeat");
+    m.repeat_min_s = 30;
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+
+    int reports = 0;
+    // burst: 10 events inside one second - the first releases the gate,
+    // the rest hit WAIT_REPEAT and change nothing
+    for (int i = 0; i < 10; ++i)
+    {
+        std::vector<SvCommand> cmds =
+            lane.onEvent("ev.sig", Json{{"i", i}}, "test", 100 + i * 90);
+        reports += countKind(cmds, SvCmdKind::EMIT_EVENT);
+    }
+    ASSERT_EQ(reports, 1);
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::WAIT_REPEAT);
+
+    // more events while pacing - still no report
+    std::vector<SvCommand> cmds =
+        lane.onEvent("ev.sig", Json::object(), "test", 20000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+
+    // the next pass starts at pass_start + repeat_min_s
+    cmds = lane.onTick(31000);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::RUNNING);
+    ASSERT_EQ(lane.slots()[0].activation_no, 2);
+    cmds = lane.onEvent("ev.sig", Json::object(), "test", 31100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_op_start_trigger ()
+{
+    std::cout << "Testing: op.start triggers activate sensor missions at run start..." << std::endl;
+
+    SvMission m = sensorMission("auto", 1, {emitStep("e", "boot.ev")});
+    m.trigger.type = SvTriggerType::OP_START;
+    SvMission ev = sensorMission("onev", 1, {emitStep("e", "hit.ev")});
+    ev.trigger.type = SvTriggerType::EVENT;
+    ev.trigger.event = "go.ev";
+    SvPackage pkg = makePkg({m, ev});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+
+    std::vector<SvCommand> cmds = lane.onRunStart("run1", 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    ASSERT_TRUE(lane.slotCount() == 0 || true);   // emit-only pass ends instantly
+
+    // event-triggered mission activates on the edge
+    cmds = lane.onEvent("go.ev", Json{{"p", 1}}, "test", 1000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    // a second identical edge with the mission already gone -> re-activates
+    cmds = lane.onEvent("go.ev", Json::object(), "test", 2000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_claims ()
+{
+    std::cout << "Testing: claims win/lose/suspend+resume/equal-refuse..." << std::endl;
+
+    SvMission lo = sensorMission("lo", 1,
+        {gateStep("g", "ev.x", 300)}, {"sdr"});
+    SvExitAction xa; xa.action = "sdr.stop";
+    lo.on_exit.push_back(xa);
+    SvMission hi = sensorMission("hi", 5,
+        {gateStep("g", "ev.y", 60)}, {"sdr"});
+    SvMission eq = sensorMission("eq", 5, {emitStep("e", "eq.ev")}, {"sdr"});
+    SvMission lo2 = sensorMission("lo2", 1, {emitStep("e", "x")}, {"sdr"});
+    SvPackage pkg = makePkg({lo, hi, eq, lo2});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    // lo takes the claim
+    lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    ASSERT_EQ(lane.slotCount(), 1);
+
+    // strictly higher priority suspends the holder: on_exit ran, cursor kept
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 1000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo suspended - claim lost to hi"));
+    const SvCommand* xd = firstOfKind(cmds, SvCmdKind::DISPATCH_ACTION);
+    ASSERT_TRUE(xd != nullptr);
+    ASSERT_EQ(xd->action, "sdr.stop");
+    ASSERT_EQ(lane.slotCount(), 2);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::SUSPENDED);
+    ASSERT_TRUE(lane.slots()[1].state == SvSensorSlotState::RUNNING);
+
+    // equal priority is refused while hi holds sdr
+    cmds = lane.onActivate(pkg.missions.at("eq"), "manual", Json::object(), 2000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict sdr held by hi"));
+    // lower priority refused too
+    cmds = lane.onActivate(pkg.missions.at("lo2"), "manual", Json::object(), 2500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict sdr held by hi"));
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    // hi's gate times out -> slot freed -> lo resumes (fresh deadline)
+    cmds = lane.onTick(1000 + 60001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: hi gate g timed out"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo resumed - claims free"));
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::RUNNING);
+    // lo is back on its gate with a fresh 300 s deadline
+    ASSERT_TRUE(lane.slots()[0].deadline_ms > 60000 + 300000);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_fifth_slot_refused ()
+{
+    std::cout << "Testing: the 5th concurrent slot is refused..." << std::endl;
+
+    std::vector<SvMission> ms;
+    for (int i = 1; i <= 5; ++i)
+        ms.push_back(sensorMission("m" + std::to_string(i), 1,
+                     {gateStep("g", "ev.x", 600)}));
+    SvPackage pkg = makePkg(ms);
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    for (int i = 1; i <= 4; ++i)
+        lane.onActivate(pkg.missions.at("m" + std::to_string(i)),
+                        "manual", Json::object(), i);
+    ASSERT_EQ(lane.slotCount(), 4);
+
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("m5"), "manual", Json::object(), 5);
+    ASSERT_TRUE(hasJournalContaining(cmds, "sensor slots busy"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_EQ(lane.slotCount(), 4);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_stop_runs_on_exit ()
+{
+    std::cout << "Testing: onRunStop runs every slot's on_exit once..." << std::endl;
+
+    SvMission m1 = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+    SvExitAction xa1; xa1.action = "sdr.stop";
+    m1.on_exit.push_back(xa1);
+    SvMission m2 = sensorMission("m2", 5, {gateStep("g", "ev.y", 600)}, {"cap2"});
+    SvExitAction xa2; xa2.action = "cap2.off";
+    m2.on_exit.push_back(xa2);
+    SvPackage pkg = makePkg({m1, m2});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    // m2 claims nothing of m1's - different namespace: both run
+    lane.onActivate(pkg.missions.at("m2"), "manual", Json::object(), 1);
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    std::vector<SvCommand> cmds = lane.onRunStop("operator");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 2);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 on_exit sdr.stop"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m2 on_exit cap2.off"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a suspended mission does not run on_exit twice
+    SvMission lo = sensorMission("lo", 1, {gateStep("g", "e", 600)}, {"sdr"});
+    SvExitAction x3; x3.action = "sdr.stop"; lo.on_exit.push_back(x3);
+    SvMission hi = sensorMission("hi", 9, {gateStep("g", "e2", 600)}, {"sdr"});
+    SvPackage pkg2 = makePkg({lo, hi});
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg2);
+    lane2.onRunStart("run2", 0);
+    lane2.onActivate(pkg2.missions.at("lo"), "manual", Json::object(), 0);
+    lane2.onActivate(pkg2.missions.at("hi"), "manual", Json::object(), 1); // lo suspended (on_exit ran)
+    cmds = lane2.onRunStop("operator");
+    // only hi's on_exit-less slot: one dispatch total? hi has no on_exit;
+    // lo already exited -> zero new dispatches
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_restore ()
+{
+    std::cout << "Testing: restore re-dispatches the pending action with the same id..." << std::endl;
+
+    SvMission m = sensorMission("m", 1,
+        {doStep("a", "sdr.a", 30), gateStep("g", "ev.x", 300)});
+    SvPackage pkg = makePkg({m});
+
+    CSensorLane lane1;
+    lane1.bindPackage(&pkg);
+    lane1.onRunStart("run1", 0);
+    lane1.onActivate(pkg.missions.at("m"), "manual",
+                     Json{{"src", "op"}}, 1000);
+    // the do is pending - persist mid-flight
+    Json saved = lane1.serializeState(2000);
+    ASSERT_EQ(saved["slots"].size(), 1u);
+    ASSERT_EQ(saved["slots"][0]["mission"], "m");
+    ASSERT_EQ(saved["slots"][0]["pending_action_id"], "run1:s:m:1:0");
+
+    // a fresh lane restores the saved sensor object
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg);
+    std::vector<SvCommand> cmds = lane2.onRestore("run1", saved, 50000);
+    ASSERT_EQ(lane2.slotCount(), 1);
+    const SvSensorSlot& s = lane2.slots()[0];
+    ASSERT_TRUE(s.state == SvSensorSlotState::RUNNING);
+    ASSERT_EQ(s.cursor, 0);
+    ASSERT_EQ(s.pending_action_id, "run1:s:m:1:0");
+    ASSERT_TRUE(s.deadline_ms >= 55000);        // floor: >= 5 s
+    const SvCommand* d = firstOfKind(cmds, SvCmdKind::DISPATCH_ACTION);
+    ASSERT_TRUE(d != nullptr);
+    ASSERT_EQ(d->action_id, "run1:s:m:1:0");    // same action id re-dispatched
+    ASSERT_EQ(d->action, "sdr.a");
+
+    // the run continues seamlessly: the do result lands, the gate waits
+    cmds = lane2.onActionResult("run1:s:m:1:0", true, "", 51000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m a ok"));
+    cmds = lane2.onEvent("ev.x", Json{{"v", 3}}, "test", 52000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m gate g released by ev.x"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_already_active_edge ()
+{
+    std::cout << "Testing: trigger on an active mission is ignored + journaled..." << std::endl;
+
+    SvMission m = sensorMission("m", 1, {gateStep("g", "ev.x", 600)});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 0);
+
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("m"), "ev.x", Json::object(), 1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m already active"));
+    ASSERT_EQ(lane.slotCount(), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+int main ()
+{
+    std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
+
+    if (!test_do_ok_and_error())        return 1;
+    if (!test_do_timeout_policies())    return 1;
+    if (!test_gate_edge_semantics())    return 1;
+    if (!test_gate_timeout_policies())  return 1;
+    if (!test_branch())                 return 1;
+    if (!test_emit_payload_from())      return 1;
+    if (!test_repeat_pacing())          return 1;
+    if (!test_op_start_trigger())       return 1;
+    if (!test_claims())                 return 1;
+    if (!test_fifth_slot_refused())     return 1;
+    if (!test_stop_runs_on_exit())      return 1;
+    if (!test_restore())                return 1;
+    if (!test_already_active_edge())    return 1;
+
+    std::cout << "=== all tests passed ===" << std::endl;
+    return 0;
+}

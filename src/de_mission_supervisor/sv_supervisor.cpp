@@ -263,6 +263,7 @@ void CSupervisor::loadPackageFileAtBoot ()
                 m_core.setPagedUploads(true);
             }
             cmds = m_core.onPackageLoaded(pkg);
+            bindSensorLane();
         }
         journalAppend(std::string("boot: v2 package restored - READY (no FC upload)") +
                       (m_paged ? " [paged: no segment]" : ""));
@@ -283,6 +284,7 @@ void CSupervisor::loadPackageFileAtBoot ()
                                          "", nowMs());
             }
             execCommands(rc);
+            restoreSensorLane(saved_run);   // its on_exit runs on FAULT
         }
         else
         {
@@ -352,9 +354,19 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
     }
     pkg.hash = hash;
 
+    // SU-02: a package with FC segments needs the nav adapter; a
+    // sensor-only one never sends an FC command
+    const bool needs_fcb = pkg.hasFlightMissions();
+
     // vehicle-class check
     const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
-    const std::string cls = svVehicleClassName(vt);
+    std::string cls = svVehicleClassName(vt);
+    // SU-02: UNKNOWN maps to "static" only while no de_mavlink is
+    // registered - on a real drone it may simply not be up yet
+    if (cls.empty() && vt == 0 /*VEHICLE_TYPE_UNKNOWN*/ &&
+        !de::comm::CUavosModulesManager::getInstance()
+                .hasAliveModuleOfClass(MODULE_CLASS_FCB))
+        cls = "static";
     if (cls.empty())
     {
         errorToGcs("vehicle type not known yet, retry");
@@ -366,8 +378,9 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         return;
     }
 
-    // nav adapter support (de_mavlink e:"hello")
-    if (!m_nav_hello_seen)
+    // nav adapter support (de_mavlink e:"hello") - flight missions only;
+    // a sensor-only package loads without de_mavlink entirely
+    if (needs_fcb && !m_nav_hello_seen)
     {
         errorToGcs("de_mavlink does not support v2 packages (update de_mavlink)");
         return;
@@ -425,6 +438,24 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         }
         journalAppend("sv_force_paged - paged load of mission " + start_m->id);
         sendSegmentLoad(pkg, *start_m, pkg_text, hash);
+        return;
+    }
+
+    // SU-02: no FC segments - never contact the nav adapter: READY
+    // without a load result, without de_mavlink
+    if (!needs_fcb)
+    {
+        std::vector<SvCommand> cmds;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_core.onPackageLoaded(pkg);
+            m_package_file_guard.commit();
+            bindSensorLane();
+        }
+        // engine switched to v2: v1 event/servo commands can never fire
+        de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
+        journalAppend("package READY - engine v2 (static: no FC upload)");
+        execCommands(cmds);
         return;
     }
 
@@ -550,9 +581,22 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             }
         }
         // D7: the supervisor never arms; it refuses to start unarmed.
+        // SU-02: the arming gate and the FC read-back apply to flight
+        // missions only - a sensor-only run has no FC at all, and an
+        // explicit sensor first mission arms nothing either (a later
+        // flight trigger re-checks armed in the core)
+        bool needs_fcb = false;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            if (!m_last_armed)
+            const SvPackage& pkg = m_core.package();
+            needs_fcb = pkg.hasFlightMissions();
+            if (needs_fcb && !first_mission.empty())
+            {
+                const auto it = pkg.missions.find(first_mission);
+                if (it != pkg.missions.end() && it->second.is_sensor)
+                    needs_fcb = false;
+            }
+            if (needs_fcb && !m_last_armed)
             {
                 errorToGcs("arm the vehicle first");
                 return;
@@ -562,6 +606,11 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                 errorToGcs("start already in progress (checking the FC mission)");
                 return;
             }
+        }
+        if (!needs_fcb)
+        {
+            startRunNow(sender, first_mission);
+            return;
         }
         // the FC must still hold the package: read it back first. Paged
         // with no known segment (boot restore) - the first activation
@@ -617,13 +666,31 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             errorToGcs("activate needs 'mission'");
             return;
         }
+        const std::string act_mid = cmd["mission"].get<std::string>();
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (m_resync.active)
         {
             errorToGcs("activate rejected: run re-sync in progress");
             return;
         }
-        cmds = m_core.onActivateMission(cmd["mission"].get<std::string>(), now);
+        // SU-02: a sensor activate bypasses the nav engine gate - the
+        // lane keeps running through a navigation pause
+        bool routed = false;
+        if (m_core.hasPackage() &&
+            (m_core.engineState() == SvEngineState::RUNNING ||
+             m_core.engineState() == SvEngineState::PAUSED))
+        {
+            const auto it = m_core.package().missions.find(act_mid);
+            if (it != m_core.package().missions.end() && it->second.is_sensor)
+            {
+                cmds = m_sensor_lane.onActivate(it->second, "manual",
+                                                Json_de::object(), now);
+                if (!cmds.empty()) m_persist_dirty = true;
+                routed = true;
+            }
+        }
+        if (!routed)
+            cmds = m_core.onActivateMission(act_mid, now);
     }
     else if (a == "fire")
     {
@@ -653,6 +720,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             cmds = m_core.onPackageUnloaded();
+            resetSensorLane();
         }
         // don't drop the persisted package if the unload was rejected -
         // a RUNNING engine still owns it and expects it back after reboot.
@@ -725,12 +793,26 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
             errorToGcs("start rejected: engine is " + std::string(svEngineStateName(st)));
             return;
         }
-        if (!m_last_armed)
+        if (m_core.package().hasFlightMissions() && !m_last_armed)
         {
             errorToGcs("arm the vehicle first");
             return;
         }
         cmds = m_core.onStart(makeRunId(), nowMs(), mission);
+        // SU-02: wake the sensor lane on the new run - it activates its
+        // op.start missions; an explicit sensor first-mission surfaces
+        // as a SENSOR_ACTIVATE command in the same batch
+        if (m_core.engineState() == SvEngineState::RUNNING)
+        {
+            m_sensor_stopped = false;
+            std::vector<SvCommand> sc =
+                m_sensor_lane.onRunStart(m_core.runId(), nowMs());
+            if (!sc.empty())
+            {
+                cmds.insert(cmds.end(), sc.begin(), sc.end());
+                m_persist_dirty = true;
+            }
+        }
     }
     execCommands(cmds);
 }
@@ -757,6 +839,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
             else
             {
                 cmds = m_core.onPackageUnloaded();
+                resetSensorLane();
                 m_resync.active = false;
                 unloaded = true;
             }
@@ -898,6 +981,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     cmds = m_core.onPackageLoaded(pkg);
                     m_package_file_guard.commit();
+                    bindSensorLane();
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -1183,6 +1267,18 @@ void CSupervisor::onCapabilityResult (const std::string& module_id,
         if (!ok)
             errorToGcs("action " + (label.empty() ? id : label) +
                        " failed: " + err, NOTIFICATION_TYPE_WARNING);
+        // SU-02: ":s:" ids belong to a sensor-lane do step - feed the
+        // lane so the waiting step advances or ends on its policy
+        if (id.find(":s:") != std::string::npos)
+        {
+            std::vector<SvCommand> sc;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                sc = m_sensor_lane.onActionResult(id, ok, err, nowMs());
+                if (!sc.empty()) m_persist_dirty = true;
+            }
+            execCommands(sc);
+        }
     }
     else if (duplicate)
     {
@@ -1262,6 +1358,17 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onEvent(name, payload, src, nowMs());
+        // SU-02: the same edge feeds the sensor lane - event-triggered
+        // missions activate, waiting gates/branches release
+        {
+            std::vector<SvCommand> sc =
+                m_sensor_lane.onEvent(name, payload, src, nowMs());
+            if (!sc.empty())
+            {
+                cmds.insert(cmds.end(), sc.begin(), sc.end());
+                m_persist_dirty = true;
+            }
+        }
     }
     execCommands(cmds);
 }
@@ -1361,6 +1468,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onPackageUnloaded();
+        resetSensorLane();
         m_resync.active = false;    // P2-11
     }
     deletePackageFile();
@@ -1384,11 +1492,23 @@ void CSupervisor::onTick ()
     bool status_now = false;
     std::string journal_target;
     int64_t journal_from = 0;
+    Json_de resync_saved;                       // SU-02: restore the lane on abort
     // P3-03: {id, module_id, invoke_ms} needing a same-id resend this tick
     std::vector<std::tuple<std::string, std::string, Json_de>> invoke_resends;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onTick(now);
+        // SU-02: the sensor lane ticks with the engine - step deadlines,
+        // repeat pacing, suspended-slot rechecks. Runs in PAUSED too:
+        // a nav pause never touches the sensor lane
+        {
+            std::vector<SvCommand> sc = m_sensor_lane.onTick(now);
+            if (!sc.empty())
+            {
+                cmds.insert(cmds.end(), sc.begin(), sc.end());
+                m_persist_dirty = true;
+            }
+        }
         if (m_load_pending.active && now > m_load_pending.deadline_ms)
         {
             m_load_pending.active = false;
@@ -1441,6 +1561,7 @@ void CSupervisor::onTick ()
                     m_resync.flying, m_resync.cur_seq, why, now);
                 cmds.insert(cmds.end(), rc.begin(), rc.end());
             }
+            resync_saved = m_resync.saved;
             m_resync.active = false;
         }
 
@@ -1469,6 +1590,15 @@ void CSupervisor::onTick ()
                 while (m_timed_out_ids.size() > 256)
                     m_timed_out_ids.erase(m_timed_out_ids.begin());
                 cmds.push_back(SvCommand::journal("ACTION_TIMEOUT " + id));
+                // SU-02: a sensor do's invoke timed out - the step's
+                // on_error policy runs now, not at its own deadline
+                if (id.find(":s:") != std::string::npos)
+                {
+                    std::vector<SvCommand> sc =
+                        m_sensor_lane.onActionResult(id, false,
+                                                     "invoke timed out", now);
+                    cmds.insert(cmds.end(), sc.begin(), sc.end());
+                }
             }
         }
 
@@ -1528,6 +1658,7 @@ void CSupervisor::onTick ()
         errorToGcs("FC mission load timed out - package not loaded");
     }
     execCommands(cmds);
+    if (resync_saved.is_object()) restoreSensorLane(resync_saved);
 
     // P3-03: resend timed-out invokes verbatim (same id - the module
     // dedupes a duplicate delivery); a dead owner just drops out, the
@@ -1630,13 +1761,19 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
 
             case SvCmdKind::NAV_UNLOAD:
             {
-                std::lock_guard<std::recursive_mutex> lock(m_lock);
-                m_paged = false;
-                m_loaded = SvLoadedSegment();
-                m_upload_pending.active = false;
-                m_core.setPagedUploads(false);
+                bool needs_fcb = true;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    m_paged = false;
+                    m_loaded = SvLoadedSegment();
+                    m_upload_pending.active = false;
+                    m_core.setPagedUploads(false);
+                    needs_fcb = m_pkg_needs_fcb;
+                }
+                // SU-02: a static package has no nav adapter to unload
+                if (needs_fcb)
+                    sendNavAction({{"a", "unload"}, {"id", c.nav_id}});
             }
-            sendNavAction({{"a", "unload"}, {"id", c.nav_id}});
             break;
 
             case SvCmdKind::NAV_UPLOAD_START:
@@ -1683,8 +1820,53 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 break;
 
             case SvCmdKind::DISPATCH_ACTION:
-                dispatchActionRow(c);
+                // SU-02: row_index<0 marks a sensor do/on_exit - the
+                // action name rides in c.action, no manifest row
+                if (c.row_index < 0)
+                    dispatchSensorAction(c);
+                else
+                    dispatchActionRow(c);
                 break;
+
+            case SvCmdKind::SENSOR_ACTIVATE:
+            {
+                // SU-02: a sensor mission activation (op.start pick,
+                // nav branch, operator activate) routes to the lane
+                std::vector<SvCommand> sc;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    if (m_core.hasPackage())
+                    {
+                        const auto it = m_core.package().missions.find(c.name);
+                        if (it != m_core.package().missions.end() &&
+                            it->second.is_sensor)
+                        {
+                            m_sensor_stopped = false;
+                            sc = m_sensor_lane.onActivate(it->second,
+                                c.text,
+                                c.payload.is_object() ? c.payload
+                                                      : Json_de::object(),
+                                nowMs());
+                            if (!sc.empty()) m_persist_dirty = true;
+                        }
+                    }
+                }
+                execCommands(sc);
+            }
+            break;
+
+            case SvCmdKind::NAV_ACTIVATE:
+            {
+                // SU-02: a sensor branch into a flight mission - the nav
+                // core applies the usual trigger rules (priority, armed)
+                std::vector<SvCommand> nc;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    nc = m_core.onActivateMission(c.name, nowMs());
+                }
+                execCommands(nc);
+            }
+            break;
 
             case SvCmdKind::EMIT_EVENT:
                 emitEvent(c);
@@ -1715,6 +1897,10 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 break;
         }
     }
+
+    // SU-02: a batch may have left the engine terminal (stop, fault,
+    // completed, unload) - the sensor lane runs its on_exit once
+    sensorStopIfTerminal();
 }
 
 
@@ -1753,18 +1939,40 @@ void CSupervisor::dispatchActionRow (const SvCommand& c)
     // the action is unavailable - journal, warn the GCS, mission continues
     const SvDispatchPlan plan = svPlanActionDispatch(*row, c.action_id,
                                                      SvCapRegistryView());
+    execDispatchPlan(*row, plan, c.action_id);
+}
 
+
+void CSupervisor::dispatchSensorAction (const SvCommand& c)
+{
+    // SU-02: a sensor do/on_exit has no manifest row - a synthetic row
+    // carries do/with into the same INVOKE/BRIDGE planning (P3-03)
+    SvRow row;
+    row.kind = "action";
+    row.step = "sensor";
+    row.extra = {{"do", c.action},
+                 {"with", c.with.is_object() ? c.with : Json_de::object()}};
+
+    const SvDispatchPlan plan = svPlanActionDispatch(row, c.action_id,
+                                                     SvCapRegistryView());
+    execDispatchPlan(row, plan, c.action_id);
+}
+
+
+void CSupervisor::execDispatchPlan (const SvRow& row, const SvDispatchPlan& plan,
+                                    const std::string& action_id)
+{
     if (plan.kind == SvDispatchPlanKind::INVOKE)
     {
         // track BEFORE the send - a result can never arrive "unknown" for
         // an invoke this process sent
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            m_invokes.add(c.action_id, plan.module_id,
-                          row->extraString("do"), plan.invoke_ms,
+            m_invokes.add(action_id, plan.module_id,
+                          row.extraString("do"), plan.invoke_ms,
                           plan.timeout_s, nowMs());
         }
-        journalAppend("ACTION " + c.action_id + " " + row->extraString("do") +
+        journalAppend("ACTION " + action_id + " " + row.extraString("do") +
                       " -> invoke on " + plan.module_id);
         if (!de::comm::CUavosModulesManager::getInstance()
                 .sendIntermoduleToModule(plan.module_id,
@@ -1772,28 +1980,61 @@ void CSupervisor::dispatchActionRow (const SvCommand& c)
         {
             {
                 std::lock_guard<std::recursive_mutex> lock(m_lock);
-                m_invokes.onResult(c.action_id);   // drop the pending entry
+                m_invokes.onResult(action_id);   // drop the pending entry
             }
-            journalAppend("ACTION " + c.action_id + " failed: module " +
+            journalAppend("ACTION " + action_id + " failed: module " +
                           plan.module_id + " gone");
-            errorToGcs("action " + row->extraString("do") + ": module " +
+            errorToGcs("action " + row.extraString("do") + ": module " +
                        plan.module_id + " gone", NOTIFICATION_TYPE_WARNING);
+            // SU-02: a sensor do fails fast - no waiting out the deadline
+            if (action_id.find(":s:") != std::string::npos)
+            {
+                std::vector<SvCommand> sc;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    sc = m_sensor_lane.onActionResult(action_id, false,
+                            "module " + plan.module_id + " gone", nowMs());
+                }
+                execCommands(sc);
+            }
         }
         return;
     }
 
     if (plan.kind == SvDispatchPlanKind::BRIDGE)
     {
-        journalAppend("ACTION " + c.action_id + " via legacy bridge");
-        dispatchLegacyAction(*row, plan.bridge, c.action_id);
+        journalAppend("ACTION " + action_id + " via legacy bridge");
+        dispatchLegacyAction(row, plan.bridge, action_id);
+        // SU-02: the legacy bridge is fire-and-forget - a waiting sensor
+        // do completes on dispatch, not on its step deadline
+        if (action_id.find(":s:") != std::string::npos)
+        {
+            std::vector<SvCommand> sc;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                sc = m_sensor_lane.onActionResult(action_id, true, "", nowMs());
+            }
+            execCommands(sc);
+        }
         return;
     }
 
     // UNAVAILABLE
-    journalAppend("action " + row->extraString("do") + " unavailable: " +
+    journalAppend("action " + row.extraString("do") + " unavailable: " +
                   plan.note);
-    errorToGcs("action " + row->extraString("do") + " unavailable: " +
+    errorToGcs("action " + row.extraString("do") + " unavailable: " +
                plan.note, NOTIFICATION_TYPE_WARNING);
+    if (action_id.find(":s:") != std::string::npos)
+    {
+        std::vector<SvCommand> sc;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            sc = m_sensor_lane.onActionResult(action_id, false,
+                                              "unavailable: " + plan.note,
+                                              nowMs());
+        }
+        execCommands(sc);
+    }
 }
 
 
@@ -1825,12 +2066,19 @@ void CSupervisor::dispatchLegacyAction (const SvRow& row, const SvActionDispatch
 
 void CSupervisor::emitEvent (const SvCommand& c)
 {
-    // 1. local: feed the emit back into the core so a mission can trigger
-    //    on its own emit
+    // 1. local: feed the emit back into both lanes so a mission can
+    //    trigger on it (a sensor emit may release a sensor gate too)
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         cmds = m_core.onEvent(c.name, c.payload, "self", nowMs());
+        std::vector<SvCommand> sc =
+            m_sensor_lane.onEvent(c.name, c.payload, "self", nowMs());
+        if (!sc.empty())
+        {
+            cmds.insert(cmds.end(), sc.begin(), sc.end());
+            m_persist_dirty = true;
+        }
     }
     execCommands(cmds);
 
@@ -1883,6 +2131,10 @@ void CSupervisor::sendStatus ()
         j["mst"] = svMissionStateName(m_core.missionState());
         j["step"] = m_core.currentStep();
         j["seq"] = m_core.currentSeq();
+        // SU-02: sensor-lane slots for the GCS - absent on a flight-only
+        // package so old clients see an unchanged payload
+        if (m_core.hasPackage() && pkg.hasSensorMissions())
+            j["sensors"] = m_sensor_lane.statusSensors(nowMs());
         Json_de stack = Json_de::array();
         for (const SvFrame& f : m_core.stack())
             stack.push_back({{"mis", f.mission}, {"seq", f.resume_seq}});
@@ -2233,6 +2485,29 @@ bool CSupervisor::readRunFile (const std::string& pkg_hash, Json_de& saved,
 
 void CSupervisor::bootResync (const Json_de& saved)
 {
+    // SU-02: no FC segments - restore without the de_mavlink hello; the
+    // nav lane comes back idle and the sensor lane restores its slots
+    // straight away
+    bool is_static = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        is_static = m_core.hasPackage() &&
+                    !m_core.package().hasFlightMissions();
+    }
+    if (is_static)
+    {
+        std::vector<SvCommand> cmds;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_core.onRestoreRun(saved, "", false, false, -1,
+                                       "", nowMs());
+        }
+        journalAppend("run " + saved.value("run", "") +
+                      " restored without FC contact (static package)");
+        execCommands(cmds);
+        restoreSensorLane(saved);
+        return;
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         m_resync = decltype(m_resync){};
@@ -2285,6 +2560,7 @@ void CSupervisor::resyncOnHello ()
 void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
 {
     std::vector<SvCommand> cmds;
+    Json_de saved;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_resync.active || m_resync.stage != 2) return;
@@ -2309,16 +2585,19 @@ void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
                                        m_resync.armed, m_resync.flying,
                                        m_resync.cur_seq,
                                        "resync:fc_mission_mismatch", nowMs());
+            saved = m_resync.saved;
             m_resync.active = false;
         }
     }
     execCommands(cmds);
+    if (!ok) restoreSensorLane(saved);
 }
 
 
 void CSupervisor::resyncMaybeDecide ()
 {
     std::vector<SvCommand> cmds;
+    Json_de saved;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_resync.active || m_resync.stage != 3) return;
@@ -2329,9 +2608,11 @@ void CSupervisor::resyncMaybeDecide ()
         cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
                                    m_resync.armed, m_resync.flying,
                                    m_resync.cur_seq, "", nowMs());
+        saved = m_resync.saved;
         m_resync.active = false;
     }
     execCommands(cmds);
+    if (!saved.is_null()) restoreSensorLane(saved);
 }
 
 
@@ -2373,6 +2654,12 @@ void CSupervisor::persistRunFileNow ()
         const SvLoadedSegment* pg =
             (m_paged && m_loaded.valid) ? &m_loaded : nullptr;
         j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr));
+        // SU-02: the "sensor" object persists the lane's slots - restored
+        // next boot without any FC contact (deadline >= 5 s, pending do
+        // re-dispatched with the same action id)
+        if (m_core.hasPackage() &&
+            m_core.package().hasSensorMissions())
+            j["sensor"] = m_sensor_lane.serializeState(nowMs());
     }
     if (!svAtomicWriteFile(m_run_file_path, j.dump()))
     {
@@ -2417,6 +2704,74 @@ void CSupervisor::finalizeRunFile ()
     if (ec)
         PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
                           << ": " << ec.message();
+}
+
+
+// ---------------------------------------------------------- SU-02 lane
+
+void CSupervisor::bindSensorLane ()
+{
+    // caller holds the lock; m_core's package must already be set - the
+    // lane's slot mission pointers index into it for the package's life
+    m_sensor_lane = CSensorLane();
+    m_sensor_lane.bindPackage(&m_core.package());
+    m_pkg_needs_fcb = m_core.package().hasFlightMissions();
+    m_sensor_stopped = true;
+    m_sensor_restored = false;
+}
+
+
+void CSupervisor::resetSensorLane ()
+{
+    // caller holds the lock; the package just went away and the lane's
+    // mission pointers index into it - drop everything, unbound
+    m_sensor_lane = CSensorLane();
+    m_sensor_stopped = true;
+    m_sensor_restored = false;
+    m_pkg_needs_fcb = true;
+}
+
+
+void CSupervisor::sensorStopIfTerminal ()
+{
+    std::vector<SvCommand> sc;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_sensor_stopped) return;
+        const SvEngineState st = m_core.engineState();
+        if (st != SvEngineState::STOPPED && st != SvEngineState::COMPLETED &&
+            st != SvEngineState::FAULT && st != SvEngineState::NO_PACKAGE)
+            return;
+        m_sensor_stopped = true;
+        const char* why = st == SvEngineState::FAULT ? "fault"
+                        : st == SvEngineState::STOPPED ? "operator stop"
+                                                     : "end";
+        sc = m_sensor_lane.onRunStop(why);
+        if (!sc.empty()) m_persist_dirty = true;
+    }
+    execCommands(sc);   // recursion is safe: the flag is already set
+}
+
+
+void CSupervisor::restoreSensorLane (const Json_de& saved)
+{
+    std::vector<SvCommand> sc;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_sensor_restored) return;
+        m_sensor_restored = true;
+        const Json_de sensor = saved.value("sensor", Json_de());
+        const std::string run_id = saved.value("run", "");
+        // SU-02: slots come back RUNNING at their cursor; a pending do
+        // re-dispatches with its saved action id (the module dedupes)
+        sc = m_sensor_lane.onRestore(run_id, sensor, nowMs());
+        if (!sc.empty())
+        {
+            m_sensor_stopped = false;   // a live run restored its lane
+            m_persist_dirty = true;
+        }
+    }
+    execCommands(sc);
 }
 
 

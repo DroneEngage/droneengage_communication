@@ -138,6 +138,47 @@ struct SvRow
     }
 };
 
+// ------------------------------------------------------------------ SU-02
+// sensor missions (de.package/2.1): a mission with no nav/set steps runs in
+// the sensor lane - up to SV_SENSOR_SLOTS concurrently, never an FC command
+
+/// max concurrently active sensor missions (README S3)
+constexpr int SV_SENSOR_SLOTS = 4;
+
+enum class SvSensorStepKind
+{
+    DO,         // {do:"ns.act", with, timeout, on_error} - capability invoke
+    GATE,       // {event, timeout, on_timeout} - edge-triggered wait (S8)
+    BRANCH,     // {event, timeout, then, else} - edge-triggered fork
+    EMIT        // {event, payload?, payload_from?} - report (S9)
+};
+
+// one sensor-mission step (compiler writes "k":"do"|"gate"|"branch"|"emit")
+struct SvSensorStep
+{
+    std::string id;
+    SvSensorStepKind k = SvSensorStepKind::EMIT;
+
+    std::string action;             // DO: "<ns>.<act>"
+    Json_de     with;               // DO params
+    double      timeout_s = 10;     // DO/GATE/BRANCH (S11: always bounded)
+    std::string on_error;           // DO: "continue" | "end" (default "end")
+    std::string on_timeout;         // GATE: "continue" | "end" (default "continue")
+    std::string event;              // GATE/BRANCH awaited event; EMIT event name
+    std::string then_mission;       // BRANCH targets ("standby" = end pass)
+    std::string else_mission;
+    Json_de     payload;            // EMIT literal payload (overrides from)
+    std::string payload_from;       // EMIT: "<step id>" | "trigger" (S9)
+    Json_de     when;               // GATE optional condition (P4A-02, copied as-is)
+};
+
+// one mission on_exit action (S7): best-effort {do, with} on mission end
+struct SvExitAction
+{
+    std::string action;             // "<ns>.<act>"
+    Json_de     with;
+};
+
 // one library mission laid out on the FC
 struct SvMission
 {
@@ -148,9 +189,16 @@ struct SvMission
     // (upload-on-activate, P2-08)
     int seg_start = -1;
     int seg_end = -1;
-    std::string end_state;          // "hold" | "rtl" | "land"
+    std::string end_state;          // "hold" | "rtl" | "land" ; + "repeat" (sensor, S10)
     int backstop_timeout = 300;     // seconds
     std::string backstop_then = "rtl";
+
+    // SU-02 sensor mission fields (sensor:true in the package)
+    bool        is_sensor = false;
+    std::vector<SvSensorStep> steps;
+    std::vector<std::string>  claims;       // capability namespaces held while active (S5)
+    std::vector<SvExitAction> on_exit;      // best-effort exit actions (S7)
+    double      repeat_min_s = 5;           // S10: min seconds between pass starts
 
     inline bool hasSegment() const { return seg_start >= 1; }
 };
@@ -231,6 +279,11 @@ struct SvPackage
 
     // manifest row by vector index (nullptr out of range)
     const SvRow* rowAt (const int index) const;
+
+    // SU-02: at least one sensor mission -> the run needs the sensor lane
+    bool hasSensorMissions () const;
+    // SU-02: at least one mission with an FC segment / non-sensor mission
+    bool hasFlightMissions () const;
 
     private:
         // seq -> row indices (seq rows only)

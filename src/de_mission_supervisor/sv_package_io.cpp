@@ -13,6 +13,7 @@ constexpr int SV_VEHICLE_TYPE_PLANE = 3;
 constexpr int SV_VEHICLE_TYPE_ROVER = 4;
 constexpr int SV_VEHICLE_TYPE_HELI  = 5;
 constexpr int SV_VEHICLE_TYPE_BOAT  = 6;
+constexpr int SV_VEHICLE_TYPE_GIMBAL = 15;   // SU-02: a fixed payload unit
 
 std::string de::mission_supervisor::svSha256Hex (const std::string& bytes)
 {
@@ -70,6 +71,10 @@ std::string de::mission_supervisor::svVehicleClassName (const int andruav_vehicl
         case SV_VEHICLE_TYPE_ROVER:
         case SV_VEHICLE_TYPE_BOAT:
             return "rover";
+        // SU-02: gimbal units are static - UNKNOWN maps to "static" in
+        // the caller (only when no de_mavlink is registered)
+        case SV_VEHICLE_TYPE_GIMBAL:
+            return "static";
         default:
             return std::string();
     }

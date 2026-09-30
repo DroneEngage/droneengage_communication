@@ -294,6 +294,160 @@ bool test_intermodule_only_types ()
 }
 
 
+// SU-02: de.package/2.1 - a static SDR-mast package (no fc_items, sensor steps)
+static const char* TEST_PKG_SENSOR = R"json(
+{
+  "schema": "de.package/2.1", "op": "rf_watch", "role": "sdr_mast",
+  "vehicle": {"type": "static"}, "requires": ["sdr"],
+  "fc_items": [],
+  "missions": {
+    "watch_rf": {
+      "trigger": {"type": "op.start"}, "priority": 0, "sensor": true,
+      "end_state": "repeat", "repeat_min_s": 30,
+      "claims": ["sdr"],
+      "on_exit": [{"do": "sdr.stop"}],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f_start": 868000000, "f_end": 870000000},
+         "timeout": 10, "on_error": "end"},
+        {"id": "listen", "k": "gate", "event": "sdr.signal",
+         "timeout": 600, "on_timeout": "end"},
+        {"id": "route",  "k": "branch", "event": "sdr.confirm",
+         "timeout": 30, "then": "report", "else": "standby"},
+        {"id": "report", "k": "emit", "event": "phone.signal",
+         "payload_from": "listen"}
+      ]
+    },
+    "report": {
+      "trigger": {"type": "manual"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "tell", "k": "emit", "event": "watch.report",
+         "payload_from": "trigger"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static bool sensorPkgParseFails (const std::string& mutate_what)
+{
+    // helper: mutate the sensor package and expect the loader to throw
+    try
+    {
+        Json j = Json::parse(TEST_PKG_SENSOR);
+        if (mutate_what == "dup_step_id")
+            j["missions"]["watch_rf"]["steps"][1]["id"] = "scan";
+        else if (mutate_what == "payload_from_later")
+            j["missions"]["watch_rf"]["steps"][0] =
+                {{"id", "e0"}, {"k", "emit"}, {"event", "x"},
+                 {"payload_from", "listen"}};
+        else if (mutate_what == "payload_from_nonstep")
+            j["missions"]["watch_rf"]["steps"][3]["payload_from"] = "scan";
+        else if (mutate_what == "branch_unknown")
+            j["missions"]["watch_rf"]["steps"][2]["then"] = "ghost";
+        else if (mutate_what == "repeat_no_gate")
+        {
+            j["missions"]["report"]["end_state"] = "repeat";
+            j["missions"]["report"]["repeat_min_s"] = 5;
+        }
+        else if (mutate_what == "sensor_segment")
+            j["missions"]["watch_rf"]["segment"] = {{"start", 1}, {"end", 1}};
+        else if (mutate_what == "sensor_backstop")
+            j["missions"]["watch_rf"]["end_backstop"] = {{"timeout", 30}, {"then", "rtl"}};
+        else if (mutate_what == "sensor_end_rtl")
+            j["missions"]["watch_rf"]["end_state"] = "rtl";
+        else if (mutate_what == "flight_end_repeat")
+        {
+            Json f = Json::parse(TEST_PKG);
+            f["missions"]["m"]["end_state"] = "repeat";
+            svPackageFromJson(f);
+            return false;    // did not throw
+        }
+        else if (mutate_what == "bad_schema")
+            j["schema"] = "de.package/3";
+        else if (mutate_what == "bad_step_kind")
+            j["missions"]["watch_rf"]["steps"][0]["k"] = "nav";
+        else
+            return false;
+        svPackageFromJson(j);
+        return false;        // did not throw
+    }
+    catch (const std::invalid_argument&)
+    {
+        return true;
+    }
+}
+
+
+bool test_sensor_package ()
+{
+    std::cout << "Testing: de.package/2.1 sensor missions load..." << std::endl;
+
+    SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_SENSOR));
+    ASSERT_EQ(pkg.op, "rf_watch");
+    ASSERT_EQ(pkg.vehicle_type, "static");
+    ASSERT_EQ(pkg.fc_items.size(), 0u);
+    ASSERT_EQ(pkg.missions.size(), 2u);
+    ASSERT_TRUE(pkg.hasSensorMissions());
+    ASSERT_FALSE(pkg.hasFlightMissions());
+
+    const SvMission& w = pkg.missions.at("watch_rf");
+    ASSERT_TRUE(w.is_sensor);
+    ASSERT_EQ(w.end_state, "repeat");
+    ASSERT_EQ(w.repeat_min_s, 30);
+    ASSERT_EQ(w.claims.size(), 1u);
+    ASSERT_EQ(w.claims[0], "sdr");
+    ASSERT_EQ(w.on_exit.size(), 1u);
+    ASSERT_EQ(w.on_exit[0].action, "sdr.stop");
+    ASSERT_EQ(w.steps.size(), 4u);
+    ASSERT_TRUE(w.steps[0].k == SvSensorStepKind::DO);
+    ASSERT_EQ(w.steps[0].action, "sdr.scan");
+    ASSERT_EQ(w.steps[0].timeout_s, 10);
+    ASSERT_EQ(w.steps[0].on_error, "end");
+    ASSERT_TRUE(w.steps[1].k == SvSensorStepKind::GATE);
+    ASSERT_EQ(w.steps[1].event, "sdr.signal");
+    ASSERT_EQ(w.steps[1].on_timeout, "end");
+    ASSERT_TRUE(w.steps[2].k == SvSensorStepKind::BRANCH);
+    ASSERT_EQ(w.steps[2].then_mission, "report");
+    ASSERT_EQ(w.steps[2].else_mission, "standby");
+    ASSERT_TRUE(w.steps[3].k == SvSensorStepKind::EMIT);
+    ASSERT_EQ(w.steps[3].payload_from, "listen");
+
+    const SvMission& r = pkg.missions.at("report");
+    ASSERT_TRUE(r.is_sensor);
+    ASSERT_EQ(r.trigger.type, SvTriggerType::MANUAL);
+    ASSERT_EQ(r.steps[0].payload_from, "trigger");
+
+    // a 2.1 flight package still parses like 2.0
+    SvPackage fp = svPackageFromJson(Json::parse(TEST_PKG));
+    ASSERT_FALSE(fp.hasSensorMissions());
+    ASSERT_TRUE(fp.hasFlightMissions());
+    ASSERT_FALSE(fp.missions.at("m").is_sensor);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_sensor_package_rejects ()
+{
+    std::cout << "Testing: sensor package validation errors..." << std::endl;
+
+    for (const char* m : {"dup_step_id", "payload_from_later",
+                          "payload_from_nonstep", "branch_unknown",
+                          "repeat_no_gate", "sensor_segment",
+                          "sensor_backstop", "sensor_end_rtl",
+                          "flight_end_repeat", "bad_schema", "bad_step_kind"})
+        ASSERT_TRUE(sensorPkgParseFails(m));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_persisted_shape ()
 {
     std::cout << "Testing: persisted {pkg,hash} round-trips the loader..." << std::endl;
@@ -324,6 +478,8 @@ int main ()
     if (!test_event_name_mapping()) return 1;
     if (!test_bridge_actions())     return 1;
     if (!test_intermodule_only_types()) return 1;
+    if (!test_sensor_package())     return 1;
+    if (!test_sensor_package_rejects()) return 1;
     if (!test_persisted_shape())    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;

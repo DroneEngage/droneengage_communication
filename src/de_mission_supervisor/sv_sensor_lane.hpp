@@ -1,0 +1,204 @@
+#ifndef SV_SENSOR_LANE_H_
+#define SV_SENSOR_LANE_H_
+
+/**
+ * @file sv_sensor_lane.hpp
+ * @brief CSensorLane - the supervisor's sensor lane (TASK-SU-02).
+ *
+ * Runs up to SV_SENSOR_SLOTS sensor missions (de.package/2.1
+ * `missions[].sensor`) concurrently, next to the unchanged nav lane
+ * (CSupervisorCore). A sensor mission is a step program - do (capability
+ * invoke) / gate / branch / emit - with capability claims, an on_exit
+ * list and an end_state of "hold" (one pass) or "repeat" (paced passes).
+ * The lane never touches the FC: every input takes values and returns
+ * vector<SvCommand>; the IO layer executes them. Sensor DISPATCH_ACTION
+ * commands ride the same capability-invoke/legacy-bridge machinery as
+ * manifest action rows, and emitted events flow through emitEvent so
+ * they can trigger missions in either lane.
+ */
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "sv_types.hpp"
+#include "sv_commands.hpp"
+
+namespace de
+{
+namespace mission_supervisor
+{
+
+/// per-slot lifecycle (README S5/S10)
+enum class SvSensorSlotState
+{
+    RUNNING,        // a pass is in progress
+    SUSPENDED,      // lost a claim to a higher-priority mission; resumes
+                    // automatically once every claim is free again
+    WAIT_REPEAT     // end_state "repeat": pacing until the next pass
+};
+
+inline const char* svSensorSlotStateName (const SvSensorSlotState s)
+{
+    switch (s)
+    {
+        case SvSensorSlotState::RUNNING:     return "RUNNING";
+        case SvSensorSlotState::SUSPENDED:   return "SUSPENDED";
+        case SvSensorSlotState::WAIT_REPEAT: return "WAIT_REPEAT";
+    }
+    return "?";
+}
+
+
+/**
+ * @brief one active sensor mission. `mission` points into the package
+ *  bound with bindPackage - the IO layer clears the lane before the
+ *  package can change, so the pointer cannot dangle.
+ */
+struct SvSensorSlot
+{
+    const SvMission* mission = nullptr;
+    int             activation_no = 0;          // lane-wide serial per pass
+    int             cursor = 0;                 // index into mission->steps
+    SvSensorSlotState state = SvSensorSlotState::RUNNING;
+    int64_t         deadline_ms = -1;           // do/gate/branch timeout
+    int64_t         step_entered_ms = -1;       // edge window for the step
+    Json_de         trigger_payload;            // payload of the pass trigger
+    // payloads released by gate/branch steps this pass, keyed by step id
+    std::map<std::string, Json_de> released;
+    std::string     pending_action_id;          // in-flight do action id
+    int64_t         pass_started_ms = -1;       // repeat pacing base (S10)
+    int64_t         repeat_at_ms = -1;          // WAIT_REPEAT wake time
+    bool            exit_done = false;          // on_exit already dispatched
+};
+
+
+class CSensorLane
+{
+    public:
+
+        CSensorLane();
+
+        /// the package every slot's mission pointer indexes into. Called
+        /// when a package loads (nullptr on unload - the lane must be
+        /// empty by then; onRunStop is the owner's reset).
+        void bindPackage (const SvPackage* pkg);
+
+        // ---------------- inputs (each returns commands for the IO layer)
+
+        /// RUNNING entry: activates every sensor mission whose trigger is
+        /// "op.start".
+        std::vector<SvCommand> onRunStart (const std::string& run_id,
+                                           const int64_t now_ms);
+
+        /// run end (operator stop, sys.op_end, FAULT): every slot runs
+        /// its on_exit (once) and is cleared.
+        std::vector<SvCommand> onRunStop (const std::string& reason);
+
+        /// an event edge: releases waiting gates/branches (nav lane
+        /// ordering - triggers first, then the waiting steps) and
+        /// activates event-triggered sensor missions.
+        std::vector<SvCommand> onEvent (const std::string& name,
+                                        const Json_de& payload,
+                                        const std::string& src,
+                                        const int64_t now_ms);
+
+        /// a trigger match, a branch target, or an operator activation of
+        /// a sensor mission. Full slots / claim conflicts refuse.
+        std::vector<SvCommand> onActivate (const SvMission& mission,
+                                           const std::string& trigger_event,
+                                           const Json_de& trigger_payload,
+                                           const int64_t now_ms);
+
+        /// a capability-invoke result (6544 or the timeout path) for a
+        /// pending do step.
+        std::vector<SvCommand> onActionResult (const std::string& action_id,
+                                               const bool ok,
+                                               const std::string& err,
+                                               const int64_t now_ms);
+
+        /// step deadlines, repeat pacing and suspended-slot rechecks.
+        std::vector<SvCommand> onTick (const int64_t now_ms);
+
+        /// restore the persisted "sensor" object after a reboot: slots
+        /// come back at their cursor, >= 5 s left; a pending do is
+        /// re-dispatched with the same action id (idempotent).
+        std::vector<SvCommand> onRestore (const std::string& run_id,
+                                          const Json_de& saved_sensor,
+                                          const int64_t now_ms);
+
+        // ---------------- state access
+
+        inline bool empty () const { return m_slots.empty(); }
+        inline int  slotCount () const { return (int) m_slots.size(); }
+        inline const std::vector<SvSensorSlot>& slots () const { return m_slots; }
+        inline const std::string& runId () const { return m_run_id; }
+
+        /// the persisted "sensor" object (P2-11 run file)
+        Json_de serializeState (const int64_t now_ms) const;
+
+        /// 6541 status "sensors": [{m, step, st, left_s, act}]
+        Json_de statusSensors (const int64_t now_ms) const;
+
+    protected:
+
+        /// cursor's step enters: do dispatches, gate/branch arm the
+        /// deadline, emit fires and advances; walking off the end of
+        /// steps ends the pass.
+        void advanceSlot (const int slot_index, const int64_t now_ms,
+                          std::vector<SvCommand>& cmds);
+        /// pass finished (last step or an "end" policy): hold frees the
+        /// slot after on_exit; repeat parks it until the pacing time.
+        /// Returns true when the slot was erased.
+        bool endPass (const int slot_index, const int64_t now_ms,
+                      std::vector<SvCommand>& cmds);
+        /// dispatch every on_exit action; ids run_id:s:<m>:<act>:x<i>
+        void dispatchOnExit (const SvSensorSlot& s,
+                             std::vector<SvCommand>& cmds);
+        /// a branch target: sensor mission -> onActivate with the event
+        /// payload; flight mission -> NAV_ACTIVATE for the nav lane;
+        /// "standby" -> nothing.
+        void activateBranchTarget (const std::string& target,
+                                   const std::string& trigger_event,
+                                   const Json_de& trigger_payload,
+                                   const int64_t now_ms,
+                                   std::vector<SvCommand>& cmds);
+        /// a step deadline expired: do -> on_error, gate -> on_timeout,
+        /// branch -> else/standby. Returns true when the slot was freed.
+        bool stepTimedOut (const int slot_index, const int64_t now_ms,
+                           std::vector<SvCommand>& cmds);
+        /// repeat wake: a fresh activation_no + cursor, payloads cleared
+        bool startNextPass (const int slot_index, const int64_t now_ms,
+                            std::vector<SvCommand>& cmds);
+        /// every ns of m.claims free for a new occupant (ignore = a slot
+        /// being evaluated against itself)
+        bool claimsFreeFor (const SvMission& m,
+                            const SvSensorSlot* ignore) const;
+        /// the mission id holding claim `ns`, "" when free
+        std::string holderOf (const std::string& ns,
+                              const SvSensorSlot* ignore) const;
+        /// suspended slots whose claims are free again resume with a
+        /// fresh deadline
+        void recheckSuspended (const int64_t now_ms,
+                               std::vector<SvCommand>& cmds);
+        /// suspend a claim loser: on_exit runs, cursor kept
+        void suspendSlot (SvSensorSlot& s, const std::string& winner,
+                          std::vector<SvCommand>& cmds);
+        /// run_id:s:<mission>:<activation_no>:<step_index> (S action ids)
+        std::string makeActionId (const SvSensorSlot& s,
+                                  const int step_index) const;
+
+    protected:
+
+        const SvPackage* m_pkg = nullptr;
+        std::string      m_run_id;
+        int              m_activation_serial = 0;  // lane-wide pass counter
+        int              m_emit_counter = 0;
+        std::vector<SvSensorSlot> m_slots;
+};
+
+}
+}
+
+#endif

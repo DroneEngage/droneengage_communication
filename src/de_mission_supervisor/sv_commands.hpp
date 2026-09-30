@@ -34,7 +34,12 @@ enum class SvCmdKind
     NAV_GUIDED_END,     // P2-09: immediate end {a:"guided_end", id}
     NAV_UNLOAD,         // drop the v2 package from the nav adapter (to v1)
     DISPATCH_ACTION,    // run manifest "action" row via the legacy bridge
+                        // (SU-02: `action`/`with` set + row_index<0 = a
+                        // sensor-lane do/on_exit dispatch, no manifest row)
     EMIT_EVENT,         // Sync_EventFire with package scope + nonce
+    NAV_ACTIVATE,       // SU-02: sensor branch -> flight mission (name=id)
+    SENSOR_ACTIVATE,    // SU-02: nav lane/operator -> sensor mission
+                        // (name=id, text=cause, payload=trigger payload)
     JOURNAL,            // append text to the run journal
     STATUS,             // emit a supervisor status report (1087)
     ERROR_CMD,          // report text to the GCS (Error message)
@@ -54,6 +59,8 @@ struct SvCommand
 
     int         row_index = -1;             // DISPATCH_ACTION manifest row
     std::string action_id;                  // DISPATCH_ACTION idempotency id
+    std::string action;                     // SU-02 DISPATCH_ACTION "<ns>.<act>"
+    Json_de     with;                       // SU-02 DISPATCH_ACTION params
 
     std::string name;                       // EMIT_EVENT event name
     Json_de     payload;                    // EMIT_EVENT / NAV_GUIDED params
@@ -62,6 +69,7 @@ struct SvCommand
                                             // (package seq; <1 = "rtl")
 
     std::string text;                       // JOURNAL / ERROR_CMD text
+    int         severity = 3;               // ERROR_CMD: NOTIFICATION_TYPE_*
 
 
     static SvCommand journal (const std::string& text)

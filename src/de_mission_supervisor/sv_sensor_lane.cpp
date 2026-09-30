@@ -1,0 +1,856 @@
+/**
+ * @file sv_sensor_lane.cpp
+ * @brief CSensorLane - the supervisor's sensor lane (TASK-SU-02).
+ *
+ * Pure decision machine: every input returns vector<SvCommand> and the
+ * IO layer executes them. Journal lines are prefixed "S:" so they can be
+ * told apart from the nav lane's. The lane never emits an FC command -
+ * a branch into a flight mission surfaces as NAV_ACTIVATE for the IO
+ * layer to route into CSupervisorCore (which owns the arming check).
+ */
+
+#include <algorithm>
+
+#include "sv_sensor_lane.hpp"
+
+using namespace de::mission_supervisor;
+
+// restore floor: a slot's saved deadline/repeat is re-armed with at
+// least this much room (P2-11: deadline is max(saved_left, 5 s))
+constexpr int64_t SV_SENSOR_RESTORE_MIN_MS = 5000;
+
+
+static bool svSlotHolds (const SvSensorSlot& s, const std::string& ns)
+{
+    if (s.mission == nullptr) return false;
+    return std::find(s.mission->claims.begin(), s.mission->claims.end(), ns)
+           != s.mission->claims.end();
+}
+
+
+CSensorLane::CSensorLane ()
+{
+}
+
+
+void CSensorLane::bindPackage (const SvPackage* pkg)
+{
+    m_pkg = pkg;
+    if (pkg == nullptr)
+    {
+        m_slots.clear();
+        m_run_id.clear();
+        m_activation_serial = 0;
+    }
+}
+
+
+// ---------------------------------------------------------------- inputs
+
+std::vector<SvCommand> CSensorLane::onRunStart (const std::string& run_id,
+                                               const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    m_run_id = run_id;
+    m_activation_serial = 0;
+    m_emit_counter = 0;
+    m_slots.clear();
+
+    if (m_pkg == nullptr) return cmds;
+
+    for (const auto& kv : m_pkg->missions)
+    {
+        const SvMission& m = kv.second;
+        if (!m.is_sensor || m.trigger.type != SvTriggerType::OP_START)
+            continue;
+        std::vector<SvCommand> ac = onActivate(m, "op.start",
+                                               Json_de::object(), now_ms);
+        cmds.insert(cmds.end(), ac.begin(), ac.end());
+    }
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onRunStop (const std::string& reason)
+{
+    std::vector<SvCommand> cmds;
+    if (m_slots.empty())
+    {
+        m_run_id.clear();
+        return cmds;
+    }
+    cmds.push_back(SvCommand::journal("S: run stopped (" + reason + ") - " +
+                    std::to_string(m_slots.size()) + " sensor slot(s) ending"));
+    for (SvSensorSlot& s : m_slots)
+    {
+        if (!s.exit_done)
+        {
+            dispatchOnExit(s, cmds);
+            s.exit_done = true;
+        }
+    }
+    m_slots.clear();
+    m_run_id.clear();
+    cmds.push_back(SvCommand::status());
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
+                                             const Json_de& payload,
+                                             const std::string& src,
+                                             const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    (void) src;
+
+    // triggers first (the nav lane's order): a matching event-triggered
+    // sensor mission activates on the edge; an already-running one
+    // journals the ignored edge
+    if (m_pkg != nullptr)
+        for (const auto& kv : m_pkg->missions)
+        {
+            const SvMission& m = kv.second;
+            if (!m.is_sensor || m.trigger.type != SvTriggerType::EVENT ||
+                m.trigger.event != name)
+                continue;
+            std::vector<SvCommand> ac = onActivate(m, name, payload, now_ms);
+            cmds.insert(cmds.end(), ac.begin(), ac.end());
+        }
+
+    // then the waiting steps: gate stores the payload and advances,
+    // branch ends the pass and activates its target
+    for (int i = 0; i < (int) m_slots.size(); )
+    {
+        SvSensorSlot& s = m_slots[i];
+        bool freed = false;
+        if (s.state == SvSensorSlotState::RUNNING && s.mission != nullptr &&
+            s.cursor >= 0 && s.cursor < (int) s.mission->steps.size())
+        {
+            const SvSensorStep& st = s.mission->steps[s.cursor];
+            const bool waits = (st.k == SvSensorStepKind::GATE ||
+                                st.k == SvSensorStepKind::BRANCH) &&
+                               st.event == name;
+            // S8: an event releases only when it arrives at or after the
+            // step entry - sequential inputs make that automatic; the
+            // timestamp guard documents the edge window
+            if (waits && now_ms >= s.step_entered_ms)
+            {
+                s.released[st.id] = payload;
+                const SvMission* mm = s.mission;   // capture: endPass may erase
+                if (st.k == SvSensorStepKind::GATE)
+                {
+                    cmds.push_back(SvCommand::journal("S: " + mm->id +
+                            " gate " + st.id + " released by " + name));
+                    ++s.cursor;
+                    advanceSlot(i, now_ms, cmds);
+                    freed = (i >= (int) m_slots.size()) ||
+                            m_slots[i].mission != mm;
+                }
+                else
+                {
+                    cmds.push_back(SvCommand::journal("S: " + mm->id +
+                            " branch " + st.id + " -> " + st.then_mission));
+                    const std::string target = st.then_mission;
+                    // end this pass first so a conflicting target sees
+                    // the claims it needs released
+                    freed = endPass(i, now_ms, cmds);
+                    activateBranchTarget(target, name, payload, now_ms, cmds);
+                }
+            }
+        }
+        if (!freed) ++i;
+    }
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
+                                                const std::string& trigger_event,
+                                                const Json_de& trigger_payload,
+                                                const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    if (!mission.is_sensor)
+    {
+        cmds.push_back(SvCommand::journal("S: activate '" + mission.id +
+                "' refused - not a sensor mission"));
+        return cmds;
+    }
+
+    // already running (any slot state counts - a suspended or waiting
+    // mission still owns its slot)
+    for (const SvSensorSlot& s : m_slots)
+    {
+        if (s.mission != nullptr && s.mission->id == mission.id)
+        {
+            cmds.push_back(SvCommand::journal("S: " + mission.id +
+                    " already active - " + trigger_event + " ignored"));
+            return cmds;
+        }
+    }
+
+    if ((int) m_slots.size() >= SV_SENSOR_SLOTS)
+    {
+        cmds.push_back(SvCommand::journal("S: activate " + mission.id +
+                " refused - all " + std::to_string(SV_SENSOR_SLOTS) +
+                " sensor slots busy"));
+        SvCommand e = SvCommand::error("sensor mission '" + mission.id +
+                "' refused: all " + std::to_string(SV_SENSOR_SLOTS) +
+                " sensor slots busy");
+        e.severity = 4;     // NOTIFICATION_TYPE_WARNING
+        cmds.push_back(e);
+        return cmds;
+    }
+
+    // claims: each namespace held by a RUNNING/WAIT_REPEAT slot yields
+    // only to a strictly higher priority; equal or lower refuses
+    std::vector<int> losers;
+    for (const std::string& ns : mission.claims)
+    {
+        for (int i = 0; i < (int) m_slots.size(); ++i)
+        {
+            const SvSensorSlot& h = m_slots[i];
+            if (h.state == SvSensorSlotState::SUSPENDED) continue;
+            if (!svSlotHolds(h, ns)) continue;
+            if (mission.priority <= h.mission->priority)
+            {
+                cmds.push_back(SvCommand::journal("S: activate " + mission.id +
+                        " refused - claim_conflict " + ns + " held by " +
+                        h.mission->id));
+                SvCommand e = SvCommand::error("sensor mission '" + mission.id +
+                        "' refused: capability '" + ns + "' held by " +
+                        h.mission->id);
+                e.severity = 4; // NOTIFICATION_TYPE_WARNING
+                cmds.push_back(e);
+                return cmds;
+            }
+            losers.push_back(i);
+        }
+    }
+    std::sort(losers.begin(), losers.end());
+    losers.erase(std::unique(losers.begin(), losers.end()), losers.end());
+    for (const int i : losers)
+        suspendSlot(m_slots[i], mission.id, cmds);
+
+    SvSensorSlot s;
+    s.mission = &mission;
+    s.activation_no = ++m_activation_serial;
+    s.cursor = 0;
+    s.state = SvSensorSlotState::RUNNING;
+    s.trigger_payload = trigger_payload.is_object() ? trigger_payload
+                                                    : Json_de::object();
+    s.pass_started_ms = now_ms;
+    m_slots.push_back(s);
+
+    cmds.push_back(SvCommand::journal("S: " + mission.id + " activated (act " +
+            std::to_string(s.activation_no) + ", by " +
+            (trigger_event.empty() ? "manual" : trigger_event) + ")"));
+    cmds.push_back(SvCommand::status());
+    advanceSlot((int) m_slots.size() - 1, now_ms, cmds);
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onActionResult (const std::string& action_id,
+                                                    const bool ok,
+                                                    const std::string& err,
+                                                    const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    for (int i = 0; i < (int) m_slots.size(); ++i)
+    {
+        SvSensorSlot& s = m_slots[i];
+        if (s.state != SvSensorSlotState::RUNNING ||
+            s.pending_action_id != action_id || s.mission == nullptr)
+            continue;
+
+        const SvSensorStep* st = nullptr;
+        if (s.cursor >= 0 && s.cursor < (int) s.mission->steps.size())
+            st = &s.mission->steps[s.cursor];
+        const std::string step_id = (st != nullptr) ? st->id : std::string("?");
+
+        s.pending_action_id.clear();
+        if (ok)
+        {
+            cmds.push_back(SvCommand::journal("S: " + s.mission->id + " " +
+                    step_id + " ok"));
+            ++s.cursor;
+            advanceSlot(i, now_ms, cmds);
+        }
+        else
+        {
+            const std::string policy =
+                (st != nullptr && st->on_error == "continue")
+                ? "continue" : "end";
+            cmds.push_back(SvCommand::journal("S: " + s.mission->id + " " +
+                    step_id + " failed: " + err + " -> " + policy));
+            if (policy == "continue")
+            {
+                ++s.cursor;
+                advanceSlot(i, now_ms, cmds);
+            }
+            else
+                endPass(i, now_ms, cmds);
+        }
+        return cmds;
+    }
+
+    // an on_exit result (":x<i>" ids) or a late result for a step that
+    // already timed out - journaled, nothing to drive
+    cmds.push_back(SvCommand::journal("S: result " + action_id +
+            (ok ? " ok" : " err: " + err) + " (no pending do)"));
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onTick (const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    for (int i = 0; i < (int) m_slots.size(); )
+    {
+        const SvSensorSlot& s = m_slots[i];
+        bool freed = false;
+        if (s.state == SvSensorSlotState::RUNNING &&
+            s.deadline_ms >= 0 && now_ms >= s.deadline_ms)
+        {
+            freed = stepTimedOut(i, now_ms, cmds);
+        }
+        else if (s.state == SvSensorSlotState::WAIT_REPEAT &&
+                 now_ms >= s.repeat_at_ms)
+        {
+            freed = startNextPass(i, now_ms, cmds);
+        }
+        if (!freed) ++i;
+    }
+    recheckSuspended(now_ms, cmds);
+    return cmds;
+}
+
+
+std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
+                                               const Json_de& saved_sensor,
+                                               const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    m_run_id = run_id;
+    m_slots.clear();
+
+    if (!saved_sensor.is_object() || m_pkg == nullptr) return cmds;
+
+    if (saved_sensor.contains("activation_no") &&
+        saved_sensor["activation_no"].is_number())
+        m_activation_serial = saved_sensor["activation_no"].get<int>();
+
+    int restored = 0;
+    if (saved_sensor.contains("slots") && saved_sensor["slots"].is_array())
+    for (const Json_de& sj : saved_sensor["slots"])
+    {
+        if (!sj.is_object()) continue;
+        const std::string mid = sj.value("mission", "");
+        const auto it = m_pkg->missions.find(mid);
+        if (it == m_pkg->missions.end() || !it->second.is_sensor)
+        {
+            cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
+                    "' skipped - not a sensor mission in this package"));
+            continue;
+        }
+        const SvMission* m = &it->second;
+
+        SvSensorSlot s;
+        s.mission = m;
+        s.activation_no = sj.value("activation_no", 0);
+        s.cursor = sj.value("cursor", 0);
+        if (s.cursor < 0 || s.cursor >= (int) m->steps.size())
+            s.cursor = (int) m->steps.size();   // past the end -> pass ends
+        if (sj.contains("trigger_payload") && sj["trigger_payload"].is_object())
+            s.trigger_payload = sj["trigger_payload"];
+        if (sj.contains("released_payloads") &&
+            sj["released_payloads"].is_object())
+            for (auto& kv : sj["released_payloads"].items())
+                s.released[kv.key()] = kv.value();
+        s.pending_action_id = sj.value("pending_action_id", "");
+        s.pass_started_ms = now_ms;
+
+        if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
+        {
+            // the pass was already over when de_comm went down - on_exit
+            // is not re-run, the slot simply does not come back
+            cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
+                    "' skipped - pass was complete"));
+            continue;
+        }
+
+        const std::string st = sj.value("state", "RUNNING");
+        if (st == "SUSPENDED" && s.cursor < (int) m->steps.size())
+        {
+            s.state = SvSensorSlotState::SUSPENDED;
+        }
+        else if (st == "WAIT_REPEAT" || s.cursor >= (int) m->steps.size())
+        {
+            s.state = SvSensorSlotState::WAIT_REPEAT;
+            const int64_t left = sj.value("repeat_left_ms",
+                                          (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+            s.repeat_at_ms = now_ms +
+                    std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+        }
+        else
+        {
+            s.state = SvSensorSlotState::RUNNING;
+            s.step_entered_ms = now_ms;
+            const int64_t left = sj.value("deadline_left_ms",
+                                          (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+            s.deadline_ms = now_ms +
+                    std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+            m_slots.push_back(s);
+            ++restored;
+            // a pending do is re-dispatched with the SAME action id -
+            // the module dedupes a double delivery (P2-11); a cursor at
+            // an emit step walks on (emits never wait)
+            const int si = (int) m_slots.size() - 1;
+            if (s.cursor < (int) m->steps.size() &&
+                m->steps[s.cursor].k == SvSensorStepKind::EMIT)
+            {
+                advanceSlot(si, now_ms, cmds);
+                continue;
+            }
+            if (s.cursor < (int) m->steps.size() &&
+                m->steps[s.cursor].k == SvSensorStepKind::DO)
+            {
+                SvSensorSlot& rs = m_slots[si];
+                if (rs.pending_action_id.empty())
+                    rs.pending_action_id = makeActionId(rs, rs.cursor);
+                SvCommand c;
+                c.kind = SvCmdKind::DISPATCH_ACTION;
+                c.row_index = -1;
+                c.action = m->steps[rs.cursor].action;
+                c.with = m->steps[rs.cursor].with.is_object()
+                       ? m->steps[rs.cursor].with : Json_de::object();
+                c.action_id = rs.pending_action_id;
+                cmds.push_back(c);
+                cmds.push_back(SvCommand::journal("S: " + m->id +
+                        " re-dispatch " + c.action + " id=" + c.action_id +
+                        " (restored)"));
+            }
+            continue;
+        }
+        m_slots.push_back(s);
+        ++restored;
+    }
+
+    if (restored > 0)
+    {
+        cmds.push_back(SvCommand::journal("S: restored " +
+                std::to_string(restored) + " sensor slot(s)"));
+        cmds.push_back(SvCommand::status());
+        recheckSuspended(now_ms, cmds);
+    }
+    return cmds;
+}
+
+
+// ---------------------------------------------------------------- steps
+
+void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
+                               std::vector<SvCommand>& cmds)
+{
+    // index-based: endPass may erase the slot, activateBranchTarget may
+    // push one - references would dangle
+    while (slot_index < (int) m_slots.size())
+    {
+        SvSensorSlot& s = m_slots[slot_index];
+        const SvMission* m = s.mission;
+        if (m == nullptr) return;
+
+        if (s.cursor >= (int) m->steps.size())
+        {
+            cmds.push_back(SvCommand::journal("S: " + m->id + " pass " +
+                    std::to_string(s.activation_no) + " done"));
+            endPass(slot_index, now_ms, cmds);
+            return;
+        }
+
+        const SvSensorStep& st = m->steps[s.cursor];
+        s.step_entered_ms = now_ms;
+
+        switch (st.k)
+        {
+            case SvSensorStepKind::DO:
+            {
+                if (s.pending_action_id.empty())
+                    s.pending_action_id = makeActionId(s, s.cursor);
+                s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
+                SvCommand c;
+                c.kind = SvCmdKind::DISPATCH_ACTION;
+                c.row_index = -1;
+                c.action = st.action;
+                c.with = st.with.is_object() ? st.with : Json_de::object();
+                c.action_id = s.pending_action_id;
+                cmds.push_back(c);
+                cmds.push_back(SvCommand::journal("S: " + m->id + " do " +
+                        st.action + " id=" + c.action_id));
+                return;
+            }
+
+            case SvSensorStepKind::GATE:
+            case SvSensorStepKind::BRANCH:
+                s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
+                cmds.push_back(SvCommand::journal("S: " + m->id +
+                        (st.k == SvSensorStepKind::GATE ? " gate " : " branch ") +
+                        st.id + " waits " + st.event +
+                        " (" + std::to_string((int) st.timeout_s) + " s)"));
+                return;
+
+            case SvSensorStepKind::EMIT:
+            {
+                // payload = copy of payload_from (step payload, trigger
+                // payload, or {} when missing) overlaid with the literal
+                Json_de payload = Json_de::object();
+                if (st.payload_from == "trigger")
+                {
+                    payload = s.trigger_payload.is_object()
+                            ? s.trigger_payload : Json_de::object();
+                }
+                else if (!st.payload_from.empty())
+                {
+                    const auto it = s.released.find(st.payload_from);
+                    if (it != s.released.end())
+                        payload = it->second;
+                    else
+                        cmds.push_back(SvCommand::journal("S: " + m->id +
+                                " emit " + st.id + ": payload_from '" +
+                                st.payload_from + "' has no payload - {}"));
+                }
+                if (st.payload.is_object())
+                    for (auto& kv : st.payload.items())
+                        payload[kv.key()] = kv.value();
+
+                SvCommand c;
+                c.kind = SvCmdKind::EMIT_EVENT;
+                c.name = st.event;
+                c.payload = payload;
+                c.nonce = m_run_id + ":s:e" + std::to_string(++m_emit_counter);
+                cmds.push_back(c);
+                cmds.push_back(SvCommand::journal("S: " + m->id + " emit " +
+                        st.event));
+                ++s.cursor;
+                break;      // walk on - emits never wait
+            }
+        }
+    }
+}
+
+
+bool CSensorLane::endPass (const int slot_index, const int64_t now_ms,
+                           std::vector<SvCommand>& cmds)
+{
+    if (slot_index >= (int) m_slots.size()) return false;
+    SvSensorSlot& s = m_slots[slot_index];
+    const SvMission* m = s.mission;
+    const std::string mid = (m != nullptr) ? m->id : std::string("?");
+
+    if (m != nullptr && m->end_state == "repeat")
+    {
+        // S10: on_exit does NOT run - the mission keeps its claims while
+        // it paces to the next pass
+        s.state = SvSensorSlotState::WAIT_REPEAT;
+        s.deadline_ms = -1;
+        s.repeat_at_ms = s.pass_started_ms + (int64_t) (m->repeat_min_s * 1000.0);
+        cmds.push_back(SvCommand::journal("S: " + mid + " pass done - next " +
+                "in " + std::to_string((int) m->repeat_min_s) + " s"));
+        cmds.push_back(SvCommand::status());
+        return false;
+    }
+
+    if (!s.exit_done)
+    {
+        dispatchOnExit(s, cmds);
+        s.exit_done = true;
+    }
+    cmds.push_back(SvCommand::journal("S: " + mid + " slot freed"));
+    m_slots.erase(m_slots.begin() + slot_index);
+    cmds.push_back(SvCommand::status());
+    // freeing the slot released its claims - suspended missions may resume
+    recheckSuspended(now_ms, cmds);
+    return true;
+}
+
+
+void CSensorLane::dispatchOnExit (const SvSensorSlot& s,
+                                  std::vector<SvCommand>& cmds)
+{
+    if (s.mission == nullptr) return;
+    for (int i = 0; i < (int) s.mission->on_exit.size(); ++i)
+    {
+        const SvExitAction& xa = s.mission->on_exit[i];
+        SvCommand c;
+        c.kind = SvCmdKind::DISPATCH_ACTION;
+        c.row_index = -1;
+        c.action = xa.action;
+        c.with = xa.with.is_object() ? xa.with : Json_de::object();
+        c.action_id = m_run_id + ":s:" + s.mission->id + ":" +
+                      std::to_string(s.activation_no) + ":x" + std::to_string(i);
+        cmds.push_back(c);
+        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
+                " on_exit " + xa.action + " id=" + c.action_id));
+    }
+}
+
+
+void CSensorLane::activateBranchTarget (const std::string& target,
+                                        const std::string& trigger_event,
+                                        const Json_de& trigger_payload,
+                                        const int64_t now_ms,
+                                        std::vector<SvCommand>& cmds)
+{
+    if (target.empty() || target == "standby") return;
+    if (m_pkg == nullptr) return;
+
+    const auto it = m_pkg->missions.find(target);
+    if (it == m_pkg->missions.end())
+    {
+        cmds.push_back(SvCommand::journal("S: branch target '" + target +
+                "' is not a mission in this package"));
+        return;
+    }
+    if (it->second.is_sensor)
+    {
+        std::vector<SvCommand> ac = onActivate(it->second, trigger_event,
+                                               trigger_payload, now_ms);
+        cmds.insert(cmds.end(), ac.begin(), ac.end());
+        return;
+    }
+    // a flight mission goes to the nav lane through the IO layer - the
+    // nav core's arming check applies there (D7)
+    SvCommand c;
+    c.kind = SvCmdKind::NAV_ACTIVATE;
+    c.name = target;
+    cmds.push_back(c);
+    cmds.push_back(SvCommand::journal("S: branch target " + target +
+            " -> nav lane"));
+}
+
+
+bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
+                                std::vector<SvCommand>& cmds)
+{
+    if (slot_index >= (int) m_slots.size()) return false;
+    SvSensorSlot& s = m_slots[slot_index];
+    const SvMission* m = s.mission;
+    if (m == nullptr || s.cursor >= (int) m->steps.size()) return false;
+    const SvSensorStep& st = m->steps[s.cursor];
+
+    switch (st.k)
+    {
+        case SvSensorStepKind::DO:
+        {
+            s.pending_action_id.clear();
+            const std::string policy = (st.on_error == "continue")
+                                     ? "continue" : "end";
+            cmds.push_back(SvCommand::journal("S: " + m->id + " do " + st.id +
+                    " timed out -> " + policy));
+            if (policy == "continue")
+            {
+                ++s.cursor;
+                advanceSlot(slot_index, now_ms, cmds);
+            }
+            else
+                return endPass(slot_index, now_ms, cmds);
+            return false;
+        }
+
+        case SvSensorStepKind::GATE:
+        {
+            const std::string policy = (st.on_timeout == "end")
+                                     ? "end" : "continue";
+            cmds.push_back(SvCommand::journal("S: " + m->id + " gate " + st.id +
+                    " timed out -> " + policy));
+            if (policy == "continue")
+            {
+                ++s.cursor;
+                advanceSlot(slot_index, now_ms, cmds);
+            }
+            else
+                return endPass(slot_index, now_ms, cmds);
+            return false;
+        }
+
+        case SvSensorStepKind::BRANCH:
+        {
+            cmds.push_back(SvCommand::journal("S: " + m->id + " branch " + st.id +
+                    " timed out -> " +
+                    (st.else_mission.empty() ? "standby" : st.else_mission)));
+            const std::string target = st.else_mission;
+            const bool freed = endPass(slot_index, now_ms, cmds);
+            activateBranchTarget(target, "", Json_de::object(), now_ms, cmds);
+            return freed;
+        }
+
+        case SvSensorStepKind::EMIT:
+            return false;   // emits never sit on a deadline
+    }
+    return false;
+}
+
+
+bool CSensorLane::startNextPass (const int slot_index, const int64_t now_ms,
+                                 std::vector<SvCommand>& cmds)
+{
+    if (slot_index >= (int) m_slots.size()) return false;
+    SvSensorSlot& s = m_slots[slot_index];
+    const SvMission* mm = s.mission;
+    if (mm == nullptr) return false;
+
+    s.activation_no = ++m_activation_serial;
+    s.cursor = 0;
+    s.state = SvSensorSlotState::RUNNING;
+    s.deadline_ms = -1;
+    s.step_entered_ms = -1;
+    s.released.clear();             // step payloads are pass-scoped
+    s.pending_action_id.clear();
+    s.pass_started_ms = now_ms;
+    s.exit_done = false;
+
+    cmds.push_back(SvCommand::journal("S: " + mm->id +
+            " repeat pass (act " + std::to_string(s.activation_no) + ")"));
+    advanceSlot(slot_index, now_ms, cmds);
+    // a repeat mission can never free its slot in the same pass entry
+    return slot_index >= (int) m_slots.size() ||
+           m_slots[slot_index].mission != mm;
+}
+
+
+// ---------------------------------------------------------------- claims
+
+bool CSensorLane::claimsFreeFor (const SvMission& m,
+                                 const SvSensorSlot* ignore) const
+{
+    for (const std::string& ns : m.claims)
+        if (!holderOf(ns, ignore).empty()) return false;
+    return true;
+}
+
+
+std::string CSensorLane::holderOf (const std::string& ns,
+                                   const SvSensorSlot* ignore) const
+{
+    for (const SvSensorSlot& s : m_slots)
+    {
+        if (&s == ignore) continue;
+        if (s.state == SvSensorSlotState::SUSPENDED) continue;
+        if (svSlotHolds(s, ns)) return s.mission->id;
+    }
+    return std::string();
+}
+
+
+void CSensorLane::recheckSuspended (const int64_t now_ms,
+                                  std::vector<SvCommand>& cmds)
+{
+    for (int i = 0; i < (int) m_slots.size(); ++i)
+    {
+        SvSensorSlot& s = m_slots[i];
+        if (s.state != SvSensorSlotState::SUSPENDED || s.mission == nullptr)
+            continue;
+        if (!claimsFreeFor(*s.mission, &s)) continue;
+
+        s.state = SvSensorSlotState::RUNNING;
+        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
+                " resumed - claims free (act " +
+                std::to_string(s.activation_no) + ")"));
+        cmds.push_back(SvCommand::status());
+        // resume at the kept cursor with a fresh deadline; a pending do
+        // re-dispatches the same action id
+        advanceSlot(i, now_ms, cmds);
+    }
+}
+
+
+void CSensorLane::suspendSlot (SvSensorSlot& s, const std::string& winner,
+                               std::vector<SvCommand>& cmds)
+{
+    s.state = SvSensorSlotState::SUSPENDED;
+    s.deadline_ms = -1;
+    cmds.push_back(SvCommand::journal("S: " +
+            (s.mission != nullptr ? s.mission->id : std::string("?")) +
+            " suspended - claim lost to " + winner));
+    if (!s.exit_done)
+    {
+        // claims released: the exit actions run before the winner enters
+        dispatchOnExit(s, cmds);
+        s.exit_done = true;
+    }
+    cmds.push_back(SvCommand::status());
+}
+
+
+std::string CSensorLane::makeActionId (const SvSensorSlot& s,
+                                       const int step_index) const
+{
+    return m_run_id + ":s:" +
+           (s.mission != nullptr ? s.mission->id : std::string("?")) + ":" +
+           std::to_string(s.activation_no) + ":" + std::to_string(step_index);
+}
+
+
+// ---------------------------------------------------------------- out
+
+Json_de CSensorLane::serializeState (const int64_t now_ms) const
+{
+    Json_de j;
+    j["activation_no"] = m_activation_serial;
+    Json_de slots = Json_de::array();
+    for (const SvSensorSlot& s : m_slots)
+    {
+        Json_de sj;
+        sj["mission"] = (s.mission != nullptr) ? s.mission->id : "";
+        sj["activation_no"] = s.activation_no;
+        sj["cursor"] = s.cursor;
+        sj["state"] = svSensorSlotStateName(s.state);
+        sj["deadline_left_ms"] =
+            (s.state == SvSensorSlotState::RUNNING && s.deadline_ms >= 0)
+          ? std::max<int64_t>(0, s.deadline_ms - now_ms) : 0;
+        sj["repeat_left_ms"] =
+            (s.state == SvSensorSlotState::WAIT_REPEAT && s.repeat_at_ms >= 0)
+          ? std::max<int64_t>(0, s.repeat_at_ms - now_ms) : 0;
+        sj["trigger_payload"] = s.trigger_payload.is_object()
+                              ? s.trigger_payload : Json_de::object();
+        Json_de released = Json_de::object();
+        for (const auto& kv : s.released) released[kv.first] = kv.second;
+        sj["released_payloads"] = released;
+        sj["pending_action_id"] = s.pending_action_id;
+        slots.push_back(sj);
+    }
+    j["slots"] = slots;
+    return j;
+}
+
+
+Json_de CSensorLane::statusSensors (const int64_t now_ms) const
+{
+    Json_de arr = Json_de::array();
+    for (const SvSensorSlot& s : m_slots)
+    {
+        int64_t left_ms = 0;
+        if (s.state == SvSensorSlotState::RUNNING && s.deadline_ms >= 0)
+            left_ms = s.deadline_ms - now_ms;
+        else if (s.state == SvSensorSlotState::WAIT_REPEAT && s.repeat_at_ms >= 0)
+            left_ms = s.repeat_at_ms - now_ms;
+        if (left_ms < 0) left_ms = 0;
+
+        std::string step = "-";
+        if (s.mission != nullptr &&
+            s.cursor >= 0 && s.cursor < (int) s.mission->steps.size())
+            step = s.mission->steps[s.cursor].id;
+
+        arr.push_back({{"m", s.mission != nullptr ? s.mission->id : ""},
+                       {"step", step},
+                       {"st", svSensorSlotStateName(s.state)},
+                       {"left_s", (int) ((left_ms + 999) / 1000)},
+                       {"act", s.activation_no}});
+    }
+    return arr;
+}

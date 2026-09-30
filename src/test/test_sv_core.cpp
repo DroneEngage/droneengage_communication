@@ -102,6 +102,9 @@ static int countKind (const std::vector<SvCommand>& cmds, const SvCmdKind k)
     return n;
 }
 
+static const SvCommand* findCmd (const std::vector<SvCommand>& cmds,
+                                 SvCmdKind k);
+
 static bool hasJournalContaining (const std::vector<SvCommand>& cmds, const std::string& needle)
 {
     for (const SvCommand& c : cmds)
@@ -1085,6 +1088,219 @@ bool test_p205_disarm_completes_run ()
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
     ASSERT_EQ(sv.runId(), "run-2");
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// ------------------------------------------------------------------ SU-02
+
+// a static package: sensor missions only, no fc_items, vehicle "static"
+static const char* TEST_PACKAGE_STATIC = R"json(
+{
+  "schema": "de.package/2.1",
+  "op": "rf_watch", "role": "sdr_mast",
+  "vehicle": { "type": "static" }, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "watch": {
+      "trigger": { "type": "op.start" }, "sensor": true,
+      "end_state": "repeat", "repeat_min_s": 30,
+      "claims": ["sdr"],
+      "steps": [ {"id": "g", "k": "gate", "event": "sdr.sig", "timeout": 600} ]
+    },
+    "sniff": {
+      "trigger": { "type": "event", "event": "rf.hit" }, "sensor": true,
+      "end_state": "hold", "claims": [],
+      "steps": [ {"id": "e", "k": "emit", "event": "sniff.report"} ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+// a hybrid package: one flight mission + one sensor mission
+static const char* TEST_PACKAGE_HYBRID = R"json(
+{
+  "schema": "de.package/2.1",
+  "op": "hybrid_patrol", "role": "patrol",
+  "vehicle": { "type": "copter" }, "requires": [],
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,30.1,31.1,0] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,40.1,41.1,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,40.1,41.1,0] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] }
+  ],
+  "missions": {
+    "fly": {
+      "trigger": { "type": "op.start" }, "priority": 0,
+      "segment": { "start": 1, "end": 4 }, "end_state": "hold"
+    },
+    "intercept": {
+      "trigger": { "type": "event", "event": "ev.i" }, "priority": 5,
+      "segment": { "start": 5, "end": 7 }, "end_state": "hold"
+    },
+    "sniff": {
+      "trigger": { "type": "event", "event": "rf.hit" }, "sensor": true,
+      "end_state": "hold", "claims": ["sdr"],
+      "steps": [ {"id": "e", "k": "emit", "event": "sniff.report"} ]
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "fly", "step": "t",   "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "fly", "step": "w",   "kind": "nav.wp" },
+    { "seq": 3, "mission": "fly", "step": "end", "kind": "end.hold" },
+    { "seq": 4, "mission": "fly", "step": "end", "kind": "end.guard" },
+    { "seq": 5, "mission": "intercept", "step": "w",   "kind": "nav.wp" },
+    { "seq": 6, "mission": "intercept", "step": "end", "kind": "end.hold" },
+    { "seq": 7, "mission": "intercept", "step": "end", "kind": "end.guard" }
+  ],
+  "events": { "rf.hit": {}, "ev.i": {} }, "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+// a static run starts with an idle nav lane: RUNNING, no NavGoto, the
+// sensor mission routed to the sensor lane as SENSOR_ACTIVATE
+static bool test_su02_idle_nav_start ()
+{
+    std::cout << "Testing: SU-02 idle-nav run start (static package)..." << std::endl;
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_STATIC)));
+
+    std::vector<SvCommand> cmds = sv.onStart("run-s", 1000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::SENSOR_ACTIVATE), 0);  // op.start
+                                                // missions are the lane's own
+
+    // starting with a sensor mission explicitly routes it to the lane
+    sv.onStop();
+    cmds = sv.onStart("run-s2", 2000, "sniff");
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    const SvCommand* sa = findCmd(cmds, SvCmdKind::SENSOR_ACTIVATE);
+    ASSERT_TRUE(sa != nullptr);
+    ASSERT_EQ(sa->name, "sniff");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    // an operator activate of a sensor mission routes to the lane too
+    cmds = sv.onActivateMission("sniff", 3000);
+    sa = findCmd(cmds, SvCmdKind::SENSOR_ACTIVATE);
+    ASSERT_TRUE(sa != nullptr);
+    ASSERT_EQ(sa->name, "sniff");
+
+    // sensor mission triggers are NOT matched by the nav lane
+    cmds = sv.onEvent("rf.hit", Json::object(), "test", 4000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// disarm with sensor missions: nav state cleared, engine stays RUNNING
+static bool test_su02_disarm_with_sensors ()
+{
+    std::cout << "Testing: SU-02 disarm with sensor missions keeps the run..." << std::endl;
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_HYBRID)));
+
+    std::vector<SvCommand> cmds = sv.onStart("run-h", 1000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    sv.onNavResult(go->nav_id, true, "", 1100);
+    sv.onFcCurrent(1, 1200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    cmds = sv.onVehicleDisarmed(9000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);    // stays up
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(sv.activeMissionId(), "");
+    ASSERT_TRUE(hasJournalContaining(cmds, "nav lane idle"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// flight activation while disarmed is refused once the armed state is
+// known; the run continues (D7 - trigger/branch/operator mid-run)
+static bool test_su02_flight_activate_disarmed_refused ()
+{
+    std::cout << "Testing: SU-02 flight activation while disarmed refused..." << std::endl;
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_HYBRID)));
+
+    // armed report seen, then a disarm before the run starts
+    sv.onFcMode("guided", true, false, 500);
+    sv.onFcMode("stabilize", false, false, 600);
+
+    std::vector<SvCommand> cmds = sv.onStart("run-d", 1000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // fly refused
+    ASSERT_TRUE(hasJournalContaining(cmds,
+                    "flight mission 'fly' needs an armed vehicle"));
+
+    // mid-run trigger + operator activate are refused the same way
+    cmds = sv.onEvent("ev.i", Json::object(), "test", 2000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds,
+                    "flight mission 'intercept' needs an armed vehicle"));
+    cmds = sv.onActivateMission("intercept", 2500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    // the sensor mission still activates (the lane gets SENSOR_ACTIVATE)
+    cmds = sv.onActivateMission("sniff", 3000);
+    ASSERT_TRUE(findCmd(cmds, SvCmdKind::SENSOR_ACTIVATE) != nullptr);
+
+    // before any mode report (state unknown) the gate stays open -
+    // flight-only packages behave exactly as before
+    CSupervisorCore sv2;
+    sv2.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE)));
+    cmds = sv2.onStart("run-u", 100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a sensor package restores RUNNING with an idle nav lane when the
+// vehicle is disarmed (or has no FC at all)
+static bool test_su02_restore_nav_idle ()
+{
+    std::cout << "Testing: SU-02 restore - sensor package, disarmed -> nav idle..." << std::endl;
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_STATIC)));
+
+    const Json saved = {{"run", "run-9"}, {"st", "RUNNING"},
+                        {"latched", Json::array()}, {"act_serial", 3}};
+    std::vector<SvCommand> cmds =
+        sv.onRestoreRun(saved, "", false, false, -1, "", 5000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(sv.activeMissionId(), "");
+    ASSERT_TRUE(hasJournalContaining(cmds, "nav lane idle"));
+
+    // a flight-only package in the same situation completes as before
+    CSupervisorCore sv2;
+    sv2.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE)));
+    const Json saved2 = {{"run", "run-8"}, {"st", "RUNNING"},
+                         {"latched", Json::array()},
+                         {"active", {{"mis", "main"}, {"act", 1}}}};
+    cmds = sv2.onRestoreRun(saved2, "", false, false, -1, "", 6000);
+    ASSERT_TRUE(sv2.engineState() == SvEngineState::COMPLETED);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -3145,6 +3361,10 @@ int main ()
     if (!test_p205_activation_confirmed_by_current()) return 1;
     if (!test_p205_reactivation_refires_rows())  return 1;
     if (!test_p205_disarm_completes_run())       return 1;
+    if (!test_su02_idle_nav_start())             return 1;
+    if (!test_su02_disarm_with_sensors())        return 1;
+    if (!test_su02_flight_activate_disarmed_refused()) return 1;
+    if (!test_su02_restore_nav_idle())           return 1;
     if (!test_p207_resume_target())              return 1;
     if (!test_p207_trigger_priority_tiebreak())  return 1;
     if (!test_p207_preempt_resume())             return 1;

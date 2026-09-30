@@ -248,7 +248,20 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
                                       (first != nullptr ? " with mission " + first->id +
                                                           " (operator)" : std::string())));
     engineTransition(SvEngineState::RUNNING, cmds);
-    if (first != nullptr)
+    if (first != nullptr && first->is_sensor)
+    {
+        // SU-02: starting with a sensor mission leaves the nav lane
+        // idle - the IO layer routes it to the sensor lane
+        SvCommand sa;
+        sa.kind = SvCmdKind::SENSOR_ACTIVATE;
+        sa.name = first->id;
+        sa.text = "start";
+        cmds.push_back(sa);
+        cmds.push_back(SvCommand::journal("start mission " + first->id +
+                                          " is a sensor mission - nav lane idle"));
+        cmds.push_back(SvCommand::status());
+    }
+    else if (first != nullptr)
         maybeActivate(*first, first->id, true, now_ms, cmds);   // the op.start
                                                                  // mission stays idle
     else
@@ -701,6 +714,16 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_paused_events.clear();
     clearGuided();
 
+    // SU-02: a package with sensor missions keeps the run alive - the
+    // nav lane goes idle, the sensor lane keeps running
+    if (m_pkg.hasSensorMissions())
+    {
+        cmds.push_back(SvCommand::journal("vehicle disarmed - nav lane idle"
+                                          " (sensor lane continues)"));
+        cmds.push_back(SvCommand::status());
+        return finish(std::move(cmds));
+    }
+
     cmds.push_back(SvCommand::journal("vehicle disarmed - run " + run + " completed"));
     engineTransition(SvEngineState::COMPLETED, cmds);
     return finish(std::move(cmds));
@@ -769,6 +792,8 @@ std::vector<SvCommand> CSupervisorCore::onFcMode (const std::string& mode,
 
     m_fc_armed = armed;
     m_fc_flying = flying;
+    m_fc_state_known = true;    // SU-02: the D7 gate applies once armed
+                                // state is actually known
     const std::string prev = m_fc_mode;
     if (mode == prev) return finish(std::move(cmds));          // diff-sent upstream anyway
     m_fc_mode = mode;
@@ -1383,6 +1408,17 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
                                         mission_id + "'"));
         return finish(std::move(cmds));
     }
+    // SU-02: a sensor mission goes to the sensor lane - it never
+    // occupies the nav mission state or sends an FC command
+    if (it->second.is_sensor)
+    {
+        SvCommand sa;
+        sa.kind = SvCmdKind::SENSOR_ACTIVATE;
+        sa.name = mission_id;
+        sa.text = "manual";
+        cmds.push_back(sa);
+        return finish(std::move(cmds));
+    }
     // P2-07: manual activation follows the trigger rules with the
     // mission's own priority (manual missions can start only this way)
     if (it->second.id == m_active_mission)
@@ -1418,6 +1454,8 @@ const SvMission* CSupervisorCore::bestTriggerCandidate (const std::string& event
     for (const auto& kv : m_pkg.missions)
     {
         const SvMission& m = kv.second;
+        if (m.is_sensor) continue;   // SU-02: the sensor lane owns its
+                                     // missions' triggers
         const bool match =
             (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
             (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
@@ -1446,6 +1484,7 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
         for (const auto& kv : m_pkg.missions)
         {
             const SvMission& m = kv.second;
+            if (m.is_sensor) continue;
             const bool match =
                 (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
                 (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
@@ -1512,6 +1551,17 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
                                      std::vector<SvCommand>& cmds)
 {
     const char* reason = manual ? "manual" : "trigger";
+
+    // SU-02 (D7): a flight mission can never activate while the vehicle
+    // is disarmed - the run continues, the trigger is refused. The check
+    // only applies once an armed report exists; a static unit never
+    // reports one and never gets here (its sensor missions are elsewhere)
+    if (m_fc_state_known && !m_fc_armed)
+    {
+        cmds.push_back(SvCommand::journal("flight mission '" + cand.id +
+                                          "' needs an armed vehicle"));
+        return;
+    }
 
     // P2-07 #6: while a goto result is awaited the trigger is held in a
     // one-slot pending buffer; a competing event replaces it only when
@@ -2074,6 +2124,18 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
                                           mission_id + "' not in package"));
         return;
     }
+    // SU-02: a branch into a sensor mission goes to the sensor lane
+    if (it->second.is_sensor)
+    {
+        cmds.push_back(SvCommand::journal("branch target " + mission_id +
+                                          " is a sensor mission - sensor lane"));
+        SvCommand sa;
+        sa.kind = SvCmdKind::SENSOR_ACTIVATE;
+        sa.name = mission_id;
+        sa.text = (reason != nullptr) ? reason : "";
+        cmds.push_back(sa);
+        return;
+    }
     beginActivation(it->second, now_ms, cmds, reason);
 }
 
@@ -2230,6 +2292,14 @@ SvResyncDecision de::mission_supervisor::svDecideResync (
     }
     if (!armed && !flying)
     {
+        // SU-02: a package with sensor missions restores RUNNING with an
+        // idle nav lane - the sensor lane restores its slots separately
+        if (pkg.hasSensorMissions())
+        {
+            d.what = SvResyncDecision::What::RUNNING;
+            d.nav_idle = true;
+            return d;
+        }
         d.what = SvResyncDecision::What::COMPLETED;
         return d;
     }
@@ -2338,6 +2408,7 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
         m_fc_mode = fc_mode;
         m_fc_armed = armed;
         m_fc_flying = flying;
+        m_fc_state_known = true;
         m_current_seq = (cur_seq >= 1) ? cur_seq : last_seq;
         m_pause_seq = m_current_seq;
 
@@ -2383,6 +2454,17 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 break;
 
             case SvResyncDecision::What::RUNNING:
+                if (d.nav_idle)
+                {
+                    // SU-02: the vehicle is disarmed (or never had an FC)
+                    // - the nav lane restores idle, no active mission
+                    m_active_mission.clear();
+                    m_mission_state = SvMissionState::NONE;
+                    cmds.push_back(SvCommand::journal("run " + m_run_id +
+                                " restored as RUNNING - nav lane idle"));
+                    engineTransition(SvEngineState::RUNNING, cmds);
+                    break;
+                }
                 install_active(sj_active);
                 m_mission_state = SvMissionState::ACTIVE;
                 // the FC still flies the saved segment - AUTO is ours; no goto

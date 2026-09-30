@@ -29,6 +29,7 @@
 #include "../de_broker/de_modules_manager.hpp"
 #include "../de_general_mission_planner/mission_manager_base.hpp"
 #include "../de_mission_supervisor/sv_supervisor.hpp"
+#include "../de_mission_supervisor/sv_action_bridge.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
 #include "de_capability_registry.hpp"
@@ -1984,12 +1985,15 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
     #endif
     #endif
 
-    // TASK-P2-04: NAV_ADAPTER_ACTION/STATUS (6540/6541) are intermodule-only.
-    // A server-sourced copy (no sender module key) must never reach a
-    // subscribed module - a GCS cannot drive the nav adapter or inject status.
+    // TASK-P2-04 / P3 (README E7): NAV_ADAPTER_ACTION/STATUS (6540/6541)
+    // and the capability messages (6542-6545) are intermodule-only. A
+    // server-sourced copy (no sender module key) must never reach a
+    // subscribed module - a GCS cannot drive the nav adapter, invoke a
+    // capability past the Supervisor, or inject status/adverts. The server
+    // pre-gate (CSupervisor::shouldBlockServerMessage) blocks them first;
+    // this is the module-bound second check on the same list.
     if (sender_module_key.empty()
-        && ((message_type == TYPE_AndruavMessage_NAV_ADAPTER_ACTION)
-            || (message_type == TYPE_AndruavMessage_NAV_ADAPTER_STATUS)))
+        && de::mission_supervisor::svIsIntermoduleOnlyMessageType(message_type))
     {
         return;
     }

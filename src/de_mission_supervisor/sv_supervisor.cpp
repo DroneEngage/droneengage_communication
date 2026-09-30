@@ -1292,8 +1292,9 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
                                             const Json_de& message)
 {
     // nav-adapter + Phase-3 capability messages are intermodule-only -
-    // never from the server (also enforced in de_modules_manager for
-    // module-bound traffic). A server-side CAPABILITY_INVOKE would bypass
+    // never from the server (the same list is checked again in
+    // CUavosModulesManager::processIncommingServerMessage for module-bound
+    // traffic). A server-side CAPABILITY_INVOKE would bypass
     // the permission map and the Supervisor entirely (README E7).
     if (svIsIntermoduleOnlyMessageType(message_type))
     {

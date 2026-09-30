@@ -163,6 +163,12 @@ void scheduler ()
             // location_info + a 9102 broadcast to subscribed modules).
             cUavosModulesManager.updateStaticLocation();
 
+            // TASK-SU-04: keep the static "detect" projector's advert
+            // aligned (active only while no fcb module is alive) and run
+            // its ~1 Hz state housekeeping.
+            cUavosModulesManager.updateStaticGeoProjection();
+            de::comm::CStaticGeoProjector::getInstance().tick();
+
             // Send location info periodically if this is a control unit and location is valid
             de::CAndruavUnitMe& andruavMe = de::CAndruavUnitMe::getInstance();
             de::ANDRUAV_UNIT_INFO& unit_info = andruavMe.getUnitInfo();

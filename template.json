@@ -259,5 +259,93 @@
                 "desc": "static unit position (E7 lat/lng, mm altitudes). Seeds the unit location at startup; when no module reports a 9102 for 3 s, de_comm publishes it as the unit position to modules and the GCS once a second. A module-reported position always wins. Omit the whole object (edit the config file) if no static location is desired. 'baselocation' is still accepted as a legacy alias."
             }
         }
+    },
+    {
+        "name": "Geo Projection",
+        "template": {
+            "geo_projection": {
+                "fieldName": "geo_projection",
+                "type": "object",
+                "fields": {
+                    "enabled": {
+                        "order": 1,
+                        "type": "bool",
+                        "defaultvalue": false,
+                        "desc": "enable the static AI-detection ground projector. Only runs while no de_mavlink module is present."
+                    },
+                    "mount_height_m": {
+                        "order": 2,
+                        "type": "number",
+                        "defaultvalue": 10,
+                        "desc": "camera height above the ground at the mount base (m). REQUIRED when enabled."
+                    },
+                    "hfov_deg": {
+                        "order": 3,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 62.2,
+                        "desc": "camera horizontal field of view in degrees."
+                    },
+                    "vfov_deg": {
+                        "order": 4,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 48.8,
+                        "desc": "camera vertical field of view in degrees."
+                    },
+                    "mount_pitch_deg": {
+                        "order": 5,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": -30,
+                        "desc": "mount pitch in degrees relative to the unit (-90 = straight down). Overridden by a gimbal module's live pitch_deg."
+                    },
+                    "mount_yaw_deg": {
+                        "order": 6,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 0,
+                        "desc": "mount yaw in degrees relative to the unit heading. Overridden by a gimbal module's live yaw_deg."
+                    },
+                    "mount_roll_deg": {
+                        "order": 7,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 0,
+                        "desc": "mount roll in degrees relative to the unit."
+                    },
+                    "min_conf": {
+                        "order": 8,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 0.6,
+                        "desc": "minimum box confidence for a detection."
+                    },
+                    "rate_hz": {
+                        "order": 9,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 1,
+                        "desc": "max detect.detected events per second per class."
+                    },
+                    "sigma_att_deg": {
+                        "order": 10,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 2.0,
+                        "desc": "1-sigma pointing error in degrees for the uncertainty budget."
+                    },
+                    "sigma_alt_m": {
+                        "order": 11,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 2.0,
+                        "desc": "1-sigma height error in meters for the uncertainty budget."
+                    }
+                },
+                "optional": true,
+                "desc": "static geo-projection for fixed AI cameras (TASK-SU-04). On a unit without de_mavlink, de_comm projects 1078 boxes to the ground with the configured 'location' + heading + mount_height_m and fires detect.detected. Omit or set enabled=false on units that run de_mavlink."
+            }
+        }
     }
 ]

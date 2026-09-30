@@ -105,7 +105,28 @@
         // ,"heading": 90
         // ,"acc_mm": 0
     }
-    
+
+    // Static geo-projection (TASK-SU-04): on a unit WITHOUT de_mavlink,
+    // de_comm projects AI best-object boxes (1078) to the ground using the
+    // fixed pose above and owns the "detect" namespace (detect.detected).
+    // mount_height_m = camera height above the ground at the mount base;
+    // REQUIRED when enabled. mount_*_deg is the camera mount relative to
+    // the unit heading (pitch -90 = straight down); a gimbal module's
+    // live state (ns "gimbal", pitch_deg/yaw_deg) overrides it.
+    ,"geo_projection": {
+        "enabled": false
+        // ,"mount_height_m": 10
+        // ,"hfov_deg": 62.2
+        // ,"vfov_deg": 48.8
+        // ,"mount_pitch_deg": -30
+        // ,"mount_yaw_deg": 0
+        // ,"mount_roll_deg": 0
+        // ,"min_conf": 0.6
+        // ,"rate_hz": 1
+        // ,"sigma_att_deg": 2.0
+        // ,"sigma_alt_m": 2.0
+    }
+
     //"allow_temp":               cat /sys/class/thermal/thermal_zone0
  
    

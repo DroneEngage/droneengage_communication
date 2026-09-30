@@ -22,11 +22,14 @@ SV_DISPATCH_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_action_dispatch.cpp \
                       $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
 SV_SENSOR_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp \
                     $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
+GEO_PROJ_SOURCES = $(SRCDIR)/de_geo/de_geo_projector.cpp \
+                   $(SRCDIR)/de_common/helpers/helpers.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
 SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
 SV_SENSOR_TEST_SOURCES = test_sv_sensor_lane.cpp
+GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model.o sv_core.o
@@ -34,11 +37,13 @@ SV_PKG_OBJECTS = sv_package_model_io.o sv_package_io.o sv_action_bridge.o
 CAP_OBJECTS = de_capability_registry.o cap_schema.o
 SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
 SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_package_model_sl.o
+GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
 SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
 SV_SENSOR_TEST_OBJECTS = test_sv_sensor_lane.o
+GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -47,10 +52,11 @@ CAP_TARGET = test_cap_registry
 SV_DISPATCH_TARGET = test_sv_dispatch
 SV_PKG_FILE_TARGET = test_sv_package_file
 SV_SENSOR_TARGET = test_sv_sensor_lane
+GEO_PROJ_TARGET = test_static_geo_projection
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-geo-projection clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -63,6 +69,8 @@ sv-dispatch: $(SV_DISPATCH_TARGET)
 sv-package-file: $(SV_PKG_FILE_TARGET)
 
 sv-sensor-lane: $(SV_SENSOR_TARGET)
+
+geo-projection: $(GEO_PROJ_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -118,6 +126,17 @@ $(SV_SENSOR_OBJECTS): $(SV_SENSOR_SOURCES)
 $(SV_SENSOR_TEST_OBJECTS): $(SV_SENSOR_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SENSOR_TEST_SOURCES)
 
+# the static geo projector (TASK-SU-04) + helpers.cpp for
+# get_time_usec_monotonic; __APP__VERSION__ stub for version.h
+$(GEO_PROJ_TARGET): $(GEO_PROJ_OBJECTS) $(GEO_PROJ_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(GEO_PROJ_OBJECTS): $(GEO_PROJ_SOURCES)
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c $(GEO_PROJ_SOURCES)
+
+$(GEO_PROJ_TEST_OBJECTS): $(GEO_PROJ_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(GEO_PROJ_TEST_SOURCES)
+
 run-sv-core: $(SV_CORE_TARGET)
 	./$(SV_CORE_TARGET)
 
@@ -136,18 +155,22 @@ run-sv-package-file: $(SV_PKG_FILE_TARGET)
 run-sv-sensor-lane: $(SV_SENSOR_TARGET)
 	./$(SV_SENSOR_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
+run-geo-projection: $(GEO_PROJ_TARGET)
+	./$(GEO_PROJ_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
 	./$(SV_DISPATCH_TARGET)
 	./$(SV_PKG_FILE_TARGET)
 	./$(SV_SENSOR_TARGET)
+	./$(GEO_PROJ_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(GEO_PROJ_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(GEO_PROJ_TARGET)
 
 help:
 	@echo "Available targets:"

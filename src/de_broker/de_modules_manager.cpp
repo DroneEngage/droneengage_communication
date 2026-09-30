@@ -1,4 +1,5 @@
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 
@@ -18,6 +19,7 @@
 
 
 #include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/cap_schema.hpp"
 #include "./udpCommunicator.hpp"
 #include "./unixDgramCommunicator.hpp"
 #include "../de_common/de_databus/configFile.hpp"
@@ -203,6 +205,38 @@ bool de::comm::CUavosModulesManager::init (const std::string host, int listennin
         andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
             std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_WARNING, text);
     };
+
+    // TASK-SU-04: static "detect" projector - on an FC-less unit de_comm
+    // projects 1078 itself; see updateStaticGeoProjection() for the
+    // activation rule. All its outbound traffic rides the injected
+    // callbacks onto the same paths module traffic takes.
+    CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
+    geo_projector.fn_publish_state = [this](const std::string& ns, const Json_de& s)
+    {
+        // same handling a module's MODULE_STATE (6545) gets: the registry
+        // accepts it only from the ns owner, the supervisor journals it.
+        const Json_de ms = {{"ns", ns}, {"s", s}};
+        CCapabilityRegistry::getInstance().onModuleState(m_module_id, ms);
+        mission_supervisor::CSupervisor::getInstance().onModuleState(m_module_id, ms);
+    };
+    geo_projector.fn_fire_event = [this](const std::string& d, const Json_de& payload)
+    {
+        fireUnitEvent(d, payload);
+    };
+    geo_projector.fn_gimbal_state = []()
+    {
+        // a gimbal module's live angles arrive as its advertised state
+        return CCapabilityRegistry::getInstance().stateOf("gimbal");
+    };
+
+    {
+        de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
+        const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
+        const Json_de geo_cfg =
+            jsonConfig.contains("geo_projection") ? jsonConfig["geo_projection"]
+                                                  : Json_de::object();
+        geo_projector.init(geo_cfg);
+    }
 
     return true;
 }
@@ -924,6 +958,11 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     CCapabilityRegistry::getInstance().onModuleId(
         module_item->module_id, msg_cmd, get_time_usec_monotonic() / 1000);
 
+    // TASK-SU-04: an fcb module (de_mavlink) arriving withdraws de_comm's
+    // static "detect" advert before the fetched advert can clash - never
+    // two "detect" owners on a unit.
+    updateStaticGeoProjection();
+
     return updated;
 }
 
@@ -1106,6 +1145,11 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     CCapabilityRegistry::getInstance().onModuleId(
         module_item->module_id, msg_cmd, get_time_usec_monotonic() / 1000);
 
+    // TASK-SU-04: an fcb module (de_mavlink) arriving withdraws de_comm's
+    // static "detect" advert before the fetched advert can clash - never
+    // two "detect" owners on a unit.
+    updateStaticGeoProjection();
+
     return updated;
 }
 
@@ -1238,56 +1282,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
 
-            if (validateField(cmd, "d", Json_de::value_t::string))
+            // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+            std::string sender;
+            if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
             {
-                // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
-                std::string sender;
-                if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
-                {
-                    sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
-                }
-
-                if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
-                {
-                    // string droneengage event format.
-                    const std::string d = cmd["d"].get<std::string>();
-
-                    if (mission_supervisor::CSupervisor::getInstance().isV2())
-                    {
-                        // v2 engine owns events while a package is loaded:
-                        // route to the supervisor instead of the v1
-                        // fireWaitingCommands (P2-05). reached/current still
-                        // arrive as NAV_ADAPTER_STATUS (6541).
-                        const Json_de payload =
-                            (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
-                          : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
-                                                                          : Json_de::object();
-                        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
-                    }
-                    else
-                    {
-                        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
-                        // dispatch "tr": "reached" module items. d_f_ms received via
-                        // the server path (andruav_parser) never reaches this code.
-                        if ((d == DRONE_MISSION_STARTED)
-                            && cmd.contains("m") && cmd["m"].is_object()
-                            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
-                        {
-                            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
-                                std::to_string(cmd["m"]["sequence"].get<int>()));
-                        }
-
-                        if (cmd.contains("m") && cmd["m"].is_object())
-                        {
-                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
-                        }
-                        else
-                        {
-                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
-                        }
-                    }
-                }
+                sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
+            dispatchDroneEvent(cmd, sender);
             
             if (!intermodule_msg)
             {
@@ -1483,16 +1484,38 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
             [[fallthrough]];
 
+        case TYPE_AndruavMessage_AI_Recognition_ACTION:
+        case TYPE_AndruavMessage_AI_Recognition_STATUS:
+        case TYPE_AndruavMessage_AI_Recognition_TargetLocation:
+        {
+            // TASK-SU-04: while the static projector owns "detect" (no fcb
+            // module), de_comm consumes the AI stream itself - class list
+            // (1077), selected classes (1076) and the best-object box
+            // (1078). Routing is unchanged: default still forwards to the
+            // subscribed modules (de_tracker, de_mavlink, ...).
+            CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
+            if (geo_projector.isActive())
+            {
+                if (message_type == TYPE_AndruavMessage_AI_Recognition_TargetLocation)
+                    geo_projector.onAITargetLocation(ms);
+                else if (message_type == TYPE_AndruavMessage_AI_Recognition_STATUS)
+                    geo_projector.onAIStatus(ms);
+                else
+                    geo_projector.onAIAction(ms);
+            }
+            [[fallthrough]];
+        }
+
         default:
         {
             /**
-             * @brief 
+             * @brief
              *      The default section uses the concept of [intermodule_msg] where messages are not forwarded to server
              *  if it is marked intermodule_msg=true as it should be processed by other modules only.
              *  if (intermodule_msg = false) then it will NOT be processed internally UNLESS it is catched before in previous "cases"
-             * 
+             *
              */
-            
+
 
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY)!=false) // backward compatibility
             {
@@ -1500,7 +1523,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             }
 
             if (!intermodule_msg)
-            {   
+            {
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, actual_useful_size, is_system, is_binary, target_id, message_type, ms);
             }
             else
@@ -1658,56 +1681,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
 
-            if (validateField(cmd, "d", Json_de::value_t::string))
+            // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+            std::string sender;
+            if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
             {
-                // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
-                std::string sender;
-                if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
-                {
-                    sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
-                }
-
-                if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
-                {
-                    // string droneengage event format.
-                    const std::string d = cmd["d"].get<std::string>();
-
-                    if (mission_supervisor::CSupervisor::getInstance().isV2())
-                    {
-                        // v2 engine owns events while a package is loaded:
-                        // route to the supervisor instead of the v1
-                        // fireWaitingCommands (P2-05). reached/current still
-                        // arrive as NAV_ADAPTER_STATUS (6541).
-                        const Json_de payload =
-                            (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
-                          : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
-                                                                          : Json_de::object();
-                        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
-                    }
-                    else
-                    {
-                        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
-                        // dispatch "tr": "reached" module items. d_f_ms received via
-                        // the server path (andruav_parser) never reaches this code.
-                        if ((d == DRONE_MISSION_STARTED)
-                            && cmd.contains("m") && cmd["m"].is_object()
-                            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
-                        {
-                            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
-                                std::to_string(cmd["m"]["sequence"].get<int>()));
-                        }
-
-                        if (cmd.contains("m") && cmd["m"].is_object())
-                        {
-                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
-                        }
-                        else
-                        {
-                            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
-                        }
-                    }
-                }
+                sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
+            dispatchDroneEvent(cmd, sender);
             
             if (!intermodule_msg)
             {
@@ -1902,6 +1882,28 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             if (mission_supervisor::CSupervisor::getInstance().isV2())
                 mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
             [[fallthrough]];
+
+        case TYPE_AndruavMessage_AI_Recognition_ACTION:
+        case TYPE_AndruavMessage_AI_Recognition_STATUS:
+        case TYPE_AndruavMessage_AI_Recognition_TargetLocation:
+        {
+            // TASK-SU-04: while the static projector owns "detect" (no fcb
+            // module), de_comm consumes the AI stream itself - class list
+            // (1077), selected classes (1076) and the best-object box
+            // (1078). Routing is unchanged: default still forwards to the
+            // subscribed modules (de_tracker, de_mavlink, ...).
+            CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
+            if (geo_projector.isActive())
+            {
+                if (message_type == TYPE_AndruavMessage_AI_Recognition_TargetLocation)
+                    geo_projector.onAITargetLocation(ms);
+                else if (message_type == TYPE_AndruavMessage_AI_Recognition_STATUS)
+                    geo_projector.onAIStatus(ms);
+                else
+                    geo_projector.onAIAction(ms);
+            }
+            [[fallthrough]];
+        }
 
         default:
         {
@@ -2340,6 +2342,21 @@ Json de::comm::CUavosModulesManager::getModuleListAsJSON ()
  */
 bool de::comm::CUavosModulesManager::sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms)
 {
+    // TASK-SU-04: a namespace owned by de_comm itself (the static "detect"
+    // projector while no fcb module exists) runs in-process - the invoke
+    // is handled locally and the 6544-shaped result is fed straight back
+    // to the supervisor. Runs before the lock: the result path re-enters
+    // the supervisor on this thread.
+    if ((message_type == TYPE_AndruavMessage_CAPABILITY_INVOKE)
+        && (module_id == m_module_id))
+    {
+        const Json_de result =
+            CStaticGeoProjector::getInstance().onLocalInvoke(ms);
+        mission_supervisor::CSupervisor::getInstance().onCapabilityResult(
+            m_module_id, result);
+        return true;
+    }
+
     const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
 
     auto it = m_modules_list.find(module_id);
@@ -2450,6 +2467,147 @@ void de::comm::CUavosModulesManager::updateStaticLocation ()
     const std::string text = json_msg.dump();
     processIncommingServerMessage (std::string(), TYPE_AndruavModule_Location_Info,
                                    text.c_str(), text.length(), std::string("de_comm"));
+}
+
+
+/**
+ * @brief TASK-SU-04: keep the static "detect" projector aligned with
+ * reality. Pushed: geo_projection.enabled + mount_height_m, a configured
+ * "location" and NO alive fcb module (de_mavlink owns "detect" when it is
+ * present - README E5/S14, never two owners on a unit). The advert lives
+ * in the capability registry under de_comm's own module id, so the GCS
+ * sees it like any module advert and the supervisor's invokes route back
+ * through sendIntermoduleToModule(m_module_id).
+ */
+void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
+{
+    CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
+
+    bool want = false;
+    if (geo_projector.isConfigured())
+    {
+        STATIC_LOCATION loc;
+        if (readStaticLocationConfig(loc)
+            && !hasAliveModuleOfClass(MODULE_CLASS_FCB))
+        {
+            want = true;
+            // fixed pose: configured location lat/lng + heading
+            geo_projector.setPose(loc.latitude / 1e7, loc.longitude / 1e7,
+                                  loc.yaw_cdeg / 100.0);
+        }
+    }
+
+    if (want == geo_projector.isActive()) return;
+
+    if (want)
+    {
+        const std::string advert_str = geo_projector.buildAdvert().dump();
+        CCapabilityRegistry::getInstance().onModuleCaps(
+            m_module_id,
+            Json_de{
+                {"caps", Json_de::array({advert_str})},
+                {"ch",   de::comm::capAdvertHash({advert_str})}
+            },
+            get_time_usec_monotonic() / 1000);
+        geo_projector.onAdvertised(true);
+
+        // publish the initial state so the GCS sees "enabled" right away
+        geo_projector.publishState("detect",
+                                 {{"enabled", geo_projector.isEnabled()}});
+        std::cout << _LOG_CONSOLE_BOLD_TEXT << "Module Found: "
+                  << _SUCCESS_CONSOLE_BOLD_TEXT_ << "detect (static geo projector)"
+                  << _INFO_CONSOLE_TEXT << "  id-" << m_module_id
+                  << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    }
+    else
+    {
+        // withdraw: drops the entries + state and lets clash-refused
+        // modules be re-fetched so de_mavlink takes "detect" cleanly
+        CCapabilityRegistry::getInstance().onModuleRemoved(m_module_id);
+        geo_projector.onAdvertised(false);
+
+        std::cout << _LOG_CONSOLE_BOLD_TEXT << "Module Gone: "
+                  << _ERROR_CONSOLE_BOLD_TEXT_ << "detect (static geo projector)"
+                  << _INFO_CONSOLE_TEXT << " - an fcb module owns detect now"
+                  << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    }
+}
+
+
+/**
+ * @brief droneengage event handling shared by the Sync_EventFire cases
+ * and locally-generated unit events (TASK-SU-04). sender is the
+ * envelope's sender for bus traffic and "de_comm" for local ones.
+ */
+void de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender)
+{
+    if (!validateField(cmd, "d", Json_de::value_t::string)) return;
+
+    // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+    if (!mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
+    {
+        return;
+    }
+
+    // string droneengage event format.
+    const std::string d = cmd["d"].get<std::string>();
+
+    if (mission_supervisor::CSupervisor::getInstance().isV2())
+    {
+        // v2 engine owns events while a package is loaded:
+        // route to the supervisor instead of the v1
+        // fireWaitingCommands (P2-05). reached/current still
+        // arrive as NAV_ADAPTER_STATUS (6541).
+        const Json_de payload =
+            (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
+          : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
+                                                          : Json_de::object();
+        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
+    }
+    else
+    {
+        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
+        // dispatch "tr": "reached" module items. d_f_ms received via
+        // the server path (andruav_parser) never reaches this code.
+        if ((d == DRONE_MISSION_STARTED)
+            && cmd.contains("m") && cmd["m"].is_object()
+            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
+        {
+            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
+                std::to_string(cmd["m"]["sequence"].get<int>()));
+        }
+
+        if (cmd.contains("m") && cmd["m"].is_object())
+        {
+            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
+        }
+        else
+        {
+            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
+        }
+    }
+}
+
+
+/**
+ * @brief fire a unit-local droneengage event exactly as if a module had
+ * sent TYPE_AndruavMessage_Sync_EventFire: same dedupe ("n"), same
+ * supervisor path. Used by the static geo projector (TASK-SU-04).
+ */
+void de::comm::CUavosModulesManager::fireUnitEvent (const std::string& d, const Json_de& payload)
+{
+    const uint64_t ms_epoch = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    static uint64_t s_event_counter = 0;
+    const Json cmd =
+    {
+        {"d",  d},
+        {"ed", payload},
+        {"n",  std::to_string(ms_epoch) + "-" + std::to_string(++s_event_counter)}
+    };
+
+    dispatchDroneEvent(cmd, "de_comm");
 }
 
 

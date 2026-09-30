@@ -22,6 +22,7 @@ using Json = nlohmann::json;
 #include "unixDgramCommunicator.hpp"
 #include "andruav_message_buffer.hpp"
 #include "de_capability_registry.hpp"
+#include "../de_geo/de_geo_projector.hpp"
 
 
 #define MODULE_CLASS_COMM                       "comm"
@@ -230,6 +231,25 @@ namespace comm
              */
             void updateStaticLocation ();
 
+            /**
+             * @brief TASK-SU-04: keep the static "detect" projector's
+             * advert aligned with reality. Active only while
+             * geo_projection.enabled (+mount_height_m), a "location" is
+             * configured AND no alive fcb module exists; an fcb
+             * registration withdraws the advert immediately so de_mavlink
+             * stays the sole "detect" owner (README E5). Called once a
+             * second from the scheduler and at the end of
+             * handleModuleRegistration.
+             */
+            void updateStaticGeoProjection ();
+
+            /**
+             * @brief feed a locally-generated droneengage event (e.g. the
+             * static projector's detect.detected) through the exact same
+             * path a module's TYPE_AndruavMessage_Sync_EventFire takes.
+             */
+            void fireUnitEvent (const std::string& d, const Json_de& payload);
+
         public:
 
             void setMessageOnReceive (void (*onReceive)(const char *, int len))
@@ -285,6 +305,14 @@ namespace comm
              * m_last_module_location_time for updateStaticLocation().
              */
             void updateUnitLocationFromModule (const Json_de& ms);
+
+            /**
+             * @brief shared Sync_EventFire handling used by both
+             * parseIntermoduleMessage variants and fireUnitEvent():
+             * dedupe/scope via acceptExternalEvent, then v2 supervisor or
+             * the v1 fireWaitingCommands path.
+             */
+            void dispatchDroneEvent (const Json& cmd, const std::string& sender);
 
         private:
 

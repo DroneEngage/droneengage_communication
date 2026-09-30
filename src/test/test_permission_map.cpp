@@ -2,9 +2,10 @@
  * Permission-map tests (TASK-P4A-01).
  *
  * Covers the Phase-4A fleet-coordination types 1090-1094 in
- * fn_checkMessagePermission(): unit senders always pass (drone->drone
- * traffic is ungated), a GCS sender needs PERMISSION_ALLOW_GCS_WP_CONTROL
- * on 1090/1093/1094 and is dropped outright on 1091/1092. Also exercises
+ * fn_checkMessagePermission(): unit senders pass 1090-1092 ungated
+ * (drone->drone traffic), a GCS sender needs PERMISSION_ALLOW_GCS_WP_CONTROL
+ * on 1090 and is dropped outright on 1091/1092. 1093/1094 are GCS commands
+ * and need WP_CONTROL from every sender, announced or not. Also exercises
  * the surrounding gates that must stay unchanged: comm-server bypass,
  * view-mode gate, and the RemoteExecute sub-command unwrap.
  *
@@ -59,16 +60,27 @@ int main()
     const uint32_t GCS_ONLY = PERMISSION_ALLOW_GCS;                       // no action bits
     const uint32_t GCS_WP   = PERMISSION_ALLOW_GCS | PERMISSION_ALLOW_GCS_WP_CONTROL;
 
-    // ── Unit senders: ungated on the whole 1090-1094 range ───────────
+    // ── Unit senders: ungated on 1090-1092 ───────────────────────────
     {
         bool all_pass = true;
         for (int t = TYPE_AndruavMessage_DE_EVENT;
-             t <= TYPE_AndruavMessage_DE_OP_CONTROL; ++t)
+             t <= TYPE_AndruavMessage_DE_ROSTER; ++t)
         {
             all_pass &= fn_checkMessagePermission(makeMsg(UNIT, NONE), t);
         }
-        check(all_pass, "unit sender passes 1090-1094 with no action bits");
+        check(all_pass, "unit sender passes 1090-1092 with no action bits");
     }
+
+    // ── 1093/1094 are GCS commands: WP_CONTROL from any sender ───────
+    check(!fn_checkMessagePermission(makeMsg(UNIT, NONE),
+                                     TYPE_AndruavMessage_DE_WORLD),
+          "unit-flagged sender without WP_CONTROL rejected on 1093");
+    check(!fn_checkMessagePermission(makeMsg(GHOST, GCS_ONLY),
+                                     TYPE_AndruavMessage_DE_OP_CONTROL),
+          "unannounced sender without WP_CONTROL rejected on 1094");
+    check(fn_checkMessagePermission(makeMsg(GHOST, GCS_WP),
+                                    TYPE_AndruavMessage_DE_OP_CONTROL),
+          "unannounced sender with WP_CONTROL passes 1094");
     check(fn_checkMessagePermission(makeMsg(STATIC, NONE),
                                     TYPE_AndruavMessage_DE_EVENT),
           "static de_comm-only unit passes 1090");

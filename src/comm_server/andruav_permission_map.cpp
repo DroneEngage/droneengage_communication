@@ -19,8 +19,8 @@ static const std::unordered_map<int, uint32_t> s_permissionMap = {
     {TYPE_AndruavMessage_Upload_DE_Mission,        PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_DE_Package_Upload,        PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_DE_Supervisor_Action,     PERMISSION_ALLOW_GCS_WP_CONTROL},
-    // Phase-4A fleet coordination (TASK-P4A-01): the GCS->unit direction
-    // is WP_CONTROL-gated; unit senders bypass the map below.
+    // Phase-4A fleet coordination (TASK-P4A-01): 1093/1094 are GCS commands
+    // and always need WP_CONTROL; 1090 needs it only from a GCS sender.
     {TYPE_AndruavMessage_DE_EVENT,                 PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_DE_WORLD,                 PERMISSION_ALLOW_GCS_WP_CONTROL},
     {TYPE_AndruavMessage_DE_OP_CONTROL,            PERMISSION_ALLOW_GCS_WP_CONTROL},
@@ -171,25 +171,23 @@ bool fn_checkMessagePermission(const Json_de &jsonMessage, int command_type)
         return (effective_command == TYPE_AndruavMessage_ID);
     }
 
-    // Phase-4A fleet coordination types (TASK-P4A-01): gated by sender
-    // role rather than by permission bits alone. A unit sender always
-    // passes — drone -> drone traffic is ungated just like every other
-    // DRONE_TO_DRONE type (e.g. SWARM_MAVLINK), so a drone -> drone
-    // 1090/1091/1092/1093 passes even on a unit account that carries no
-    // GCS action bits.
+    // Phase-4A fleet coordination types (TASK-P4A-01).
     //
-    // "From a GCS" is detected from the local party registry: every party
-    // that announced itself with TYPE_AndruavMessage_ID has its "GS" flag
-    // recorded in unit_info.is_gcs. A party that has not sent an ID yet
-    // defaults to is_gcs=false and is treated as a unit — the same
-    // unknown-sender posture the rest of this module takes (it requests
-    // the ID and keeps processing).
+    // 1093 (DE_WORLD) and 1094 (DE_OP_CONTROL) are only ever *received*
+    // by a unit from a GCS (unit 1094 replies are addressed to the GCS,
+    // never consumed by de_comm), so they skip the role check and always
+    // need PERMISSION_ALLOW_GCS_WP_CONTROL. The role check relies on the
+    // sender's self-declared "GS" flag and treats an unannounced party as
+    // a unit; letting it bypass these would let any GCS start/abort a run
+    // or confirm targets without WP_CONTROL.
     //
-    // A GCS sender: DE_EVENT_ACK (1091) and DE_ROSTER (1092) are dropped
-    // outright (units only); 1090/1093/1094 fall through to the map,
-    // which requires PERMISSION_ALLOW_GCS_WP_CONTROL.
+    // 1090/1091/1092 are unit traffic: a unit sender passes ungated
+    // (drone -> drone, like SWARM_MAVLINK). "From a GCS" comes from the
+    // party registry (unit_info.is_gcs, set from the ID message "GS" flag;
+    // unannounced parties default to unit). A GCS sender is dropped on
+    // 1091/1092 and needs WP_CONTROL on 1090 (manual fire).
     if ((effective_command >= TYPE_AndruavMessage_DE_EVENT)
-        && (effective_command <= TYPE_AndruavMessage_DE_OP_CONTROL))
+        && (effective_command <= TYPE_AndruavMessage_DE_ROSTER))
     {
         bool sender_is_gcs = false;
         if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER,
@@ -210,7 +208,7 @@ bool fn_checkMessagePermission(const Json_de &jsonMessage, int command_type)
         {
             return false; // units only
         }
-        // 1090/1093/1094 from a GCS continue to the map check below.
+        // 1090 from a GCS continues to the map check below.
     }
 
     if (required == 0)

@@ -23,6 +23,7 @@ src/test/test_sv_core
 src/test/test_sv_package
 src/test/test_cap_registry
 src/test/test_sv_dispatch
+src/test/test_sv_package_file
 src/test/*.o
 de_package.json
 de_run.last.json

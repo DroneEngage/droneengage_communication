@@ -32,6 +32,7 @@
 
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "sv_types.hpp"
+#include "sv_package_file.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
 #include "sv_action_bridge.hpp"
@@ -161,6 +162,7 @@ class CSupervisor
                               const std::string& pkg_text, const std::string& hash);
         void persistPackage (const std::string& pkg_text, const std::string& hash);
         void deletePackageFile ();
+        void rollbackPackageFile ();
         void loadPackageFileAtBoot ();
         // -------- P2-11 run persistence + boot re-sync
         void onPersistRequest ();       // PERSIST command -> write/delete/final
@@ -186,6 +188,8 @@ class CSupervisor
         CSupervisorCore  m_core;
 
         std::string      m_package_file_path;   // config de_package_file
+        // restores the previous package file when a new load fails
+        SvPackageFileGuard m_package_file_guard;
         std::string      m_run_file_path;       // config de_run_file
 
         // P2-11: coalesced run-state writes (<= 5/s, latest wins)

@@ -123,6 +123,7 @@ void CSupervisor::init ()
     if (validateField(jsonConfig, "de_package_file", Json_de::value_t::string))
     {
         m_package_file_path = jsonConfig["de_package_file"].get<std::string>();
+        m_package_file_guard.setPath(m_package_file_path);
     }
     else
     {
@@ -396,7 +397,13 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         errorToGcs("missing capability: " + ns, NOTIFICATION_TYPE_WARNING);
     }
 
-    // persist atomically before the FC write; deleted again if the load fails
+    // persist atomically before the FC write. A failed load puts back the
+    // previous package's file (the core keeps that package READY) or
+    // deletes it when there was none.
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_package_file_guard.begin(m_core.hasPackage());
+    }
     persistPackage(pkg_text, hash);
     {
         // P2-11: a new package replaces the run context - an armed boot
@@ -412,7 +419,7 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         const SvMission* start_m = svPagedStartMission(pkg);
         if (start_m == nullptr)
         {
-            deletePackageFile();
+            rollbackPackageFile();
             errorToGcs("sv_force_paged: package has no FC segments");
             return;
         }
@@ -890,6 +897,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     cmds = m_core.onPackageLoaded(pkg);
+                    m_package_file_guard.commit();
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -905,7 +913,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 const SvMission* start_m = svPagedStartMission(pkg);
                 if (start_m == nullptr)
                 {
-                    deletePackageFile();
+                    rollbackPackageFile();
                     journalAppend("nav load failed: ack:4 and package has no FC segments");
                     errorToGcs("FC mission load failed: " + err);
                     return;
@@ -916,7 +924,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
             else
             {
-                deletePackageFile();
+                rollbackPackageFile();
                 journalAppend("nav load failed: " + err);
                 errorToGcs("FC mission load failed: " + err);
             }
@@ -1515,7 +1523,7 @@ void CSupervisor::onTick ()
     if (probe_hello) sendNavAction({{"a", "hello"}});
     if (load_timed_out)
     {
-        deletePackageFile();
+        rollbackPackageFile();
         errorToGcs("FC mission load timed out - package not loaded");
     }
     execCommands(cmds);
@@ -2156,6 +2164,26 @@ void CSupervisor::deletePackageFile ()
 {
     std::error_code ec;
     std::filesystem::remove(m_package_file_path, ec);
+    // the package is unloaded: a pending load that fails later must not
+    // bring it back
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_package_file_guard.forgetPrevious();
+}
+
+
+/**
+ * @brief a new package load failed: the core still holds the previous
+ * package (if any), so its file comes back instead of being deleted.
+ */
+void CSupervisor::rollbackPackageFile ()
+{
+    bool restored;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        restored = m_package_file_guard.rollback();
+    }
+    if (restored)
+        journalAppend("previous package file restored");
 }
 
 

@@ -40,10 +40,11 @@ SV_CORE_TARGET = test_sv_core
 SV_PKG_TARGET = test_sv_package
 CAP_TARGET = test_cap_registry
 SV_DISPATCH_TARGET = test_sv_dispatch
+SV_PKG_FILE_TARGET = test_sv_package_file
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch run-sv-core run-sv-package run-cap-registry run-sv-dispatch clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file clean help
 
-all: sv-core sv-package cap-registry sv-dispatch
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -52,6 +53,12 @@ sv-package: $(SV_PKG_TARGET)
 cap-registry: $(CAP_TARGET)
 
 sv-dispatch: $(SV_DISPATCH_TARGET)
+
+sv-package-file: $(SV_PKG_FILE_TARGET)
+
+# header-only: de_package_file restore on a failed load (review 6.1)
+$(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_package_file.cpp
 
 $(SV_CORE_TARGET): $(SV_OBJECTS) $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
@@ -104,16 +111,20 @@ run-cap-registry: $(CAP_TARGET)
 run-sv-dispatch: $(SV_DISPATCH_TARGET)
 	./$(SV_DISPATCH_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch
+run-sv-package-file: $(SV_PKG_FILE_TARGET)
+	./$(SV_PKG_FILE_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
 	./$(SV_DISPATCH_TARGET)
+	./$(SV_PKG_FILE_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -126,6 +137,7 @@ help:
 	@echo "  run-sv-package - Build and run the package IO test"
 	@echo "  run-cap-registry - Build and run the capability registry test"
 	@echo "  run-sv-dispatch  - Build and run the action dispatch test"
+	@echo "  run-sv-package-file - Build and run the package file restore test"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

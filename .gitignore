@@ -34,3 +34,4 @@ de_comm.config.module.p210.json
 demo_state/
 src/test/*.d
 src/test/test_static_geo_projection
+src/test/test_permission_map

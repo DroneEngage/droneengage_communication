@@ -24,12 +24,16 @@ SV_SENSOR_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp \
                     $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
 GEO_PROJ_SOURCES = $(SRCDIR)/de_geo/de_geo_projector.cpp \
                    $(SRCDIR)/de_common/helpers/helpers.cpp
+PERM_SOURCES = $(SRCDIR)/comm_server/andruav_permission_map.cpp \
+               $(SRCDIR)/comm_server/andruav_unit.cpp \
+               $(SRCDIR)/de_common/helpers/helpers.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
 SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
 SV_SENSOR_TEST_SOURCES = test_sv_sensor_lane.cpp
 GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
+PERM_TEST_SOURCES = test_permission_map.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model.o sv_core.o
@@ -38,12 +42,14 @@ CAP_OBJECTS = de_capability_registry.o cap_schema.o
 SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
 SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_package_model_sl.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
+PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
 SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
 SV_SENSOR_TEST_OBJECTS = test_sv_sensor_lane.o
 GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
+PERM_TEST_OBJECTS = test_permission_map.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -53,10 +59,11 @@ SV_DISPATCH_TARGET = test_sv_dispatch
 SV_PKG_FILE_TARGET = test_sv_package_file
 SV_SENSOR_TARGET = test_sv_sensor_lane
 GEO_PROJ_TARGET = test_static_geo_projection
+PERM_TARGET = test_permission_map
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-geo-projection clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection permission-map run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-geo-projection run-permission-map clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection permission-map
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -71,6 +78,8 @@ sv-package-file: $(SV_PKG_FILE_TARGET)
 sv-sensor-lane: $(SV_SENSOR_TARGET)
 
 geo-projection: $(GEO_PROJ_TARGET)
+
+permission-map: $(PERM_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -137,6 +146,19 @@ $(GEO_PROJ_OBJECTS): $(GEO_PROJ_SOURCES)
 $(GEO_PROJ_TEST_OBJECTS): $(GEO_PROJ_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(GEO_PROJ_TEST_SOURCES)
 
+# the permission map + the party registry (is_gcs lookup);
+# -I../3rdparty for the plog headers pulled in by andruav_unit.hpp;
+# __APP__VERSION__ stub for version.h via helpers.cpp
+$(PERM_TARGET): $(PERM_OBJECTS) $(PERM_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(PERM_OBJECTS): $(PERM_SOURCES)
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c $(PERM_SOURCES) && \
+	mv helpers.o helpers_perm.o
+
+$(PERM_TEST_OBJECTS): $(PERM_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c $(PERM_TEST_SOURCES)
+
 run-sv-core: $(SV_CORE_TARGET)
 	./$(SV_CORE_TARGET)
 
@@ -158,7 +180,10 @@ run-sv-sensor-lane: $(SV_SENSOR_TARGET)
 run-geo-projection: $(GEO_PROJ_TARGET)
 	./$(GEO_PROJ_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection
+run-permission-map: $(PERM_TARGET)
+	./$(PERM_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane geo-projection permission-map
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -166,11 +191,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_PKG_FILE_TARGET)
 	./$(SV_SENSOR_TARGET)
 	./$(GEO_PROJ_TARGET)
+	./$(PERM_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(GEO_PROJ_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(GEO_PROJ_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -184,6 +210,7 @@ help:
 	@echo "  run-cap-registry - Build and run the capability registry test"
 	@echo "  run-sv-dispatch  - Build and run the action dispatch test"
 	@echo "  run-sv-package-file - Build and run the package file restore test"
+	@echo "  run-permission-map - Build and run the permission-map test (P4A-01)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

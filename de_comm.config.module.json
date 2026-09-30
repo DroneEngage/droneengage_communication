@@ -49,11 +49,11 @@
     
     // "de_plan_file" is optional; path where the uploaded DE plan is persisted.
     // Default: "de_plan.json" in the process working directory.
-    // "de_plan_file"             : "de_plan.json",
+    "de_plan_file"             : "de_plan.json",
 
     // "de_package_file" is optional; path where the uploaded de.package/2
     // is persisted. Default: "de_package.json" next to de_plan_file.
-    // "de_package_file"          : "de_package.json",
+    "de_package_file"          : "de_package.json",
 
     // "sv_force_paged" is optional and default value is false.
     // When true the mission supervisor always runs in paged mode: the FC
@@ -69,7 +69,7 @@
     // on every state change, <= 5 writes/s. Default: "de_run.json" next
     // to de_package_file. Deleted on clear/new package/COMPLETED/STOPPED
     // (the terminal snapshot is kept as de_run.last.json).
-    // "de_run_file"              : "de_run.json",
+    "de_run_file"              : "de_run.json",
 
     // "sv_comm_lost_s" is optional, default 20. Seconds the comm link may
     // stay offline before the package's "comm_lost" handler fires.
@@ -84,7 +84,8 @@
     // <pkg-hash-prefix>.pre.log before the first run). Lines are
     // "<unix_ms> <engine> <mission|-> <seq|-> <KIND> <message>"; fsync at
     // most once a second, newest 20 files kept. Default: ./journal/
-    // (relative paths resolve against de_comm's working directory).
+    // Relative paths in de_plan_file, de_package_file, de_run_file and
+    // de_journal_dir resolve against de_comm's working directory.
     "de_journal_dir"           : "./journal/",
 
     // Static location configuration

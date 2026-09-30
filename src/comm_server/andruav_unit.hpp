@@ -72,7 +72,11 @@ typedef struct ANDRUAV_UNIT_LOCATION_TAG{
     uint16_t yaw; /*< [cdeg] Yaw in earth frame from north. Use 0 if this GPS does not provide yaw. Use 65535 if this GPS is configured to provide yaw and is currently unable to provide it. Use 36000 for north.*/
 
     bool is_valid = false;
-    bool is_new = false;   
+    bool is_new = false;
+    /*< true while this location comes from de_comm's configured
+        "baselocation" (no module reported a 9102 for 3 s). Cleared on
+        the next module-reported 9102. */
+    bool is_static = false;
 } ANDRUAV_UNIT_LOCATION;
 
 typedef struct ANDRUAV_UNIT_INFO_TAG{

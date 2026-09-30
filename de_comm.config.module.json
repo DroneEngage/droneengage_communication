@@ -88,12 +88,22 @@
     // de_journal_dir resolve against de_comm's working directory.
     "de_journal_dir"           : "./journal/",
 
-    // Static location configuration
+    // Static location configuration. Seeds the unit position at startup;
+    // when no module reports a 9102 for 3 s, de_comm publishes it as the
+    // unit position (9102 to modules + GPS to GCS) once a second. A
+    // module-reported position (e.g. de_mavlink) always wins.
+    // lat/lng are in E7 (degrees * 1e7), alt_abs/alt_rel in mm (AMSL /
+    // above home). Optional extras: "heading" in degrees (0 = north,
+    // reported as yaw in cdeg) and "acc_mm" position uncertainty in mm.
+    // The legacy key "baselocation" {lat,lng,alt,heading,acc_mm} is still
+    // accepted when "location" is absent.
     "location": {
         "lng": 1491659260,
         "lat": -353538460,
         "alt_abs": 120000,
         "alt_rel": 120000
+        // ,"heading": 90
+        // ,"acc_mm": 0
     }
     
     //"allow_temp":               cat /sys/class/thermal/thermal_zone0

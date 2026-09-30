@@ -158,11 +158,16 @@ void scheduler ()
                 }
             }
 
+            // TASK-SU-03: when no module reports a 9102 for 3 s, publish
+            // the configured "baselocation" as the unit position (own
+            // location_info + a 9102 broadcast to subscribed modules).
+            cUavosModulesManager.updateStaticLocation();
+
             // Send location info periodically if this is a control unit and location is valid
             de::CAndruavUnitMe& andruavMe = de::CAndruavUnitMe::getInstance();
             de::ANDRUAV_UNIT_INFO& unit_info = andruavMe.getUnitInfo();
             de::ANDRUAV_UNIT_LOCATION& location_info = andruavMe.getUnitLocationInfo();
-            
+
             if (unit_info.vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT && location_info.is_valid)
             {
                 andruav_facade.sendLocationInfo("");
@@ -430,9 +435,21 @@ void initBaseLocation()
                 {
                     location_info.altitude_relative = location["alt_rel"].get<int>();
                 }
-                
+
+                // optional extras of the merged static location (TASK-SU-03):
+                // heading in degrees -> yaw in cdeg, acc_mm -> h_acc.
+                if (location.contains("heading"))
+                {
+                    location_info.yaw = static_cast<uint16_t>(location["heading"].get<double>() * 100.0);
+                }
+                if (location.contains("acc_mm"))
+                {
+                    location_info.h_acc = location["acc_mm"].get<uint32_t>();
+                }
+
                 location_info.is_new = true;
                 location_info.is_valid = true;
+                location_info.is_static = true;
                 
                 std::cout << _LOG_CONSOLE_BOLD_TEXT << "Static Location initialized: " 
                           << _INFO_CONSOLE_TEXT << "lat=" << location_info.latitude 

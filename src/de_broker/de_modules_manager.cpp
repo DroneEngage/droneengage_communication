@@ -37,7 +37,7 @@
 
 
 
-static std::recursive_mutex g_i_mutex; 
+static std::recursive_mutex g_i_mutex;
 // leaf lock for m_modules_list inserts vs. the lock-free readers the
 // Supervisor calls from its own thread (hasAliveModuleOfClass,
 // aliveModuleIdsOfClass). Never held while calling out, so it cannot
@@ -45,8 +45,73 @@ static std::recursive_mutex g_i_mutex;
 // would: handleOnAndruavServerConnection holds g_i_mutex and enters the
 // Supervisor, while the Supervisor holds its lock in missingCapabilities).
 static std::mutex g_modules_list_mutex;
-static std::mutex g_i_mutex_process; 
-static std::mutex g_i_mutex_process2; 
+static std::mutex g_i_mutex_process;
+static std::mutex g_i_mutex_process2;
+
+
+/**
+ * @brief the configured static unit position (merged "location" config).
+ */
+typedef struct STATIC_LOCATION_TAG
+{
+    bool     valid      = false;
+    int32_t  latitude   = 0;   // [degE7]
+    int32_t  longitude  = 0;   // [degE7]
+    int32_t  alt_abs    = 0;   // [mm] AMSL
+    int32_t  alt_rel    = 0;   // [mm] above home
+    uint32_t acc_mm     = 0;   // [mm] position uncertainty
+    uint16_t yaw_cdeg   = 0;   // [cdeg] heading * 100
+} STATIC_LOCATION;
+
+
+/**
+ * @brief reads the configured static unit position into @p loc.
+ * "location" {lat,lng (E7); alt_abs,alt_rel (mm); heading (deg);
+ * acc_mm (mm)} is canonical; a legacy "baselocation" {lat,lng,alt,
+ * heading,acc_mm} is still accepted when "location" is absent, with
+ * "alt" feeding both alt fields.
+ * @return false when no usable static position is configured.
+ */
+static bool readStaticLocationConfig (STATIC_LOCATION& loc)
+{
+    de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
+    const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
+
+    const Json_de* src = nullptr;
+    bool legacy = false;
+    if (jsonConfig.contains("location") && jsonConfig["location"].is_object())
+    {
+        src = &jsonConfig["location"];
+    }
+    else if (jsonConfig.contains("baselocation") && jsonConfig["baselocation"].is_object())
+    {
+        src = &jsonConfig["baselocation"];
+        legacy = true;
+    }
+    if (src == nullptr) return false;
+    if ((!src->contains("lat")) || (!src->contains("lng"))) return false;
+
+    loc.latitude  = (*src)["lat"].get<int32_t>();
+    loc.longitude = (*src)["lng"].get<int32_t>();
+    if (legacy)
+    {
+        loc.alt_abs = src->contains("alt") ? (*src)["alt"].get<int32_t>() : 0;
+        loc.alt_rel = loc.alt_abs;
+    }
+    else
+    {
+        loc.alt_abs = src->contains("alt_abs") ? (*src)["alt_abs"].get<int32_t>() : 0;
+        loc.alt_rel = src->contains("alt_rel") ? (*src)["alt_rel"].get<int32_t>() : loc.alt_abs;
+    }
+    loc.acc_mm   = src->contains("acc_mm") ? (*src)["acc_mm"].get<uint32_t>() : 0;
+    // heading is in degrees (0 = north); the 9102 "y" field is cdeg.
+    loc.yaw_cdeg = src->contains("heading")
+                        ? static_cast<uint16_t>((*src)["heading"].get<double>() * 100.0)
+                        : 0;
+
+    loc.valid = true;
+    return true;
+}
 
 
 void de::comm::CUavosModulesManager::onReceive (const char * message, int len, struct sockaddr_in * sock)
@@ -1310,45 +1375,8 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
               This message can be sent from any module who owns any information about location and motion.
             */
             
-            CAndruavUnitMe& m_andruavMe = CAndruavUnitMe::getInstance();
-            ANDRUAV_UNIT_LOCATION&  location_info = m_andruavMe.getUnitLocationInfo();
+            updateUnitLocationFromModule (ms);
 
-            // Use base location from config if available, otherwise use message values
-            de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
-            const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
-            
-            if (jsonConfig.contains("baselocation") && jsonConfig["baselocation"].is_object())
-            {
-                const auto& baselocation = jsonConfig["baselocation"];
-                if (baselocation.contains("lat") && baselocation.contains("lng"))
-                {
-                    location_info.latitude                      = baselocation["lat"].get<int>();
-                    location_info.longitude                     = baselocation["lng"].get<int>();
-                    location_info.altitude                      = baselocation.contains("alt") ? baselocation["alt"].get<int>() : 0;
-                }
-                else
-                {
-                    // Fallback to message values if base location is not properly configured
-                    location_info.latitude                      = ms["la"].get<int>();
-                    location_info.longitude                     = ms["ln"].get<int>();
-                    location_info.altitude                      = ms.contains("a")?ms["a"].get<int>():0;
-                }
-            }
-            else
-            {
-                // Use message values if no base location is configured
-                location_info.latitude                      = ms["la"].get<int>();
-                location_info.longitude                     = ms["ln"].get<int>();
-                location_info.altitude                      = ms.contains("a")?ms["a"].get<int>():0;
-            }
-            
-            location_info.altitude_relative             = ms.contains("r")?ms["r"].get<int>():0;
-            location_info.h_acc                         = ms.contains("ha")?ms["ha"].get<int>():0;
-            location_info.yaw                           = ms.contains("y")?ms["y"].get<int>():0;
-            location_info.last_access_time              = get_time_usec_monotonic();
-            location_info.is_new                        = true;
-            location_info.is_valid                      = true;
-        
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY)!=false) // backward compatibility
             {
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
@@ -1767,45 +1795,8 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
               This message can be sent from any module who owns any information about location and motion.
             */
             
-            CAndruavUnitMe& m_andruavMe = CAndruavUnitMe::getInstance();
-            ANDRUAV_UNIT_LOCATION&  location_info = m_andruavMe.getUnitLocationInfo();
+            updateUnitLocationFromModule (ms);
 
-            // Use base location from config if available, otherwise use message values
-            de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
-            const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
-            
-            if (jsonConfig.contains("baselocation") && jsonConfig["baselocation"].is_object())
-            {
-                const auto& baselocation = jsonConfig["baselocation"];
-                if (baselocation.contains("lat") && baselocation.contains("lng"))
-                {
-                    location_info.latitude                      = baselocation["lat"].get<int>();
-                    location_info.longitude                     = baselocation["lng"].get<int>();
-                    location_info.altitude                      = baselocation.contains("alt") ? baselocation["alt"].get<int>() : 0;
-                }
-                else
-                {
-                    // Fallback to message values if base location is not properly configured
-                    location_info.latitude                      = ms["la"].get<int>();
-                    location_info.longitude                     = ms["ln"].get<int>();
-                    location_info.altitude                      = ms.contains("a")?ms["a"].get<int>():0;
-                }
-            }
-            else
-            {
-                // Use message values if no base location is configured
-                location_info.latitude                      = ms["la"].get<int>();
-                location_info.longitude                     = ms["ln"].get<int>();
-                location_info.altitude                      = ms.contains("a")?ms["a"].get<int>():0;
-            }
-            
-            location_info.altitude_relative             = ms.contains("r")?ms["r"].get<int>():0;
-            location_info.h_acc                         = ms.contains("ha")?ms["ha"].get<int>():0;
-            location_info.yaw                           = ms.contains("y")?ms["y"].get<int>():0;
-            location_info.last_access_time              = get_time_usec_monotonic();
-            location_info.is_new                        = true;
-            location_info.is_valid                      = true;
-        
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY)!=false) // backward compatibility
             {
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
@@ -2366,6 +2357,99 @@ bool de::comm::CUavosModulesManager::sendIntermoduleToModule (const std::string&
     const std::string text = json_msg.dump();
     forwardMessageToModule(text.c_str(), text.length(), it->second.get());
     return true;
+}
+
+
+/**
+ * @brief fills the unit location from a module-reported 9102 message.
+ * Shared by parseIntermoduleMessage (UDP) and parseIntermoduleMessageUnix
+ * (Unix dgram); also stamps m_last_module_location_time so
+ * updateStaticLocation() knows a module is actively reporting.
+ * A module report always wins: the configured "location" is only a
+ * fallback source, never an override.
+ */
+void de::comm::CUavosModulesManager::updateUnitLocationFromModule (const Json_de& ms)
+{
+    CAndruavUnitMe& m_andruavMe = CAndruavUnitMe::getInstance();
+    ANDRUAV_UNIT_LOCATION&  location_info = m_andruavMe.getUnitLocationInfo();
+
+    location_info.latitude                      = ms["la"].get<int>();
+    location_info.longitude                     = ms["ln"].get<int>();
+    location_info.altitude                      = ms.contains("a")?ms["a"].get<int>():0;
+    location_info.altitude_relative             = ms.contains("r")?ms["r"].get<int>():0;
+    location_info.h_acc                         = ms.contains("ha")?ms["ha"].get<int>():0;
+    location_info.yaw                           = ms.contains("y")?ms["y"].get<int>():0;
+    location_info.last_access_time              = get_time_usec_monotonic();
+    location_info.is_new                        = true;
+    location_info.is_valid                      = true;
+    location_info.is_static                     = false;
+
+    m_last_module_location_time.store(location_info.last_access_time);
+}
+
+
+/**
+ * @brief TASK-SU-03: when a unit has no module reporting its position
+ * (e.g. an FC-less static unit with sdr/camera only), publish the
+ * configured "location" (legacy alias: "baselocation") as the unit
+ * location: fills location_info and broadcasts a module-shaped 9102 to
+ * the subscribed modules once a second. The GCS side is covered by the
+ * scheduler's sendLocationInfo() which reads the same location_info.
+ * A module-reported 9102 within the last STATIC_LOCATION_TIMEOUT_US
+ * suppresses this source.
+ */
+void de::comm::CUavosModulesManager::updateStaticLocation ()
+{
+    STATIC_LOCATION loc;
+    if (!readStaticLocationConfig(loc))
+    {
+        return ;
+    }
+
+    const uint64_t now = get_time_usec_monotonic();
+    if ((now - m_last_module_location_time.load()) < STATIC_LOCATION_TIMEOUT_US)
+    {
+        // a module (e.g. de_mavlink) reported a position recently; it wins.
+        return ;
+    }
+
+    CAndruavUnitMe& m_andruavMe = CAndruavUnitMe::getInstance();
+    ANDRUAV_UNIT_LOCATION& location_info = m_andruavMe.getUnitLocationInfo();
+
+    location_info.latitude          = loc.latitude;
+    location_info.longitude         = loc.longitude;
+    location_info.altitude          = loc.alt_abs;
+    location_info.altitude_relative = loc.alt_rel;
+    location_info.h_acc             = loc.acc_mm;
+    location_info.yaw               = loc.yaw_cdeg;
+    location_info.last_access_time  = now;
+    location_info.is_new            = true;
+    location_info.is_valid          = true;
+    location_info.is_static         = true;
+
+    // same fields de_mavlink sends in fcb_facade.cpp::sendLocationInfo
+    const Json_de message =
+    {
+        {"la", loc.latitude},           // latitude   [degE7]
+        {"ln", loc.longitude},          // longitude  [degE7]
+        {"a",  loc.alt_abs},            // absolute altitude in mm
+        {"r",  loc.alt_rel},            // relative altitude in mm
+        {"ha", loc.acc_mm},             // position uncertainty in mm
+        {"y",  loc.yaw_cdeg}            // yaw in cdeg
+    };
+
+    // de_comm is the sender; same envelope the modules see for a
+    // module-reported 9102 so receivers need no change.
+    const Json_de json_msg =
+    {
+        {INTERMODULE_MODULE_KEY, std::string("de_comm")},
+        {INTERMODULE_ROUTING_TYPE, CMD_COMM_GROUP},
+        {ANDRUAV_PROTOCOL_MESSAGE_TYPE, TYPE_AndruavModule_Location_Info},
+        {ANDRUAV_PROTOCOL_MESSAGE_CMD, message}
+    };
+    const std::string text = json_msg.dump();
+    processIncommingServerMessage (std::string(), TYPE_AndruavModule_Location_Info,
+                                   text.c_str(), text.length(), std::string("de_comm"));
 }
 
 

@@ -218,31 +218,45 @@
                         "order": 1,
                         "type": "number",
                         "defaultvalue": 1491659260,
-                        "desc": "static longitude in E7 (degrees * 1e7). Used by control units to broadcast a fixed location."
+                        "desc": "static longitude in E7 (degrees * 1e7), same unit as 9102 'ln'."
                     },
                     "lat": {
                         "order": 2,
                         "type": "number",
                         "defaultvalue": -353538460,
-                        "desc": "static latitude in E7 (degrees * 1e7). Used by control units to broadcast a fixed location."
+                        "desc": "static latitude in E7 (degrees * 1e7), same unit as 9102 'la'."
                     },
                     "alt_abs": {
                         "order": 3,
                         "type": "number",
                         "optional": true,
                         "defaultvalue": 120000,
-                        "desc": "static absolute altitude in mm (AMSL). Optional."
+                        "desc": "static absolute altitude in mm (AMSL), 9102 'a'. Optional."
                     },
                     "alt_rel": {
                         "order": 4,
                         "type": "number",
                         "optional": true,
                         "defaultvalue": 120000,
-                        "desc": "static relative altitude in mm (above home). Optional."
+                        "desc": "static relative altitude in mm (above home), 9102 'r'. Optional, defaults to alt_abs."
+                    },
+                    "heading": {
+                        "order": 5,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 0,
+                        "desc": "fixed heading in degrees, 0 = north. Reported as yaw (cdeg) in 9102. Optional."
+                    },
+                    "acc_mm": {
+                        "order": 6,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 0,
+                        "desc": "position uncertainty in mm reported as h_acc in 9102. Optional, default 0."
                     }
                 },
                 "optional": false,
-                "desc": "static location broadcast for control units. Values are in E7 (lat/lng) and mm (altitude). Only used when unit_type is control_unit. Omit the whole object (edit the config file) if no static location is desired."
+                "desc": "static unit position (E7 lat/lng, mm altitudes). Seeds the unit location at startup; when no module reports a 9102 for 3 s, de_comm publishes it as the unit position to modules and the GCS once a second. A module-reported position always wins. Omit the whole object (edit the config file) if no static location is desired. 'baselocation' is still accepted as a legacy alias."
             }
         }
     }

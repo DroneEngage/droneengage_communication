@@ -2,13 +2,14 @@
 #define de_modules_manager_H_
 
 #include <iostream>
-#include <sys/socket.h> 
-#include <arpa/inet.h> 
-#include <netinet/in.h> 
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <atomic>
 #include <ctime>
 #include <map>
-#include <memory> 
-#include <vector> 
+#include <memory>
+#include <vector>
 #include <sys/socket.h>
 
 
@@ -49,6 +50,10 @@ using Json = nlohmann::json;
 
 // 5 seconds
 #define MODULE_TIME_OUT  5000000
+
+// 3 seconds without a module-reported 9102 before the configured
+// static "location" is published as the unit position (TASK-SU-03).
+#define STATIC_LOCATION_TIMEOUT_US  3000000
 
 enum ENUM_LICENCE 
 {
@@ -214,6 +219,17 @@ namespace comm
              */
             bool sendIntermoduleToModule (const std::string& module_id, const int message_type, const Json_de& ms);
 
+            /**
+             * @brief TASK-SU-03: publish the configured static "location"
+             * (legacy alias: "baselocation") as the unit location when no
+             * module has reported a 9102 for STATIC_LOCATION_TIMEOUT_US.
+             * Fills the unit's own location_info and broadcasts a 9102
+             * (same shape de_mavlink sends) to the subscribed modules.
+             * Called from the scheduler once a second; a module-reported
+             * 9102 suppresses this source.
+             */
+            void updateStaticLocation ();
+
         public:
 
             void setMessageOnReceive (void (*onReceive)(const char *, int len))
@@ -262,6 +278,13 @@ namespace comm
              */
             MODULE_ITEM_TYPE * findModuleByAddress (const struct sockaddr_in* ssock) const;
             MODULE_ITEM_TYPE * findModuleByAddress (const struct sockaddr_un* ssock) const;
+
+            /**
+             * @brief fills the unit location from a module-reported 9102
+             * message (la/ln degE7, a/r mm, ha mm, y cdeg) and stamps
+             * m_last_module_location_time for updateStaticLocation().
+             */
+            void updateUnitLocationFromModule (const Json_de& ms);
 
         private:
 
@@ -314,6 +337,13 @@ namespace comm
              * * You need to use @param m_modules_list to get ip & port.
              */
             std::map <int, std::vector<std::string>> m_module_messages;
+
+            /**
+             * @brief monotonic usec of the last module-reported 9102.
+             * Written on the consumer thread, read by the scheduler in
+             * updateStaticLocation().
+             */
+            std::atomic<uint64_t> m_last_module_location_time {0};
 
 
             MODULE_CAMERA_LIST m_camera_list;

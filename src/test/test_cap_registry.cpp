@@ -314,6 +314,59 @@ bool test_refused_advert_not_refetched ()
 }
 
 
+bool test_owner_death_refetches_only_clashed ()
+{
+    std::cout << "Testing: owner death re-fetches only modules refused one of its namespaces..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    // mod1 owns camera; mod2 was refused camera; mod3 owns gpio (no clash);
+    // mod4 was refused sdr (owned by mod5, which stays alive)
+    const std::string a1 = advertOf("camera", "mod1");
+    const std::string a2 = advertOf("camera", "mod2");
+    const std::string a3 = advertOf("gpio", "mod3");
+    const std::string a5 = advertOf("sdr", "mod5");
+    const std::string a4 = advertOf("sdr", "mod4");
+    const std::string c2 = de::comm::capAdvertHash({a2});
+    const std::string c3 = de::comm::capAdvertHash({a3});
+    const std::string c4 = de::comm::capAdvertHash({a4});
+    reg.onModuleCaps("mod1", Json{{"caps", {a1}}, {"ch", de::comm::capAdvertHash({a1})}}, 0);
+    reg.onModuleCaps("mod2", Json{{"caps", {a2}}, {"ch", c2}}, 0);
+    reg.onModuleCaps("mod3", Json{{"caps", {a3}}, {"ch", c3}}, 0);
+    reg.onModuleCaps("mod5", Json{{"caps", {a5}}, {"ch", de::comm::capAdvertHash({a5})}}, 0);
+    reg.onModuleCaps("mod4", Json{{"caps", {a4}}, {"ch", c4}}, 0);
+    ASSERT_EQ(reg.ownerModule("camera"), "mod1");
+    ASSERT_EQ(reg.ownerModule("sdr"), "mod5");
+
+    reg.onModuleRemoved("mod1");
+    g_requests.clear();
+    reg.onModuleId("mod2", idMsg(c2), 1000);
+    reg.onModuleId("mod3", idMsg(c3), 1000);
+    reg.onModuleId("mod4", idMsg(c4), 1000);
+    ASSERT_EQ(g_requests.size(), 1u);          // only mod2
+    ASSERT_EQ(g_requests[0], "mod2");
+
+    // mod2 takes camera; a second death of an unrelated owner re-fetches nobody
+    reg.onModuleCaps("mod2", Json{{"caps", {a2}}, {"ch", c2}}, 1000);
+    ASSERT_EQ(reg.ownerModule("camera"), "mod2");
+    reg.onModuleRemoved("mod3");
+    g_requests.clear();
+    reg.onModuleId("mod2", idMsg(c2), 2000);
+    reg.onModuleId("mod4", idMsg(c4), 2000);
+    ASSERT_EQ(g_requests.size(), 0u);
+
+    // the sdr owner dies: mod4 is re-fetched and takes sdr
+    reg.onModuleRemoved("mod5");
+    reg.onModuleId("mod4", idMsg(c4), 3000);
+    ASSERT_EQ(g_requests.size(), 1u);
+    reg.onModuleCaps("mod4", Json{{"caps", {a4}}, {"ch", c4}}, 3000);
+    ASSERT_EQ(reg.ownerModule("sdr"), "mod4");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_has_action_deprecated_alias ()
 {
     std::cout << "Testing: hasAction resolves deprecated_alias..." << std::endl;
@@ -345,6 +398,7 @@ int main ()
     if (!test_gcs_full_snapshot())          return 1;
     if (!test_refused_advert_not_refetched()) return 1;
     if (!test_has_action_deprecated_alias())  return 1;
+    if (!test_owner_death_refetches_only_clashed()) return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

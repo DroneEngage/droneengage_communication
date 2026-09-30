@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -129,6 +130,9 @@ class CCapabilityRegistry
         /// is owned by another module) is re-fetched - and re-warned about -
         /// on every periodic ID message.
         std::map<std::string, std::string>     m_seen_ch;      // by module_id
+        /// namespaces refused per module because another module owned them.
+        /// When an owner dies only these modules are re-fetched.
+        std::map<std::string, std::set<std::string>> m_clash_refused;   // by module_id
 
         Json_de  m_caps_delta  = Json_de::object();  // ns -> entry | null (removed)
         Json_de  m_state_delta = Json_de::object();  // ns -> changed keys

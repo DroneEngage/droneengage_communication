@@ -38,6 +38,7 @@ void de::comm::CCapabilityRegistry::reset ()
     m_state.clear();
     m_pending.clear();
     m_seen_ch.clear();
+    m_clash_refused.clear();
     m_caps_delta  = Json_de::object();
     m_state_delta = Json_de::object();
     m_last_state_send_ms = 0;
@@ -126,6 +127,7 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
     // validate + collect; a namespace owned by another module is refused,
     // the module's other adverts still land (README E4)
     std::vector<CapabilityEntry> accepted;
+    std::set<std::string> clash_refused;
     for (const Json_de& s : ms["caps"])
     {
         if (!s.is_string()) continue;
@@ -154,6 +156,7 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
         {
             if (fn_warnGcs) fn_warnGcs("namespace " + ns + " already used by "
                                      + existing->second.module_id);
+            clash_refused.insert(ns);
             continue;
         }
 
@@ -198,6 +201,8 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
 
     m_pending.erase(module_id);
     m_seen_ch[module_id] = expected_ch;
+    if (clash_refused.empty()) m_clash_refused.erase(module_id);
+    else                       m_clash_refused[module_id] = clash_refused;
     flushCapsDelta("");
 }
 
@@ -246,10 +251,12 @@ void de::comm::CCapabilityRegistry::onModuleRemoved (const std::string& module_i
     m_pending.erase(module_id);
 
     bool changed = false;
+    std::set<std::string> freed;
     for (auto it = m_entries.begin(); it != m_entries.end(); )
     {
         if (it->second.module_id == module_id)
         {
+            freed.insert(it->first);
             m_state.erase(it->first);
             m_caps_delta[it->first]  = nullptr;
             m_state_delta[it->first] = nullptr;
@@ -259,13 +266,23 @@ void de::comm::CCapabilityRegistry::onModuleRemoved (const std::string& module_i
         else ++it;
     }
     m_seen_ch.erase(module_id);
+    m_clash_refused.erase(module_id);
     if (changed)
     {
-        // its namespaces are free now: fetch every module's adverts once
-        // more (on its next ID message), so an advert refused for a
-        // namespace clash can take the namespace. Unchanged adverts cause
-        // no GCS delta.
-        m_seen_ch.clear();
+        // its namespaces are free now: only modules that were refused one
+        // of them for a clash are fetched again (on their next ID message)
+        // so they can take it; everyone else keeps its processed hash.
+        for (const auto& kv : m_clash_refused)
+        {
+            for (const std::string& ns : kv.second)
+            {
+                if (freed.count(ns))
+                {
+                    m_seen_ch.erase(kv.first);
+                    break;
+                }
+            }
+        }
         flushCapsDelta("");
     }
 }

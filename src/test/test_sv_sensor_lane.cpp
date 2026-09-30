@@ -656,6 +656,47 @@ bool test_already_active_edge ()
 }
 
 
+bool test_restore_emit_counter ()
+{
+    std::cout << "Testing: restore keeps emit nonces unique across a reboot..." << std::endl;
+
+    // receivers (modules, other units) drop a duplicated Sync_EventFire by
+    // (sender|event|nonce) - a lane that restarts its emit counter after a
+    // reboot would reuse run1:s:e1 and the report would be silently
+    // swallowed there
+    SvMission m = sensorMission("w", 1,
+        {gateStep("g", "ev.x", 600), emitStep("e", "w.report")}, {}, "repeat");
+    m.repeat_min_s = 5;
+    SvPackage pkg = makePkg({m});
+
+    CSensorLane lane1;
+    lane1.bindPackage(&pkg);
+    lane1.onRunStart("run1", 0);
+    lane1.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds =
+        lane1.onEvent("ev.x", Json::object(), "test", 100);
+    const SvCommand* e1 = firstOfKind(cmds, SvCmdKind::EMIT_EVENT);
+    ASSERT_TRUE(e1 != nullptr);
+    ASSERT_EQ(e1->nonce, "run1:s:e1");
+    // the slot is in WAIT_REPEAT - persist mid-pacing
+    const Json saved = lane1.serializeState(1000);
+    ASSERT_EQ(saved["emit_counter"], 1);
+
+    // a fresh lane restores the saved sensor object and paces on
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg);
+    lane2.onRestore("run1", saved, 2000);
+    lane2.onTick(2000 + 5000);
+    cmds = lane2.onEvent("ev.x", Json::object(), "test", 2000 + 5100);
+    const SvCommand* e2 = firstOfKind(cmds, SvCmdKind::EMIT_EVENT);
+    ASSERT_TRUE(e2 != nullptr);
+    ASSERT_EQ(e2->nonce, "run1:s:e2");     // not the reused run1:s:e1
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -672,6 +713,7 @@ int main ()
     if (!test_fifth_slot_refused())     return 1;
     if (!test_stop_runs_on_exit())      return 1;
     if (!test_restore())                return 1;
+    if (!test_restore_emit_counter())   return 1;
     if (!test_already_active_edge())    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;

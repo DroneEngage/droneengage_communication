@@ -344,6 +344,12 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
     if (saved_sensor.contains("activation_no") &&
         saved_sensor["activation_no"].is_number())
         m_activation_serial = saved_sensor["activation_no"].get<int>();
+    // emit nonces must stay unique across a reboot: receivers drop a
+    // duplicated delivery by (sender|event|nonce), so a reset counter
+    // would silently swallow the first post-restore reports
+    if (saved_sensor.contains("emit_counter") &&
+        saved_sensor["emit_counter"].is_number())
+        m_emit_counter = saved_sensor["emit_counter"].get<int>();
 
     int restored = 0;
     if (saved_sensor.contains("slots") && saved_sensor["slots"].is_array())
@@ -802,6 +808,7 @@ Json_de CSensorLane::serializeState (const int64_t now_ms) const
 {
     Json_de j;
     j["activation_no"] = m_activation_serial;
+    j["emit_counter"] = m_emit_counter;
     Json_de slots = Json_de::array();
     for (const SvSensorSlot& s : m_slots)
     {

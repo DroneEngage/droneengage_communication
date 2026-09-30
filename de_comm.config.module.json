@@ -84,7 +84,8 @@
     // <pkg-hash-prefix>.pre.log before the first run). Lines are
     // "<unix_ms> <engine> <mission|-> <seq|-> <KIND> <message>"; fsync at
     // most once a second, newest 20 files kept. Default: ./journal/
-    // "de_journal_dir"           : "./journal/",
+    // (relative paths resolve against de_comm's working directory).
+    "de_journal_dir"           : "./journal/",
 
     // Static location configuration
     "location": {

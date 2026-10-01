@@ -399,7 +399,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
             // Server replied when connection  has been established.
             case TYPE_AndruavSystem_ConnectedCommServer:
             {   
-                // example onMessageRecieved {"ty":"s","mt":9007,"ms":{"s":"OK:connected:tcp:192.168.1.144:37196"}}
+                // example onMessageRecieved {"ty":"s","mt":9007,"ms":{"s":"OK:connected:tcp:192.168.1.144:37196","ts":1730000000000}}
                 Json_de message_cmd = jMsg[ANDRUAV_PROTOCOL_MESSAGE_CMD];
                 if (message_cmd["s"].get<std::string>().find("OK")==0)
                 {
@@ -409,6 +409,11 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
                     m_status = SOCKET_STATUS_REGISTERED;
                     m_lasttime_access = get_time_usec_monotonic();
                     CAndruavFacade::getInstance().API_requestID(std::string());
+                    // P4A-07 (CLOCK.md T2.1): the server stamps "ts" -
+                    // a coarse fleet sync + the immediate ping burst
+                    if (message_cmd.contains("ts") && message_cmd["ts"].is_number())
+                        de::mission_supervisor::CSupervisor::getInstance()
+                            .onServerTimePush(message_cmd["ts"].get<int64_t>());
                 }
                 else
                 {
@@ -418,6 +423,24 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
                     m_status = SOCKET_STATUS_ERROR;
                 }
                 de::comm::CUavosModulesManager::getInstance().handleOnAndruavServerConnection (m_status);
+            }
+            break;
+
+            // P4A-07 (CLOCK.md T2.2): the pong echoes our ping ("tm" =
+            // our mono tx ms, "b" the burst id) plus "ts" - the server
+            // clock. Feed (tx, rx, ts) to the fleet clock.
+            case TYPE_AndruavSystem_Ping:
+            {
+                const Json_de& pms = jMsg[ANDRUAV_PROTOCOL_MESSAGE_CMD];
+                if (pms.is_object() &&
+                    pms.contains("tm") && pms["tm"].is_number() &&
+                    pms.contains("ts") && pms["ts"].is_number())
+                {
+                    de::mission_supervisor::CSupervisor::getInstance()
+                        .onServerPong(pms["tm"].get<int64_t>(),
+                                      pms["ts"].get<int64_t>(),
+                                      pms.value("b", (int64_t) 0));
+                }
             }
             break;
 
@@ -541,10 +564,20 @@ void CAndruavCommServer::uninit(const bool exit_mode)
 
 void CAndruavCommServer::API_pingServer()
 {
-    Json_de message =  { 
-        {"t", get_time_usec()}
-    };
+    API_pingServer(0);
+}
 
+
+void CAndruavCommServer::API_pingServer(const int64_t burst_id)
+{
+    // P4A-07 (CLOCK.md T2): "tm" is our monotonic tx stamp (ms) - the
+    // pong echoes it so the clock can measure the round trip; "b"
+    // groups the 3-ping bursts whose minimum-RTT sample wins
+    Json_de message =  {
+        {"t", get_time_usec()},
+        {"tm", (int64_t) (get_time_usec_monotonic() / 1000)}
+    };
+    if (burst_id != 0) message["b"] = burst_id;
 
     API_sendSystemMessage(TYPE_AndruavSystem_Ping, message);
 }

@@ -27,6 +27,8 @@ EV_BUS_SOURCES = $(SRCDIR)/de_mission_supervisor/bus/ev_envelope.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_delivery.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_ack.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_bus.cpp
+EV_FLEET_SOURCES = $(SRCDIR)/de_mission_supervisor/bus/ev_clock.cpp \
+                   $(SRCDIR)/de_mission_supervisor/bus/ev_roster.cpp
 GEO_PROJ_SOURCES = $(SRCDIR)/de_geo/de_geo_projector.cpp \
                    $(SRCDIR)/de_common/helpers/helpers.cpp
 PERM_SOURCES = $(SRCDIR)/comm_server/andruav_permission_map.cpp \
@@ -38,6 +40,7 @@ CAP_TEST_SOURCES = test_cap_registry.cpp
 SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
 SV_SENSOR_TEST_SOURCES = test_sv_sensor_lane.cpp
 EV_BUS_TEST_SOURCES = test_ev_bus.cpp
+EV_FLEET_TEST_SOURCES = test_ev_fleet.cpp
 GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
 PERM_TEST_SOURCES = test_permission_map.cpp
 
@@ -48,6 +51,7 @@ CAP_OBJECTS = de_capability_registry.o cap_schema.o
 SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
 SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_package_model_sl.o
 EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_delivery.o ev_ack.o ev_bus.o
+EV_FLEET_OBJECTS = ev_clock.o ev_roster.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
@@ -56,6 +60,7 @@ CAP_TEST_OBJECTS = test_cap_registry.o
 SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
 SV_SENSOR_TEST_OBJECTS = test_sv_sensor_lane.o
 EV_BUS_TEST_OBJECTS = test_ev_bus.o
+EV_FLEET_TEST_OBJECTS = test_ev_fleet.o
 GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
 PERM_TEST_OBJECTS = test_permission_map.o
 
@@ -67,12 +72,13 @@ SV_DISPATCH_TARGET = test_sv_dispatch
 SV_PKG_FILE_TARGET = test_sv_package_file
 SV_SENSOR_TARGET = test_sv_sensor_lane
 EV_BUS_TARGET = test_ev_bus
+EV_FLEET_TARGET = test_ev_fleet
 GEO_PROJ_TARGET = test_static_geo_projection
 PERM_TARGET = test_permission_map
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus geo-projection permission-map run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-geo-projection run-permission-map clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus geo-projection permission-map
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -87,6 +93,8 @@ sv-package-file: $(SV_PKG_FILE_TARGET)
 sv-sensor-lane: $(SV_SENSOR_TARGET)
 
 ev-bus: $(EV_BUS_TARGET)
+
+ev-fleet: $(EV_FLEET_TARGET)
 
 geo-projection: $(GEO_PROJ_TARGET)
 
@@ -156,6 +164,16 @@ $(EV_BUS_OBJECTS): $(EV_BUS_SOURCES)
 $(EV_BUS_TEST_OBJECTS): $(EV_BUS_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_BUS_TEST_SOURCES)
 
+# P4A-07: the fleet clock + roster (pure cores, fake-clock driven)
+$(EV_FLEET_TARGET): $(EV_FLEET_OBJECTS) $(EV_FLEET_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(EV_FLEET_OBJECTS): $(EV_FLEET_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_FLEET_SOURCES)
+
+$(EV_FLEET_TEST_OBJECTS): $(EV_FLEET_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_FLEET_TEST_SOURCES)
+
 # the static geo projector (TASK-SU-04) + helpers.cpp for
 # get_time_usec_monotonic; __APP__VERSION__ stub for version.h
 $(GEO_PROJ_TARGET): $(GEO_PROJ_OBJECTS) $(GEO_PROJ_TEST_OBJECTS)
@@ -201,13 +219,16 @@ run-sv-sensor-lane: $(SV_SENSOR_TARGET)
 run-ev-bus: $(EV_BUS_TARGET)
 	./$(EV_BUS_TARGET)
 
+run-ev-fleet: $(EV_FLEET_TARGET)
+	./$(EV_FLEET_TARGET)
+
 run-geo-projection: $(GEO_PROJ_TARGET)
 	./$(GEO_PROJ_TARGET)
 
 run-permission-map: $(PERM_TARGET)
 	./$(PERM_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus geo-projection permission-map
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -215,13 +236,14 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_PKG_FILE_TARGET)
 	./$(SV_SENSOR_TARGET)
 	./$(EV_BUS_TARGET)
+	./$(EV_FLEET_TARGET)
 	./$(GEO_PROJ_TARGET)
 	./$(PERM_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -237,6 +259,7 @@ help:
 	@echo "  run-sv-package-file - Build and run the package file restore test"
 	@echo "  run-permission-map - Build and run the permission-map test (P4A-01)"
 	@echo "  run-ev-bus     - Build and run the fleet event bus test (P4A-04)"
+	@echo "  run-ev-fleet   - Build and run the fleet clock + roster test (P4A-07)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

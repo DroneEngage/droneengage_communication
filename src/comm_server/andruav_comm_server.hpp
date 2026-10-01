@@ -43,6 +43,10 @@ namespace andruav_servers
 
     public:
         void API_pingServer() override;
+        /// P4A-07 (CLOCK.md T2): a ping carrying the mono send stamp
+        /// "tm" and the burst id "b" - the pong echoes both + the
+        /// server's "ts" for the fleet clock's min-RTT sample pick
+        void API_pingServer(const int64_t burst_id);
         void API_sendSystemMessage(const int command_type, const Json_de& msg) const override;
         void API_sendCMD(const std::string& target_name, const int command_type, const Json_de& msg) override;
         std::string API_sendCMDDummy(const std::string& target_name, const int command_type, const Json_de& msg) override;

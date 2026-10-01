@@ -213,7 +213,16 @@ class CEvSendQueue
                 Item it;
                 it.key = ack ? std::string() : keyOf(msg);
                 if (!it.key.empty() && !m_keys.insert(it.key).second)
+                {
+                    // P4A-07: a queued roster is "latest wins" - replace
+                    // its payload (freshest state) instead of dropping
+                    // the new one, so a state change never leaves stale
+                    if (it.key == "roster")
+                        for (Item& qit : q)
+                            if (qit.key == it.key)
+                            { qit.msg = std::move(msg); break; }
                     return;                 // the same copy already waits
+                }
                 if (q.size() >= (ack ? EV_SENDQ_MAX_ACKS
                                      : EV_SENDQ_MAX_EVENTS))
                 {

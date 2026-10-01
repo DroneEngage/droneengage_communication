@@ -942,15 +942,19 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
 
     updated |= updateUavosPermission(module_item->modules_features); 
 
-    // reply with identification if required by module
-    if (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean))
+    // reply with identification if required by module - or when the
+    // module is new to THIS process (a de_comm restart empties the list
+    // while the module still believes it is registered and sends
+    // z:false; without our ID it never re-learns the party record and
+    // never re-sends its nav-adapter hello)
+    const bool module_is_new = (module_entry == m_modules_list.end());
+    if (module_is_new ||
+        (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean) &&
+         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true))
     {
-        if (msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true)
-        {
-            const Json &msg = createJSONID(false);
-            std::string msg_dump = msg.dump();
-            forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
-        }
+        const Json &msg = createJSONID(false);
+        std::string msg_dump = msg.dump();
+        forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
     }
 
     // P3-02: the ID message may carry the advert hash "ch" - the registry
@@ -1128,16 +1132,21 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         m_status.is_sound_module_connected(true);
     }
 
-    updated |= updateUavosPermission(module_item->modules_features); 
+    updated |= updateUavosPermission(module_item->modules_features);
 
-    if (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean))
+    // reply with identification if required by module - or when the
+    // module is new to THIS process (a de_comm restart empties the list
+    // while the module still believes it is registered and sends
+    // z:false; without our ID it never re-learns the party record and
+    // never re-sends its nav-adapter hello)
+    const bool module_is_new = (module_entry == m_modules_list.end());
+    if (module_is_new ||
+        (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean) &&
+         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true))
     {
-        if (msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true)
-        {
-            const Json &msg = createJSONID(false);
-            std::string msg_dump = msg.dump();
-            forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
-        }
+        const Json &msg = createJSONID(false);
+        std::string msg_dump = msg.dump();
+        forwardMessageToModule(msg_dump.c_str(), msg_dump.length() ,module_item);
     }
 
     // P3-02: the ID message may carry the advert hash "ch" - the registry

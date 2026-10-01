@@ -195,7 +195,7 @@ Json_de CEventBus::publish (const std::string& name,
     e.src     = ctx.src;
     e.role    = ctx.role;
     e.seq     = ++m_bus_seq;
-    e.t       = 0;              // no fleet clock before P4A-07
+    e.t       = now_fleet_ms ? now_fleet_ms() : 0;   // P4A-07 fleet ms
     e.age     = 0;
     e.ttl_s   = 300;            // PROTOCOL 1090 default
     auto ttl = ctx.event_ttl.find(name);
@@ -399,6 +399,9 @@ void CEventBus::heard (const std::string& party, const int64_t now_mono)
 void CEventBus::sendBeacon (const int64_t now_mono, const EvBusContext& ctx)
 {
     if (!ctx.active || ctx.run.empty() || ctx.src.empty()) return;
+    // P4A-07: while the roster sender broadcasts (READY/RUNNING/PAUSED,
+    // sv_roster_hz) it covers presence - the slow beacon stays silent
+    if (ctx.presence_covered) return;
     if (m_beacon_sent && now_mono - m_last_beacon < EV_BEACON_MS) return;
     m_beacon_sent = true;
     m_last_beacon = now_mono;
@@ -569,7 +572,10 @@ void CEventBus::onRoster (const Json_de& ms, const std::string& sd)
     const std::string src = str("src");
     const std::string oh  = str("oh");
     const std::string run = str("run");
-    if (src.empty() || run.empty())
+    // run may be empty: a READY unit has no run id yet and still
+    // beacons (READY receivers accept any run - the peer table in
+    // ev_roster owns the run filter). Only a missing identity is junk.
+    if (src.empty())
     {
         drop("roster parse", {{"sd", sd}}, ctx);
         return;

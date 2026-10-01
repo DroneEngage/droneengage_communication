@@ -1,0 +1,174 @@
+/**
+ * @file ev_roster.cpp
+ * @brief P4A-07: CEvRoster - the fleet roster table + peer state machine.
+ */
+
+#include "ev_roster.hpp"
+
+using namespace de::mission_supervisor::bus;
+
+
+void CEvRoster::setScope (const std::string& oh, const std::string& run,
+                          const std::string& self, const bool ready)
+{
+    if (oh != m_oh || run != m_run) m_peers.clear();
+    m_oh    = oh;
+    m_run   = run;
+    m_self  = self;
+    m_ready = ready;
+}
+
+
+void CEvRoster::setRates (const double roster_hz, const int64_t lost_ms)
+{
+    if (roster_hz > 0.0) m_hz = roster_hz;
+    if (lost_ms > 0) m_lost_ms = lost_ms;
+}
+
+
+void CEvRoster::setBinding (const std::set<std::string>& parties)
+{
+    m_binding = parties;
+    // a peer outside the new binding is dropped at once - its stale
+    // age must not fire a late "lost" while we wait for a sweep
+    for (auto it = m_peers.begin(); it != m_peers.end(); )
+        it = (m_binding.empty() || m_binding.count(it->first))
+             ? std::next(it) : m_peers.erase(it);
+}
+
+
+void CEvRoster::clear ()
+{
+    m_peers.clear();
+}
+
+
+std::vector<EvRosterTransition>
+CEvRoster::note (const Json_de& ms, const std::string& sd,
+                 const int64_t rx_mono)
+{
+    std::vector<EvRosterTransition> out;
+    if (!ms.is_object() || ms.value("v", 0) != 1) return out;
+    const auto str = [&ms] (const char* k)
+    {
+        return ms.contains(k) && ms[k].is_string()
+             ? ms[k].get<std::string>() : std::string();
+    };
+    const std::string src = str("src");
+    const std::string oh  = str("oh");
+    const std::string run = str("run");
+    if (src.empty()) return out;
+    if (!sd.empty() && src != sd) return out;      // sender mismatch
+    if (src == m_self) return out;                 // own echo
+    if (m_oh.empty() || oh != m_oh) return out;    // other operation
+    if (!m_ready && run != m_run) return out;      // other run
+    if (!m_binding.empty() && !m_binding.count(src)) return out;
+
+    Peer& p = m_peers[src];
+    const bool known = p.entry.is_object();   // a peer can land at mono 0
+    const EvPeerState was = p.state;
+    // a minimal beacon (the bus's EV_BEACON_MS keepalive carries no "st")
+    // is proof of life but not of an active sender: it refreshes liveness
+    // so the peer never goes LOST while beaconing, yet a STALE peer stays
+    // STALE - otherwise a stopped-but-beaconing peer would flap
+    // stale->alive->stale and spam the journal every beacon period
+    const bool beacon = !ms.contains("st");
+    p.entry   = ms;
+    p.rx_mono = rx_mono;
+    p.state   = (beacon && (was == EvPeerState::STALE || !known))
+              ? EvPeerState::STALE : EvPeerState::ALIVE;
+    if (known && was == EvPeerState::LOST)
+        out.push_back({src, p.entry.value("role", std::string()),
+                       was, EvPeerState::ALIVE});
+    return out;
+}
+
+
+std::vector<EvRosterTransition> CEvRoster::tick (const int64_t now_mono)
+{
+    std::vector<EvRosterTransition> out;
+    for (auto& kv : m_peers)
+    {
+        Peer& p = kv.second;
+        const int64_t age = now_mono - p.rx_mono;
+        if (p.state != EvPeerState::LOST && age >= m_lost_ms)
+        {
+            out.push_back({kv.first,
+                           p.entry.value("role", std::string()),
+                           p.state, EvPeerState::LOST});
+            p.state = EvPeerState::LOST;
+        }
+        else if (p.state == EvPeerState::ALIVE && age >= staleMs())
+        {
+            out.push_back({kv.first,
+                           p.entry.value("role", std::string()),
+                           p.state, EvPeerState::STALE});
+            p.state = EvPeerState::STALE;
+        }
+    }
+    return out;
+}
+
+
+const Json_de* CEvRoster::entry (const std::string& party) const
+{
+    const auto it = m_peers.find(party);
+    return it == m_peers.end() ? nullptr : &it->second.entry;
+}
+
+
+EvPeerState CEvRoster::state (const std::string& party) const
+{
+    const auto it = m_peers.find(party);
+    return it == m_peers.end() ? EvPeerState::LOST : it->second.state;
+}
+
+
+std::vector<std::string> CEvRoster::alive (const std::string& role) const
+{
+    std::vector<std::string> out;
+    for (const auto& kv : m_peers)
+    {
+        if (kv.second.state == EvPeerState::LOST) continue;
+        if (!role.empty() &&
+            kv.second.entry.value("role", std::string()) != role)
+            continue;
+        out.push_back(kv.first);
+    }
+    return out;
+}
+
+
+size_t CEvRoster::count (const std::string& role,
+                         const EvPeerState st) const
+{
+    size_t n = 0;
+    for (const auto& kv : m_peers)
+    {
+        if (kv.second.state != st) continue;
+        if (!role.empty() &&
+            kv.second.entry.value("role", std::string()) != role)
+            continue;
+        ++n;
+    }
+    return n;
+}
+
+
+void CEvRoster::expected (const std::string& run,
+                          std::set<std::string>& out) const
+{
+    for (const auto& kv : m_peers)
+    {
+        if (kv.second.state == EvPeerState::LOST) continue;
+        if (kv.second.entry.value("run", std::string()) != run) continue;
+        out.insert(kv.first);
+    }
+}
+
+
+bool CEvRoster::lost (const std::string& party) const
+{
+    const auto it = m_peers.find(party);
+    return it != m_peers.end() && it->second.state == EvPeerState::LOST;
+}

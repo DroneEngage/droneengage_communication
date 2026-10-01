@@ -420,6 +420,13 @@ void CAndruavCommServerLocal::onTextMessageRecieved(const std::string& jsonMessa
                     m_status = SOCKET_STATUS_REGISTERED;
                     m_lasttime_access = get_time_usec_monotonic();
                     CAndruavFacade::getInstance().API_requestID(std::string());
+                    // P4A-07 (CLOCK.md T2.1): the server stamps "ts" -
+                    // a coarse fleet sync + the immediate ping burst.
+                    // use_local_comm_server makes THIS link the clock
+                    // anchor (main and local never connect together).
+                    if (message_cmd.contains("ts") && message_cmd["ts"].is_number())
+                        de::mission_supervisor::CSupervisor::getInstance()
+                            .onServerTimePush(message_cmd["ts"].get<int64_t>());
                 }
                 else
                 {
@@ -429,6 +436,24 @@ void CAndruavCommServerLocal::onTextMessageRecieved(const std::string& jsonMessa
                     m_status = SOCKET_STATUS_ERROR;
                 }
                 de::comm::CUavosModulesManager::getInstance().handleOnAndruavServerConnection (m_status);
+            }
+            break;
+
+            // P4A-07 (CLOCK.md T2.2): the pong echoes our ping ("tm" =
+            // our mono tx ms, "b" the burst id) plus "ts" - the server
+            // clock. Feed (tx, rx, ts) to the fleet clock.
+            case TYPE_AndruavSystem_Ping:
+            {
+                const Json_de& pms = jMsg[ANDRUAV_PROTOCOL_MESSAGE_CMD];
+                if (pms.is_object() &&
+                    pms.contains("tm") && pms["tm"].is_number() &&
+                    pms.contains("ts") && pms["ts"].is_number())
+                {
+                    de::mission_supervisor::CSupervisor::getInstance()
+                        .onServerPong(pms["tm"].get<int64_t>(),
+                                      pms["ts"].get<int64_t>(),
+                                      pms.value("b", (int64_t) 0));
+                }
             }
             break;
 
@@ -552,10 +577,20 @@ void CAndruavCommServerLocal::uninit(const bool exit_mode)
 
 void CAndruavCommServerLocal::API_pingServer()
 {
-    Json_de message =  { 
-        {"t", get_time_usec()}
-    };
+    API_pingServer(0);
+}
 
+
+void CAndruavCommServerLocal::API_pingServer(const int64_t burst_id)
+{
+    // P4A-07: same ping envelope as the main link (tm + b). This link's
+    // pongs are NOT fed to the fleet clock - one time source (the main
+    // comm server) only, per CLOCK.md T2.
+    Json_de message =  {
+        {"t", get_time_usec()},
+        {"tm", (int64_t) (get_time_usec_monotonic() / 1000)}
+    };
+    if (burst_id != 0) message["b"] = burst_id;
 
     API_sendSystemMessage(TYPE_AndruavSystem_Ping, message);
 }

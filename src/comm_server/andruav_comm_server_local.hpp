@@ -47,6 +47,9 @@ namespace andruav_servers
         
     public:
         void API_pingServer() override;
+        /// P4A-07: same ping envelope as the main connection (tm + b)
+        /// - this link does NOT feed the fleet clock (one source only)
+        void API_pingServer(const int64_t burst_id);
         void API_sendSystemMessage(const int command_type, const Json_de& msg) const override;
         void API_sendCMD(const std::string& target_name, const int command_type, const Json_de& msg) override;
         std::string API_sendCMDDummy(const std::string& target_name, const int command_type, const Json_de& msg) override;

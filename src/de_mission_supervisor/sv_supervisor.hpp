@@ -39,6 +39,8 @@
 #include "sv_action_bridge.hpp"
 #include "sv_action_dispatch.hpp"
 #include "bus/ev_bus.hpp"
+#include "bus/ev_clock.hpp"
+#include "bus/ev_roster.hpp"
 #include "bus/ev_routing.hpp"
 
 namespace de
@@ -96,9 +98,16 @@ class CSupervisor
         /// P4A-05: a 1091 DE_EVENT_ACK batch {v,run,ids,from} - resolves
         /// pending retries in the bus delivery tracker
         void onFleetEventAck (const Json_de& ms, const std::string& sd);
-        /// P4A-05: a 1092 presence beacon - feeds the bus's learned
-        /// recipients and back detection (P4A-07 grows it into the roster)
+        /// P4A-05: a 1092 roster/presence beacon - feeds the bus's
+        /// learned recipients and, P4A-07, the roster table (peer
+        /// stale/lost/back, sys.peer_* events)
         void onFleetRoster (const Json_de& ms, const std::string& sd);
+        /// P4A-07 / CLOCK.md T2: the 9007 connected message's server ts
+        /// (ms) - coarse fleet sync + the immediate 3-ping burst
+        void onServerTimePush (const int64_t ts_ms);
+        /// P4A-07: a 9005 pong: tx/rx steady ms + server ts ms + burst id
+        void onServerPong (const int64_t tx_mono_ms, const int64_t ts_ms,
+                           const int64_t burst_id);
         /// P4A-04: a module-bus Sync_EventFire (local modules + the
         /// in-process unit events). Feeds the lanes; a package-declared
         /// event on a fleet package is republished as a 1090 envelope
@@ -189,6 +198,29 @@ class CSupervisor
         /// P4A-04: pop every envelope the bus queued for delivery and
         /// feed them (calls out of the core - runs WITHOUT the lock)
         void drainBus ();
+        /// P4A-07: a local sys.* event (peer_lost/peer_back) enters the
+        /// same path an accepted envelope takes - both lanes, src "self"
+        std::vector<SvCommand> onLocalEvent (const std::string& name,
+                                             const Json_de& payload,
+                                             const int64_t now_ms);
+        // -------- P4A-07: roster + fleet clock (lock held by callers)
+        /// feed a wire 1092 into the roster + bus (learned recipients)
+        void rosterNoteLocked (const Json_de& ms, const std::string& sd,
+                               const int64_t now,
+                               std::vector<SvCommand>& cmds);
+        /// the periodic/burst roster send + peer state sweep
+        void rosterTickLocked (const int64_t now,
+                               std::vector<SvCommand>& cmds);
+        /// build + queue this unit's 1092 roster entry
+        void rosterSendLocked (const int64_t now,
+                               const bus::EvBusContext& ctx);
+        /// CLOCK journal line on tq change / every 60 s while running
+        void clockTickLocked (const int64_t now);
+        /// journal the CLOCK line (helper for the two call sites)
+        void clockJournalLocked (const int64_t now);
+        /// true while a ping burst (or the periodic one) wants a ping
+        /// out - the actual API_pingServer runs after the lock
+        bool pingTickLocked (const int64_t now);
         void sendStatus ();
         void sendJournalPage (const std::string& target, const int64_t from);
         /// {a:"plan", mission}: one mission's FC items (+ manifest kind/step)
@@ -254,6 +286,10 @@ class CSupervisor
         // m_bus_pending (single drainer, without m_lock); context()/journal()/
         // send_msg() are bound in init().
         bus::CEventBus   m_bus;
+        // P4A-07: the fleet clock (server-synced offset, CLOCK.md T2) and
+        // the roster table (peer states + IEvRecipients for the bus)
+        bus::CEvClock    m_clock;
+        bus::CEvRoster   m_roster;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
         // P4A-05: the bus sender thread - every bus wire message (1090
         // events, 1091 acks) queues here instead of writing on the
@@ -353,6 +389,25 @@ class CSupervisor
         bool        m_last_armed = false;
         bool        m_last_flying = false;
         int         m_last_mode = -1;
+
+        // P4A-07: last 6541 "health" fields the roster/CLOCK line reuse
+        int         m_health_bat = -1;       // bat % (-1 unknown/SU)
+        int64_t     m_health_gps_ms = 0;     // "tg" - FC GPS ms (journal only)
+        // roster send pacing (sv_roster_hz) + change-signature burst
+        double      m_cfg_roster_hz = 1.0;   // sv_roster_hz
+        int64_t     m_cfg_peer_lost_ms = 15000; // sv_peer_lost_s * 1000
+        int64_t     m_roster_next_ms = 0;    // next periodic send
+        int64_t     m_roster_burst_ms = 0;   // last change send (<=5/s)
+        std::string m_roster_sig;            // st|mis|mst signature
+        // CLOCK.md T2: 3-ping burst on connect + every 2 min (bid groups
+        // a burst - the clock keeps the min-RTT sample)
+        int64_t     m_ping_burst_id = 0;
+        int         m_ping_burst_left = 0;
+        int64_t     m_ping_burst_next = 0;   // next ping inside a burst
+        int64_t     m_ping_next_burst = 0;   // next periodic burst
+        // CLOCK journal: tq edge + every 60 s while running
+        int         m_clock_tq_last = -1;
+        int64_t     m_clock_log_ms = 0;
 
         std::deque<std::string> m_journal;      // bounded run journal
         int64_t     m_journal_total = 0;        // lines ever appended

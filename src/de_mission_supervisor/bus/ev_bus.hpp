@@ -56,6 +56,9 @@ struct EvBusContext
     std::string src;                // own party id (the wire "sd")
     std::string role;               // own op role
     bool        started = false;    // m_started (pre-START buffering)
+    /// P4A-07: the full roster sender runs at sv_roster_hz and covers
+    /// presence - the minimal 5 s beacon stays silent while it is on
+    bool        presence_covered = false;
     std::map<std::string, int64_t> event_ttl;
 };
 
@@ -77,6 +80,9 @@ class CEventBus
         /// P4A-05: kernel boot_id for the persisted pending table - a
         /// reboot means the saved monotonic ages are meaningless
         std::function<std::string ()>                boot_id;
+        /// P4A-07: fleet ms for the envelope "t" (0 = no fleet time -
+        /// the supervisor returns 0 while the clock's tq is 0)
+        std::function<int64_t ()>                    now_fleet_ms;
 
         CEventBus ();
 

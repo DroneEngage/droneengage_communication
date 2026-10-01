@@ -64,6 +64,17 @@ constexpr int64_t     SV_JOURNAL_REQ_MIN_MS = 200;
 constexpr int64_t     SV_STATUS_MIN_MS = 200;      // max 5 status/s
 constexpr int64_t     SV_STATUS_HEARTBEAT_MS = 5000;
 
+// P4A-07 (CLOCK.md T2): a 3-ping burst right after the server connects
+// and every 2 min keeps the fleet offset fresh; inside a burst the
+// pings are spaced so their pongs land within the same tick window
+constexpr int64_t     SV_PING_BURST_MS     = 120000;
+constexpr int64_t     SV_PING_BURST_GAP_MS = 250;
+constexpr int         SV_PING_BURST_N      = 3;
+// P4A-07: roster change-sends are capped at 5/s (the periodic send runs
+// at sv_roster_hz); the CLOCK line is journaled every 60 s while running
+constexpr int64_t     SV_ROSTER_CHANGE_MS  = 200;
+constexpr int64_t     SV_CLOCK_LOG_MS      = 60000;
+
 // P4A-04: format bus journal fields as "k=v k=v" (compact single line)
 static std::string svBusFieldsLine (const Json_de& f)
 {
@@ -113,6 +124,9 @@ static const char* svJournalKind (const std::string& l)
     if (pre("DELIVERED"))   return "DELIVERED";
     if (pre("UNDELIVERED")) return "UNDELIVERED";
     if (pre("NO_RECIPIENTS")) return "NO_RECIPIENTS";
+    // P4A-07: clock quality + roster peer-state lines (CLOCK.md T4, X5)
+    if (pre("CLOCK"))                                     return "CLOCK";
+    if (pre("ROSTER"))                                    return "ROSTER";
     if (pre("FAULT"))                                     return "FAULT";
     if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";
@@ -244,6 +258,17 @@ void CSupervisor::init ()
     {
         persistRunFileNow();
     };
+    // P4A-07: the envelope "t" is fleet ms while synced (tq >= 1), 0
+    // otherwise (CLOCK.md T4); publish runs under m_lock like context()
+    m_bus.now_fleet_ms = [this] ()
+    {
+        const int64_t n = nowMs();
+        return m_clock.tq(n) >= 1 ? m_clock.nowFleet(n) : 0;
+    };
+    // P4A-07: the roster is a recipients source - it contributes the
+    // non-lost peers it knows and keeps LOST parties out of pending
+    // sets until they are back
+    m_bus.addRecipients(&m_roster);
 
     // P2-08: always run paged (per-segment FC uploads on activate)
     m_force_paged = jsonConfig.contains("sv_force_paged") &&
@@ -261,6 +286,20 @@ void CSupervisor::init ()
     if (jsonConfig.contains("sv_battery_low_pct") &&
         jsonConfig["sv_battery_low_pct"].is_number())
         m_core.setBatteryLowPct(jsonConfig["sv_battery_low_pct"].get<int>());
+
+    // P4A-07: roster rate (drives the send period AND the 3/hz stale
+    // threshold) + the lost timeout
+    if (jsonConfig.contains("sv_roster_hz") &&
+        jsonConfig["sv_roster_hz"].is_number())
+        m_cfg_roster_hz = jsonConfig["sv_roster_hz"].get<double>();
+    if (jsonConfig.contains("sv_peer_lost_s") &&
+        jsonConfig["sv_peer_lost_s"].is_number())
+        m_cfg_peer_lost_ms =
+            (int64_t) (jsonConfig["sv_peer_lost_s"].get<double>() * 1000);
+    m_roster.setRates(m_cfg_roster_hz, m_cfg_peer_lost_ms);
+    // first sync burst right away (a 9007 ts push also kicks one);
+    // when the server is offline the pings simply never leave
+    m_ping_next_burst = nowMs();
 
     loadPackageFileAtBoot();
 
@@ -374,6 +413,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             // P4A-04: fresh bus for the package; a live run file's
             // bus_seq survives so a reboot never reuses sequence numbers
             m_bus.resetAll();
+            m_roster.clear();           // P4A-07: peers die with it
             if (have_run && saved_run.is_object())
             {
                 m_bus.setBusSeq(saved_run.value("bus_seq", (int64_t) 0));
@@ -569,6 +609,7 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
             m_package_file_guard.commit();
             bindSensorLane();
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
+            m_roster.clear();           // P4A-07: peers die with it
         }
         // engine switched to v2: v1 event/servo commands can never fire
         de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -847,6 +888,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             cmds = m_core.onPackageUnloaded();
             resetSensorLane();
             m_bus.resetAll();           // P4A-04: fleet state dies with it
+            m_roster.clear();           // P4A-07: peers die with it
         }
         // don't drop the persisted package if the unload was rejected -
         // a RUNNING engine still owns it and expects it back after reboot.
@@ -991,6 +1033,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 cmds = m_core.onPackageUnloaded();
                 resetSensorLane();
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
+                m_roster.clear();           // P4A-07: peers die with it
                 m_resync.active = false;
                 unloaded = true;
             }
@@ -1135,6 +1178,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     m_package_file_guard.commit();
                     bindSensorLane();
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
+                    m_roster.clear();           // P4A-07: peers die with it
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -1362,10 +1406,15 @@ void CSupervisor::onNavStatus (const Json_de& ms)
     if (e == "health")
     {
         // P2-10: {e:"health", bat:<pct|-1>, gps:<fix>} - the battery_low
-        // handler arms after sv_battery_low_pct holds for 5 s
+        // handler arms after sv_battery_low_pct holds for 5 s.
+        // P4A-07: the roster's "bat" and the CLOCK line's gps_ms reuse
+        // the same frame; "tg" is the FC's unix ms (comparison only,
+        // never a clock source - CLOCK.md T3)
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_health_bat    = ms.value("bat", -1);
+            m_health_gps_ms = ms.value("tg", (int64_t) 0);
             cmds = m_core.onHealth(ms.value("bat", -1), ms.value("gps", -1), now);
         }
         execCommands(cmds);
@@ -1548,6 +1597,11 @@ bus::EvBusContext CSupervisor::busContextLocked () const
     const SvEngineState st = m_core.engineState();
     ctx.started = (st == SvEngineState::RUNNING ||
                    st == SvEngineState::PAUSED);
+    // P4A-07: while the roster broadcasts (READY/RUNNING/PAUSED) it
+    // covers presence - the bus's slow 1092 beacon stays silent
+    ctx.presence_covered = ctx.active &&
+        (st == SvEngineState::READY || st == SvEngineState::RUNNING ||
+         st == SvEngineState::PAUSED);
     if (pkg.fleet.is_object() && pkg.fleet.contains("event_ttl") &&
         pkg.fleet["event_ttl"].is_object())
         for (auto it = pkg.fleet["event_ttl"].begin();
@@ -1627,9 +1681,285 @@ void CSupervisor::onFleetEventAck (const Json_de& ms, const std::string& sd)
 
 void CSupervisor::onFleetRoster (const Json_de& ms, const std::string& sd)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_lock);
-    if (!m_core.hasPackage() || !m_core.package().has_fleet) return;
-    m_bus.onRoster(ms, sd);
+    std::vector<SvCommand> cmds;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_core.hasPackage() || !m_core.package().has_fleet) return;
+        // P4A-07: the roster table first (a LOST peer turns back before
+        // the learned-recipient check would refuse it), then the bus
+        rosterNoteLocked(ms, sd, nowMs(), cmds);
+        m_bus.onRoster(ms, sd);
+        m_status_dirty = true;
+    }
+    execCommands(cmds);
+}
+
+
+void CSupervisor::onServerTimePush (const int64_t ts_ms)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const int64_t now = nowMs();
+        // CLOCK.md T2.1: coarse sync, then a 3-ping burst refines it
+        m_clock.onConnectPush(ts_ms, now);
+        ++m_ping_burst_id;
+        m_ping_burst_left = SV_PING_BURST_N;
+        m_ping_burst_next = now;
+        const int tq = m_clock.tq(now);
+        if (tq != m_clock_tq_last)
+        {
+            m_clock_tq_last = tq;
+            clockJournalLocked(now);
+        }
+    }
+}
+
+
+void CSupervisor::onServerPong (const int64_t tx_mono_ms,
+                                const int64_t ts_ms,
+                                const int64_t burst_id)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const int64_t now = nowMs();
+        m_clock.onPong(tx_mono_ms, now, ts_ms, burst_id);
+        const int tq = m_clock.tq(now);
+        if (tq != m_clock_tq_last)
+        {
+            m_clock_tq_last = tq;
+            clockJournalLocked(now);
+        }
+    }
+}
+
+
+// --------------------------------------------------- P4A-07 roster
+
+std::vector<SvCommand> CSupervisor::onLocalEvent (const std::string& name,
+                                                  const Json_de& payload,
+                                                  const int64_t now_ms)
+{
+    // caller holds m_lock: a local sys.* event (peer_lost/peer_back)
+    // enters the same path a delivered envelope takes - both lanes,
+    // src "self" (the unit decided; the peer sent nothing). These are
+    // LOCAL events - never republished as 1090 (each vehicle decides
+    // for itself).
+    SvEventMeta meta;
+    meta.src = "self";
+    std::vector<SvCommand> cmds =
+        m_core.onEvent(name, payload, "self", now_ms, meta);
+    std::vector<SvCommand> sc =
+        m_sensor_lane.onEvent(name, payload, "self", now_ms, meta);
+    if (!sc.empty())
+    {
+        cmds.insert(cmds.end(), sc.begin(), sc.end());
+        m_persist_dirty = true;
+    }
+    return cmds;
+}
+
+
+void CSupervisor::rosterNoteLocked (const Json_de& ms,
+                                    const std::string& sd,
+                                    const int64_t now,
+                                    std::vector<SvCommand>& cmds)
+{
+    const bus::EvBusContext ctx = busContextLocked();
+    m_roster.setScope(ctx.active ? ctx.op_hash : "", ctx.run, ctx.src,
+                      m_core.engineState() == SvEngineState::READY);
+    for (const bus::EvRosterTransition& tr : m_roster.note(ms, sd, now))
+    {
+        // note() can only emit LOST -> ALIVE (a peer came back)
+        journalAppend("ROSTER " + tr.party + " back" +
+                      (tr.role.empty() ? "" : " role=" + tr.role));
+        m_bus.onPartyBack(tr.party);        // P4A-05 catch-up resends
+        std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
+            {{"party", tr.party}, {"role", tr.role}}, now);
+        cmds.insert(cmds.end(), pc.begin(), pc.end());
+    }
+}
+
+
+void CSupervisor::rosterTickLocked (const int64_t now,
+                                    std::vector<SvCommand>& cmds)
+{
+    const bus::EvBusContext ctx = busContextLocked();
+    const SvEngineState st = m_core.engineState();
+    const bool ready = (st == SvEngineState::READY);
+    // the peer table is scoped to (oh, run): a new run clears it - a
+    // peer of the old run is not a peer of the new one
+    m_roster.setScope(ctx.active ? ctx.op_hash : "", ctx.run, ctx.src,
+                      ready);
+
+    // peer state sweep: ROSTER journal lines + the local sys.peer_*
+    // events on the lost/back edges
+    for (const bus::EvRosterTransition& tr : m_roster.tick(now))
+    {
+        journalAppend("ROSTER " + tr.party + " " +
+                      (tr.to == bus::EvPeerState::LOST ? "lost" :
+                       tr.to == bus::EvPeerState::STALE ? "stale" :
+                       tr.from == bus::EvPeerState::LOST ? "back" :
+                       "alive") +
+                      (tr.role.empty() ? "" : " role=" + tr.role));
+        if (tr.to == bus::EvPeerState::LOST)
+        {
+            std::vector<SvCommand> pc = onLocalEvent("sys.peer_lost",
+                {{"party", tr.party}, {"role", tr.role}}, now);
+            cmds.insert(cmds.end(), pc.begin(), pc.end());
+        }
+        else if (tr.to == bus::EvPeerState::ALIVE &&
+                 tr.from == bus::EvPeerState::LOST)
+        {
+            m_bus.onPartyBack(tr.party);    // P4A-05 catch-up resends
+            std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
+                {{"party", tr.party}, {"role", tr.role}}, now);
+            cmds.insert(cmds.end(), pc.begin(), pc.end());
+        }
+    }
+
+    // send side: while READY/RUNNING/PAUSED (a paused unit still
+    // announces itself or its peers mark it lost); never before the
+    // package or after COMPLETED/STOPPED
+    const bool rostering = ctx.active &&
+        (ready || st == SvEngineState::RUNNING ||
+         st == SvEngineState::PAUSED);
+    if (!rostering)
+    {
+        m_roster_sig.clear();
+        return;
+    }
+    const std::string sig = std::string(svEngineStateName(st)) + "|" +
+                            m_core.activeMissionId() + "|" +
+                            svMissionStateName(m_core.missionState());
+    const bool changed = sig != m_roster_sig;
+    m_roster_sig = sig;
+    const int64_t period = (int64_t) (1000.0 / m_cfg_roster_hz);
+    if (changed && now - m_roster_burst_ms >= SV_ROSTER_CHANGE_MS)
+    {
+        m_roster_burst_ms = now;
+        m_roster_next_ms  = now + period;
+        rosterSendLocked(now, ctx);
+    }
+    else if (now >= m_roster_next_ms)
+    {
+        m_roster_next_ms = now + period;
+        rosterSendLocked(now, ctx);
+    }
+}
+
+
+void CSupervisor::rosterSendLocked (const int64_t now,
+                                    const bus::EvBusContext& ctx)
+{
+    de::CAndruavUnitMe& me = de::CAndruavUnitMe::getInstance();
+    const ANDRUAV_UNIT_INFO&     ui  = me.getUnitInfo();
+    const ANDRUAV_UNIT_LOCATION& loc = me.getUnitLocationInfo();
+
+    const int tq = m_clock.tq(now);
+    Json_de ms = {{"v", 1}, {"op", ctx.op}, {"oh", ctx.op_hash},
+                  {"run", ctx.run}, {"src", ctx.src}, {"role", ctx.role},
+                  {"st",  svEngineStateName(m_core.engineState())},
+                  {"mis", m_core.activeMissionId()},
+                  {"mst", svMissionStateName(m_core.missionState())},
+                  {"bat", m_health_bat},
+                  {"fly", ui.is_flying},
+                  {"arm", (ui.armed_status & 0x02) != 0},
+                  {"t",   tq >= 1 ? m_clock.nowFleet(now) : (int64_t) 0},
+                  {"tq",  tq},
+                  {"terr", m_clock.errMs(now)}};
+    // pos [lat,lng,alt_rel_m] - static units report the configured
+    // "baselocation" through the same field (SU-03)
+    if (loc.is_valid)
+    {
+        ms["pos"] = {loc.latitude * 1e-7, loc.longitude * 1e-7,
+                     loc.altitude_relative == INT32_MIN ? 0.0
+                          : loc.altitude_relative * 0.001};
+        if (loc.yaw != 65535) ms["hdg"] = loc.yaw * 0.01;
+    }
+    // cap: 16-hex of the sha256 over this unit's sorted namespaces
+    {
+        std::vector<std::string> ns =
+            de::comm::CCapabilityRegistry::getInstance().namespaces();
+        std::sort(ns.begin(), ns.end());
+        std::string joined;
+        for (const std::string& n : ns) { joined += n; joined += '|'; }
+        ms["cap"] = svSha256Hex(joined).substr(7, 16);
+    }
+    // SU: the active sensor-lane missions ride the roster as "sensors"
+    {
+        const Json_de sensors = m_sensor_lane.statusSensors(now);
+        if (sensors.is_array() && !sensors.empty())
+        {
+            Json_de missions = Json_de::array();
+            for (const Json_de& s : sensors)
+                if (s.contains("m")) missions.push_back(s["m"]);
+            if (!missions.empty()) ms["sensors"] = missions;
+        }
+    }
+    m_bus_sendq.push(bus::EvSendPrio::EVENT,
+                     Json_de{{"mt", TYPE_AndruavMessage_DE_ROSTER},
+                             {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
+                             {"ms", std::move(ms)}});
+}
+
+
+// -------------------------------------------- P4A-07 clock (T2-T4)
+
+void CSupervisor::clockJournalLocked (const int64_t now)
+{
+    // CLOCK.md T4: "CLOCK tq=<n> err_ms=<e> fleet_minus_unix_ms=<d>
+    // [gps_ms=<g>]" - gps_ms is the FC's SYSTEM_TIME unix ms, carried
+    // for comparison only (GPS is never a clock source)
+    const int64_t fleet = m_clock.nowFleet(now);
+    const int64_t unix_ms = (int64_t) std::chrono::duration_cast<
+        std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    std::string line = "CLOCK tq=" + std::to_string(m_clock.tq(now)) +
+        " err_ms=" + std::to_string(m_clock.errMs(now)) +
+        " fleet_minus_unix_ms=" + std::to_string(fleet - unix_ms);
+    if (m_health_gps_ms > 0)
+        line += " gps_ms=" + std::to_string(m_health_gps_ms);
+    journalAppend(line);
+}
+
+
+void CSupervisor::clockTickLocked (const int64_t now)
+{
+    const int tq = m_clock.tq(now);
+    if (tq != m_clock_tq_last)
+    {
+        m_clock_tq_last = tq;
+        clockJournalLocked(now);            // every tq change (T4)
+        m_clock_log_ms = now;
+        return;
+    }
+    // every 60 s while running (RUNNING/PAUSED = a live run)
+    const SvEngineState st = m_core.engineState();
+    if ((st == SvEngineState::RUNNING || st == SvEngineState::PAUSED) &&
+        now - m_clock_log_ms >= SV_CLOCK_LOG_MS)
+    {
+        m_clock_log_ms = now;
+        clockJournalLocked(now);
+    }
+}
+
+
+bool CSupervisor::pingTickLocked (const int64_t now)
+{
+    // CLOCK.md T2.2: a burst of 3 pings on connect + every 2 min; the
+    // burst id groups the samples so the clock keeps the min round trip
+    if (m_ping_burst_left <= 0)
+    {
+        if (now < m_ping_next_burst) return false;
+        ++m_ping_burst_id;
+        m_ping_burst_left = SV_PING_BURST_N;
+        m_ping_burst_next = now;
+        m_ping_next_burst = now + SV_PING_BURST_MS;
+    }
+    if (now < m_ping_burst_next) return false;
+    --m_ping_burst_left;
+    m_ping_burst_next = now + SV_PING_BURST_GAP_MS;
+    return true;                            // send one burst ping
 }
 
 
@@ -1801,6 +2131,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         cmds = m_core.onPackageUnloaded();
         resetSensorLane();
         m_bus.resetAll();           // P4A-04: fleet state dies with it
+        m_roster.clear();           // P4A-07: peers die with it
         m_resync.active = false;    // P2-11
     }
     deletePackageFile();
@@ -1822,6 +2153,8 @@ void CSupervisor::onTick ()
     bool persist_now = false;
     bool probe_hello = false;
     bool status_now = false;
+    bool ping_now = false;          // P4A-07: a burst ping is due
+    int64_t ping_bid = 0;
     std::string journal_target;
     int64_t journal_from = 0;
     Json_de resync_saved;                       // SU-02: restore the lane on abort
@@ -1950,6 +2283,17 @@ void CSupervisor::onTick ()
         m_bus.onTick();
         if (m_bus.consumeDirty()) m_persist_dirty = true;
 
+        // P4A-07: the roster (peer stale/lost sweep + the sv_roster_hz
+        // send), the fleet clock journal, and the ping-burst schedule
+        // all ride the same heartbeat
+        rosterTickLocked(now, cmds);
+        clockTickLocked(now);
+        if (pingTickLocked(now))
+        {
+            ping_now = true;
+            ping_bid = m_ping_burst_id;
+        }
+
         // P2-11: coalesced run-state write - at most 5/s, latest wins
         if (m_persist_dirty && now - m_persist_last_ms >= SV_PERSIST_MIN_MS)
         {
@@ -1986,6 +2330,15 @@ void CSupervisor::onTick ()
     }
 
     if (status_now) sendStatus();
+    if (ping_now)
+    {
+        // main OR local link - never both (main.cpp strict policy);
+        // each API_pingServer no-ops unless its socket is REGISTERED
+        de::andruav_servers::CAndruavCommServer::getInstance()
+            .API_pingServer(ping_bid);
+        de::andruav_servers::CAndruavCommServerLocal::getInstance()
+            .API_pingServer(ping_bid);
+    }
     if (!journal_target.empty())
         sendJournalPage(journal_target, journal_from);
     if (persist_now) persistRunFileNow();

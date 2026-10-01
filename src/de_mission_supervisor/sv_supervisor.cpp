@@ -1820,7 +1820,15 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
         // - missions, the event tgt, the GCS selection - can follow
         const auto pv = diff.prev_tids.find(t.tid);
         const bool rekey = pv != diff.prev_tids.end();
-        if (!m_wm.updateEmitDue(t.tid, now) && !rekey) continue;  // 1/s/tid
+        if (!m_wm.updateEmitDue(t.tid, now) && !rekey)
+        {
+            // 1/s per target: held, not dropped - the tick sends the
+            // latest state once the window passes (the last change of a
+            // burst must reach the missions)
+            m_wm_update_held.insert(t.tid);
+            continue;
+        }
+        m_wm_update_held.erase(t.tid);
         Json_de p = tpayload(t);
         std::string prev_line;
         if (rekey)
@@ -1898,6 +1906,32 @@ void CSupervisor::onWorldDecision (const Json_de& ms, const std::string& sd)
 }
 
 
+void CSupervisor::wmHeldUpdatesLocked (const int64_t now,
+                                       std::vector<SvCommand>& cmds)
+{
+    // rate-limited sys.target_update: emit the target's CURRENT state
+    // once its 1/s window has passed (a merged-away tid just drops out)
+    for (auto it = m_wm_update_held.begin(); it != m_wm_update_held.end(); )
+    {
+        const world::WmTarget* t = nullptr;
+        for (const world::WmTarget& x : m_wm.targets())
+            if (x.tid == *it) { t = &x; break; }
+        if (t == nullptr) { it = m_wm_update_held.erase(it); continue; }
+        if (!m_wm.updateEmitDue(t->tid, now)) { ++it; continue; }
+        journalAppend("WM_UPDATE " + t->tid + " pos=" +
+                      std::to_string(t->lat) + "," + std::to_string(t->lng) +
+                      " n=" + std::to_string(t->members.size()));
+        const Json_de p = {{"tid", t->tid}, {"cls", t->cls},
+                           {"pos", {t->lat, t->lng}}, {"unc_m", t->unc_m},
+                           {"conf", t->conf}, {"st", world::wmStateName(t->st)},
+                           {"n", t->members.size()}, {"srcs", t->srcs}};
+        std::vector<SvCommand> tc = onLocalEvent("sys.target_update", p, now);
+        cmds.insert(cmds.end(), tc.begin(), tc.end());
+        it = m_wm_update_held.erase(it);
+    }
+}
+
+
 void CSupervisor::wmDivergenceLocked (const int64_t now)
 {
     const std::string own = wmDigestLocked();
@@ -1923,15 +1957,13 @@ void CSupervisor::wmDivergenceLocked (const int64_t now)
         if (now - since >= 10000 && m_wm_diverged.insert(party).second)
             journalAppend("WM_DIVERGE " + party);
     }
-    // peers that left the roster stop diverging silently
+    // a peer that left the roster (lost) restarts its 10 s window when it
+    // is back; a peer already reported diverged STAYS diverged until its
+    // digest matches again - so the journal shows "WM_DIVERGE x cleared"
+    // after the catch-up that fixed it (P4A-08 scenario 4)
     for (auto it = m_wm_diverge_since.begin(); it != m_wm_diverge_since.end(); )
     {
         if (!seen.count(it->first)) it = m_wm_diverge_since.erase(it);
-        else ++it;
-    }
-    for (auto it = m_wm_diverged.begin(); it != m_wm_diverged.end(); )
-    {
-        if (!seen.count(*it)) it = m_wm_diverged.erase(it);
         else ++it;
     }
 }
@@ -1961,6 +1993,7 @@ void CSupervisor::wmResetLocked ()
 {
     m_wm.reset();
     m_wm_dirty = false;
+    m_wm_update_held.clear();
     m_wm_log_pending.clear();
     m_wm_log_reset = true;          // next flush starts a fresh log
     m_wm_log_lines = 0;
@@ -2716,6 +2749,7 @@ void CSupervisor::onTick ()
             m_wm_dirty = false;
             wmRecomputeLocked(now, cmds);
         }
+        wmHeldUpdatesLocked(now, cmds);
         wm_flush = wmTakeLogLocked();
 
         // P4A-07: the roster (peer stale/lost sweep + the sv_roster_hz

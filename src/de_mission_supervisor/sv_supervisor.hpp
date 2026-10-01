@@ -232,6 +232,10 @@ class CSupervisor
         /// WM_DIVERGE bookkeeping: a peer roster "wm" differing for
         /// more than 10 s journals once per episode
         void wmDivergenceLocked (const int64_t now);
+        /// emit held (rate-limited) sys.target_update once their window
+        /// passed - with the target's current state
+        void wmHeldUpdatesLocked (const int64_t now,
+                                  std::vector<SvCommand>& cmds);
         // -------- P4A-08 W8: cached digest + the append log
         /// the world-model log: one JSON record per line, next to the run
         /// file ({k:h,run} header, then d/o/x/t records)
@@ -339,6 +343,7 @@ class CSupervisor
         // W8: recompute batched per tick, digest cached by generation,
         // the sets persisted as an append log (not in every run write)
         bool                     m_wm_dirty = false;
+        std::set<std::string>    m_wm_update_held;   // rate-limited tids
         std::string              m_wm_digest;
         uint64_t                 m_wm_digest_gen = 0;
         std::vector<std::string> m_wm_log_pending;

@@ -22,6 +22,7 @@ int64_t CEventBus::now () const
 CEventBus::CEventBus ()
 {
     resetAll();
+    m_recipients.push_back(&m_learned);     // always-on fallback source
     m_dedupe.on_gap = [this] (const std::string& src, const int64_t lo,
                               const int64_t hi)
     {
@@ -37,12 +38,46 @@ CEventBus::CEventBus ()
             journal("BUS_GAP", {{"src", src}, {"seq", seq},
                                 {"late", true}});
     };
+    // P4A-05: every tracked event ends with a delivery report (A9: the
+    // report names the path - "srv" is the only one until P2P lands)
+    m_delivery.on_report = [this] (const EvDeliveryReport& r)
+    {
+        markDirty();                // pending table rides the run file
+        if (r.delivered)
+        {
+            if (journal)
+                journal("DELIVERED", {{"id", r.id}, {"n", r.name},
+                                      {"in_ms", r.latency_ms},
+                                      {"via", "srv"}});
+            return;
+        }
+        if (journal)
+            journal("UNDELIVERED", {{"id", r.id}, {"n", r.name},
+                                    {"missing", r.missing},
+                                    {"why", r.why}, {"via", "srv"}});
+        if (notify)
+        {
+            std::string missing;
+            for (const std::string& p : r.missing)
+                missing += (missing.empty() ? "" : ",") + p;
+            notify("bus: event " + r.name + " undelivered (" + r.why +
+                   ") - missing " + missing);
+        }
+    };
+    m_delivery.on_table_full = [this] ()
+    {
+        if (journal)
+            journal("BUS_ERR", {{"why", "delivery table full"}});
+    };
 }
 
 
 void CEventBus::reset ()
 {
     m_dedupe.reset();
+    m_delivery.reset(now());      // pending events report UNDELIVERED
+    m_acks.reset();
+    m_learned.clear();
     m_pre_start.clear();
     m_drop_last.clear();
     // keep m_bus_seq: the same run resumes after a reconnect/reload;
@@ -90,13 +125,29 @@ bool CEventBus::consumeDirty ()
 
 Json_de CEventBus::stateJson () const
 {
-    return m_dedupe.stateJson(STATE_IDS_MAX);
+    Json_de j = m_dedupe.stateJson(STATE_IDS_MAX);
+    // P4A-05: the pending table + save-time mono + boot_id - a restart
+    // on the same boot resumes the retries, a reboot drops them as
+    // UNDELIVERED (unknown elapsed, conservative)
+    Json_de dlv = m_delivery.stateJson(now());
+    if (boot_id) dlv["boot"] = boot_id();
+    j["dlv"] = dlv;
+    return j;
 }
 
 
 void CEventBus::restoreState (const Json_de& j)
 {
     m_dedupe.restoreState(j, now());
+    if (j.is_object() && j.contains("dlv") && j["dlv"].is_object())
+    {
+        const Json_de& dlv = j["dlv"];
+        const std::string saved = dlv.value("boot", std::string());
+        const bool same_boot = boot_id && !saved.empty() &&
+                               saved == boot_id();
+        m_delivery.restoreState(dlv, now(), same_boot);
+        markDirty();
+    }
 }
 
 
@@ -142,6 +193,7 @@ Json_de CEventBus::publish (const std::string& name,
     e.n       = name;
     e.p       = payload.is_object() ? payload : Json_de::object();
     e.tgt     = target;
+    e.ack     = true;   // P4A-05: receivers answer every copy with a 1091
 
     // own source consumes its seq so a replayed own event (same id) is a
     // plain dup, never a held gap; a server echo hits the same cache
@@ -165,6 +217,9 @@ Json_de CEventBus::publish (const std::string& name,
     if (journal)
         journal("BUS_OUT", {{"n", name}, {"id", e.id}, {"seq", e.seq},
                             {"op", ctx.op}});
+    // P4A-05: sender-side tracking - pending = expected - acked; the
+    // retries run from onTick's poll, an empty set reports DELIVERED now
+    m_delivery.track(e, expectedFor(e.run, ctx), now());
     return wire;
 }
 
@@ -217,10 +272,88 @@ void CEventBus::deliverReleased (std::vector<CEvDedupe::Due>& due,
 }
 
 
+void CEventBus::noteAck (const SvEvEnvelope& e, const int64_t now_mono,
+                         const EvBusContext& ctx)
+{
+    // every accepted (or duplicate) copy is acked - a resend must not be
+    // mistaken for a lost one; our own echo is never acked
+    if (!e.ack || e.src == ctx.src || ctx.src.empty()) return;
+    m_acks.note(e.src, e.run, e.id, now_mono);
+}
+
+
+void CEventBus::flushAcks (const int64_t now_mono, const EvBusContext& ctx)
+{
+    for (const CEvAckOut::Batch& b : m_acks.poll(now_mono))
+    {
+        const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT_ACK},
+                              {"tg", b.to},
+                              {"ms", {{"v", 1}, {"run", b.run},
+                                      {"ids", b.ids},
+                                      {"from", ctx.src}}}};
+        if (send_msg) send_msg(wire);
+    }
+}
+
+
+std::set<std::string> CEventBus::expectedFor (const std::string& run,
+                                              const EvBusContext& ctx) const
+{
+    // binding (P4A-09) + learned (fallback) union; a roster-lost party
+    // is skipped until it is back (P4A-07)
+    std::set<std::string> out;
+    for (const IEvRecipients* r : m_recipients)
+        if (r) r->expected(run, out);
+    out.erase(ctx.src);
+    for (auto it = out.begin(); it != out.end(); )
+    {
+        bool lost = false;
+        for (const IEvRecipients* r : m_recipients)
+            lost = lost || (r && r->lost(*it));
+        it = lost ? out.erase(it) : std::next(it);
+    }
+    return out;
+}
+
+
+void CEventBus::sendRetries (const int64_t now_mono)
+{
+    std::vector<EvSend> sends = m_delivery.poll(now_mono);
+    if (sends.empty()) return;
+    // one wire message per missing party; the journal gets one
+    // BUS_RETRY line per event with its target list
+    Json_de by_id = Json_de::object();
+    std::vector<std::string> order;
+    for (const EvSend& s : sends)
+    {
+        if (!by_id.contains(s.env.id))
+        {
+            by_id[s.env.id] = {{"n", s.env.n}, {"age", s.env.age},
+                               {"to", Json_de::array()}};
+            order.push_back(s.env.id);
+        }
+        by_id[s.env.id]["to"].push_back(s.to);
+        const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
+                              {"tg", s.to},
+                              {"ms", s.env.toJson()}};
+        if (send_msg) send_msg(wire);
+    }
+    if (journal)
+        for (const std::string& id : order)
+        {
+            Json_de f = by_id[id];
+            f["id"] = id;
+            f["via"] = "srv";
+            journal("BUS_RETRY", f);
+        }
+}
+
+
 void CEventBus::ingestAndDeliver (const SvEvEnvelope& e,
                                   const int64_t now_ms,
                                   const EvBusContext& ctx)
 {
+    noteAck(e, now_ms, ctx);    // every accepted copy is acked (P4A-05)
     switch (m_dedupe.ingest(e, now_ms))
     {
         case EvDedupeVerdict::DUPLICATE:
@@ -281,10 +414,23 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
         return;
     }
 
-    // TTL (CLOCK.md T1): age + elapsed monotonic > ttl
+    // P4A-05: an authenticated peer of this op - it joins the learned
+    // recipient set (only role-bearing senders: a GCS manual fire has
+    // no role and a GCS never acks), and traffic from a party that
+    // still owes acks proves it is back (catch-up trigger until the
+    // roster lands)
+    if (!e.role.empty())
+        m_learned.note(e.src, e.oh, e.run);
+    if (m_delivery.isPendingFor(e.src))
+        m_delivery.partyBack(e.src, now_ms);
+
+    // TTL (CLOCK.md T1): age + elapsed monotonic > ttl. An expired copy
+    // is still acked - it stops useless retries.
     if (evEnvelopeExpired(e, now_ms, now_ms))
     {
+        noteAck(e, now_ms, ctx);
         drop("ttl expired", idf, ctx);
+        flushAcks(now_ms, ctx);
         return;
     }
 
@@ -306,6 +452,42 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
     }
 
     ingestAndDeliver(e, now_ms, ctx);
+    flushAcks(now_ms, ctx);         // a 32-id batch leaves at once
+}
+
+
+void CEventBus::onAck (const Json_de& ms, const std::string& sd,
+                       const std::string& path)
+{
+    (void) path;
+    const int64_t now_ms = now();
+    const EvBusContext ctx = context ? context() : m_ctx;
+    m_ctx = ctx;
+
+    SvEvAck a;
+    std::string why;
+    if (!evAckParse(ms, a, why))
+    {
+        drop("ack parse", {{"reason", why}, {"sd", sd}}, ctx);
+        return;
+    }
+    // the stamped sender must own the ack (same rule as envelope src)
+    if (!sd.empty() && a.from != sd)
+    {
+        drop("ack sender mismatch", {{"from", a.from}, {"sd", sd}}, ctx);
+        return;
+    }
+    m_delivery.ack(a.from, a.ids, now_ms);
+    markDirty();                    // pending table rides the run file
+    // a party that answers is back - catch up whatever else it owes
+    if (m_delivery.isPendingFor(a.from))
+        m_delivery.partyBack(a.from, now_ms);
+}
+
+
+void CEventBus::onPartyBack (const std::string& party)
+{
+    m_delivery.partyBack(party, now());
 }
 
 
@@ -336,6 +518,7 @@ void CEventBus::flushPreStart (const EvBusContext& ctx,
         }
         if (evEnvelopeExpired(e, ps.rx_mono, now_mono))
         {
+            noteAck(e, now_mono, ctx);      // expired is acked (P4A-05)
             drop("ttl expired", idf, ctx);
             continue;
         }
@@ -343,6 +526,7 @@ void CEventBus::flushPreStart (const EvBusContext& ctx,
         // the 2s gap timeout
         ingestAndDeliver(e, now_mono, ctx);
     }
+    flushAcks(now_mono, ctx);
 }
 
 
@@ -358,6 +542,7 @@ void CEventBus::onTick ()
            now_ms - m_pre_start.front().rx_mono >= CEvDedupe::EV_PRESTART_TTL_MS)
     {
         const SvEvEnvelope& e = m_pre_start.front().env;
+        noteAck(e, now_ms, ctx);            // expired is acked (P4A-05)
         drop("prestart expired", {{"id", e.id}, {"src", e.src},
                                   {"n", e.n}, {"seq", e.seq}}, ctx);
         m_pre_start.pop_front();
@@ -365,4 +550,9 @@ void CEventBus::onTick ()
 
     auto due = m_dedupe.popDue(now_ms);
     deliverReleased(due, now_ms, ctx);
+
+    // P4A-05: ack batches past their 200 ms window and the retry /
+    // catch-up schedule ride the same heartbeat
+    flushAcks(now_ms, ctx);
+    sendRetries(now_ms);
 }

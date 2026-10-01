@@ -8,6 +8,7 @@
  * rules are unit-testable without the de_comm singletons.
  */
 
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -147,6 +148,79 @@ class CEvDrainQueue
         mutable std::mutex m_mtx;
         std::deque<T>      m_q;
         bool               m_draining = false;
+};
+
+/**
+ * P4A-05: the bus sender queue. Acks (1091) always drain before events
+ * (1090); each lane keeps FIFO. pop() blocks until an item is available
+ * or stop() is called (returns false when stopped AND drained - the
+ * sender thread exits only once everything queued has gone out).
+ * Other de_comm traffic keeps its own path; only the bus's wire
+ * messages ride this queue.
+ */
+enum class EvSendPrio { ACK = 0, EVENT = 1 };
+
+class CEvSendQueue
+{
+    public:
+        void push (const EvSendPrio prio, Json_de msg)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                (prio == EvSendPrio::ACK ? m_acks : m_events)
+                    .push_back(std::move(msg));
+            }
+            m_cv.notify_one();
+        }
+
+        /// false -> stopped and drained; the caller's loop exits
+        bool pop (Json_de& out)
+        {
+            std::unique_lock<std::mutex> lock(m_mtx);
+            m_cv.wait(lock, [this]
+            { return m_stop || !m_acks.empty() || !m_events.empty(); });
+            std::deque<Json_de>& q = m_acks.empty() ? m_events : m_acks;
+            if (q.empty()) return false;    // stopped + drained
+            out = std::move(q.front());
+            q.pop_front();
+            return true;
+        }
+
+        void stop ()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                m_stop = true;
+            }
+            m_cv.notify_all();
+        }
+
+        void clear ()
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_acks.clear();
+            m_events.clear();
+        }
+
+        /// undo a stop() - init() calls it so a re-init reopens the queue
+        void reset ()
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_stop = false;
+        }
+
+        size_t size () const
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            return m_acks.size() + m_events.size();
+        }
+
+    private:
+        mutable std::mutex      m_mtx;
+        std::condition_variable m_cv;
+        std::deque<Json_de>     m_acks;
+        std::deque<Json_de>     m_events;
+        bool                    m_stop = false;
 };
 
 } // namespace bus

@@ -81,16 +81,37 @@ static std::string svBusFieldsLine (const Json_de& f)
 }
 
 
+// P4A-05: the kernel boot id (read once - it never changes within a
+// boot) - the bus persists it with the pending table so a de_comm
+// restart resumes retries while a reboot drops them as UNDELIVERED
+static std::string svBootId ()
+{
+    static const std::string cached = [] ()
+    {
+        std::ifstream f("/proc/sys/kernel/random/boot_id");
+        std::string id;
+        std::getline(f, id);
+        return id;
+    }();
+    return cached;
+}
+
+
 // P2-12: classify a journal line into the spec's KIND vocabulary
 static const char* svJournalKind (const std::string& l)
 {
     const auto has = [&l](const char* s) { return l.find(s) != std::string::npos; };
     const auto pre = [&l](const char* s) { return l.rfind(s, 0) == 0; };
-    // P4A-04: the 1090 bus writes its own KINDs verbatim
-    if (pre("BUS_OUT"))  return "BUS_OUT";
-    if (pre("BUS_IN"))   return "BUS_IN";
-    if (pre("BUS_DROP")) return "BUS_DROP";
-    if (pre("BUS_GAP"))  return "BUS_GAP";
+    // P4A-04/05: the 1090 bus writes its own KINDs verbatim
+    if (pre("BUS_OUT"))     return "BUS_OUT";
+    if (pre("BUS_IN"))      return "BUS_IN";
+    if (pre("BUS_DROP"))    return "BUS_DROP";
+    if (pre("BUS_GAP"))     return "BUS_GAP";
+    if (pre("BUS_RETRY"))   return "BUS_RETRY";
+    if (pre("BUS_ERR"))     return "BUS_ERR";
+    if (pre("BUS_BLOCKED")) return "BUS_BLOCKED";
+    if (pre("DELIVERED"))   return "DELIVERED";
+    if (pre("UNDELIVERED")) return "UNDELIVERED";
     if (pre("FAULT"))                                     return "FAULT";
     if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";
@@ -187,13 +208,22 @@ void CSupervisor::init ()
     // side effect crosses these callbacks (context/journal run under
     // m_lock via the callbacks themselves; deliver() only queues -
     // drainBus() feeds the lanes after the caller's lock is released)
-    m_bus.send_msg = [] (const Json_de& msg)
+    m_bus.send_msg = [this] (const Json_de& msg)
     {
-        de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
-            msg.value("tg", std::string(ANDRUAV_PROTOCOL_SENDER_ALL)),
-            msg.value("mt", 0),
-            msg.contains("ms") ? msg["ms"] : Json_de::object());
+        // P4A-05: bus traffic rides its own sender thread (acks first,
+        // then events) so a stalled socket never blocks the caller; the
+        // rest of de_comm keeps the direct path. If global TASK-07
+        // lands, this becomes a "critical" enqueue there instead.
+        m_bus_sendq.push(msg.value("mt", 0) ==
+                             TYPE_AndruavMessage_DE_EVENT_ACK
+                         ? bus::EvSendPrio::ACK : bus::EvSendPrio::EVENT,
+                         msg);
     };
+    m_bus.notify = [this] (const std::string& text)
+    {
+        errorToGcs(text, NOTIFICATION_TYPE_WARNING);
+    };
+    m_bus.boot_id = [] () { return svBootId(); };
     m_bus.deliver = [this] (const bus::SvEvEnvelope& e)
     {
         m_bus_pending.push(e);
@@ -233,6 +263,20 @@ void CSupervisor::init ()
 
     loadPackageFileAtBoot();
 
+    // P4A-05: the bus sender thread - drains the priority queue into
+    // API_sendCMD; exits only once the queue is stopped AND empty
+    m_bus_sendq.reset();                // unlatch a previous stop()
+    m_bus_send_thread = std::thread([this] ()
+    {
+        Json_de msg;
+        while (m_bus_sendq.pop(msg))
+            de::andruav_servers::CAndruavCommServerManager::getInstance()
+                .API_sendCMD(
+                    msg.value("tg", std::string(ANDRUAV_PROTOCOL_SENDER_ALL)),
+                    msg.value("mt", 0),
+                    msg.contains("ms") ? msg["ms"] : Json_de::object());
+    });
+
     m_tick_exit = false;
     m_tick_thread = std::thread([this]()
     {
@@ -250,6 +294,8 @@ void CSupervisor::uninit ()
 {
     m_tick_exit = true;
     if (m_tick_thread.joinable()) m_tick_thread.join();
+    m_bus_sendq.stop();                 // drain what is left, then exit
+    if (m_bus_send_thread.joinable()) m_bus_send_thread.join();
     m_initialized = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -1557,6 +1603,20 @@ void CSupervisor::onFleetEvent (const Json_de& ms, const std::string& sd)
 }
 
 
+void CSupervisor::onFleetEventAck (const Json_de& ms, const std::string& sd)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // same gate as the envelopes: acks mean nothing to non-fleet
+        // packages (they are dropped before the validator)
+        if (!m_core.hasPackage() || !m_core.package().has_fleet) return;
+        m_bus.onAck(ms, sd, "srv");
+        m_status_dirty = true;
+    }
+    drainBus();
+}
+
+
 bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
                                  const std::string& sender,
                                  const bool allow_fleet)
@@ -2426,7 +2486,15 @@ void CSupervisor::sendStatus ()
                 for (const auto& kv : m_bus.m_via) via[kv.first] = kv.second;
                 j["bus"] = {{"out", m_bus.m_out}, {"in", m_bus.m_in},
                             {"dup", m_bus.m_dup}, {"drop", m_bus.m_drop},
-                            {"gap", m_bus.m_gap}, {"via", via}};
+                            {"gap", m_bus.m_gap}, {"via", via},
+                            // P4A-05: delivery tracking; "sq" documents
+                            // the active send path (private queue until
+                            // global TASK-07 lands)
+                            {"pending", m_bus.pendingEvents()},
+                            {"undelivered", m_bus.undeliveredTotal()},
+                            {"undel", m_bus.undeliveredJson()},
+                            {"avg_delivery_ms", m_bus.avgDeliveryMs()},
+                            {"sq", "bus"}};
             }
         }
         // P2-08: paged mode - the FC holds only one mission segment

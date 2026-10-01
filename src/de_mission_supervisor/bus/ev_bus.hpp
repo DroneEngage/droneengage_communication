@@ -34,7 +34,9 @@
 #include <vector>
 
 #include "../../de_common/helpers/json_nlohmann.hpp"
+#include "ev_ack.hpp"
 #include "ev_dedupe.hpp"
+#include "ev_delivery.hpp"
 #include "ev_envelope.hpp"
 
 namespace de
@@ -68,6 +70,12 @@ class CEventBus
         /// steady-clock override (tests inject a fake; default = real
         /// steady_clock ms)
         std::function<int64_t ()>                    now_mono;
+        /// P4A-05: an UNDELIVERED event also warns the GCS (the
+        /// supervisor maps this to 1087 err + a notification)
+        std::function<void (const std::string& text)> notify;
+        /// P4A-05: kernel boot_id for the persisted pending table - a
+        /// reboot means the saved monotonic ages are meaningless
+        std::function<std::string ()>                boot_id;
 
         CEventBus ();
 
@@ -86,13 +94,28 @@ class CEventBus
         /// order: parse -> op hash -> sd identity -> run/pre-START ->
         /// ttl -> dedupe -> ordering. The identity check runs before the
         /// pre-START buffer so a buffered event is already authenticated.
+        /// P4A-05: an accepted, duplicate or expired envelope with
+        /// "ack":true queues its id for a 1091 back to `src`; "other
+        /// operation/run" drops are never acked.
         void onWire (const Json_de& jMsg, const std::string& path = "srv");
+
+        /// P4A-05: a 1091 ack batch {v,run,ids,from} off the wire -
+        /// resolves pending parties in the delivery tracker. `sd` must
+        /// equal "from" when the transport stamped a sender.
+        void onAck (const Json_de& ms, const std::string& sd,
+                    const std::string& path = "srv");
+
+        /// P4A-05: a peer is reachable again (roster P4A-07; until then
+        /// any inbound traffic from a pending party triggers it) -
+        /// resend every unexpired event it has not acked, oldest first
+        void onPartyBack (const std::string& party);
 
         /// START committed: deliver still-valid buffered events for
         /// this run, drop the rest.
         void onStart ();
 
-        /// heartbeat (~100ms): sweep due gap buffers.
+        /// heartbeat (~100ms): sweep due gap buffers, flush due ack
+        /// batches, run the retry/catch-up schedule.
         void onTick ();
 
         /// refresh cached context + idempotent seq persist
@@ -125,6 +148,16 @@ class CEventBus
         /// received envelopes per transport path (1087 "via")
         std::map<std::string, int64_t> m_via;
 
+        // P4A-05 delivery status (the 1087 "bus" block)
+        int64_t pendingEvents () const   { return m_delivery.pendingEvents(); }
+        int64_t undeliveredTotal () const { return m_delivery.undeliveredTotal(); }
+        int64_t avgDeliveryMs () const   { return m_delivery.avgDeliveryMs(); }
+        Json_de undeliveredJson () const { return m_delivery.undeliveredJson(); }
+
+        /// P4A-05: extra recipient sources (the P4A-09 PREPARE binding
+        /// plugs in here; the learned set is always registered)
+        void addRecipients (IEvRecipients* r) { m_recipients.push_back(r); }
+
     private:
         static constexpr int64_t DROP_LOG_MIN_MS = 1000; // <=1 line/s
                                                          // per reason
@@ -145,8 +178,28 @@ class CEventBus
                               const int64_t now_ms, const EvBusContext& ctx);
         void flushPreStart (const EvBusContext& ctx,
                             const int64_t now_mono);
+        /// P4A-05: queue an ack for `e` when it asked for one (never for
+        /// our own echo - the ack would target ourselves)
+        void noteAck (const SvEvEnvelope& e, const int64_t now_mono,
+                      const EvBusContext& ctx);
+        /// P4A-05: flush due ack batches as 1091 wire messages
+        void flushAcks (const int64_t now_mono, const EvBusContext& ctx);
+        /// P4A-05: expected recipients of `run` = union of the
+        /// registered sources, minus self, minus roster-lost parties
+        std::set<std::string> expectedFor (const std::string& run,
+                                           const EvBusContext& ctx) const;
+        /// P4A-05: run the retry/catch-up schedule - one wire message
+        /// per missing party per due event (tg = party)
+        void sendRetries (const int64_t now_mono);
 
         CEvDedupe   m_dedupe;
+        CEvDelivery m_delivery;
+        CEvAckOut   m_acks;
+        CEvLearnedRecipients m_learned;
+        /// consulted by expectedFor in registration order; the learned
+        /// set is always in it (fallback), the PREPARE binding joins in
+        /// P4A-09
+        std::vector<IEvRecipients*> m_recipients;
 
         struct PreStart { SvEvEnvelope env; int64_t rx_mono; };
         std::deque<PreStart> m_pre_start;

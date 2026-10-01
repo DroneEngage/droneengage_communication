@@ -17,6 +17,8 @@
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "../de_mission_supervisor/bus/ev_envelope.hpp"
 #include "../de_mission_supervisor/bus/ev_dedupe.hpp"
+#include "../de_mission_supervisor/bus/ev_delivery.hpp"
+#include "../de_mission_supervisor/bus/ev_ack.hpp"
 #include "../de_mission_supervisor/bus/ev_bus.hpp"
 #include "../de_mission_supervisor/bus/ev_routing.hpp"
 
@@ -772,6 +774,535 @@ static bool test_bus_via_counters ()
 }
 
 
+// ------------------------------------------------------------- delivery
+
+static bool test_delivery_schedule ()
+{
+    CEvDelivery d;
+    std::vector<EvDeliveryReport> reps;
+    d.on_report = [&reps] (const EvDeliveryReport& r)
+    { reps.push_back(r); };
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "dlv-1"; e.ttl_s = 300;
+    d.track(e, {"U2", "U3"}, g_now);
+
+    // nothing before 1 s; at 1 s one send per missing party (age on the
+    // wire is refreshed - CLOCK.md T1)
+    ASSERT_TRUE(d.poll(g_now + 999).empty());
+    std::vector<EvSend> s = d.poll(g_now + 1000);
+    ASSERT_EQ(s.size(), (size_t) 2);
+    ASSERT_EQ(s[0].to, "U2");
+    ASSERT_EQ(s[1].to, "U3");
+    ASSERT_EQ(s[0].env.age, 1000);
+    ASSERT_EQ(s[0].env.id, "dlv-1");
+
+    // gaps 1, 2, 4, 8 s then every 10 s
+    ASSERT_TRUE(d.poll(g_now + 2999).empty());
+    ASSERT_EQ(d.poll(g_now + 3000).size(), (size_t) 2);
+
+    // U2 acks -> only U3 keeps getting resends
+    d.ack("U2", {"dlv-1"}, g_now + 3100);
+    s = d.poll(g_now + 7000);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].to, "U3");
+
+    // U3 acks -> DELIVERED with the publish->all-acked latency
+    d.ack("U3", {"dlv-1"}, g_now + 7200);
+    ASSERT_EQ(reps.size(), (size_t) 1);
+    ASSERT_TRUE(reps[0].delivered);
+    ASSERT_EQ(reps[0].latency_ms, 7200);
+    ASSERT_EQ(d.avgDeliveryMs(), 7200);
+    ASSERT_EQ(d.pendingEvents(), 0);
+    ASSERT_TRUE(d.poll(g_now + 100000).empty());
+    return true;
+}
+
+static bool test_delivery_ttl ()
+{
+    CEvDelivery d;
+    std::vector<EvDeliveryReport> reps;
+    d.on_report = [&reps] (const EvDeliveryReport& r)
+    { reps.push_back(r); };
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "ttl-1"; e.ttl_s = 20;                 // dies at +20 s
+    d.track(e, {"U2"}, g_now);
+    ASSERT_EQ(d.poll(g_now + 1000).size(), (size_t) 1);
+    ASSERT_EQ(d.poll(g_now + 3000).size(), (size_t) 1);
+    ASSERT_EQ(d.poll(g_now + 7000).size(), (size_t) 1);
+    ASSERT_EQ(d.poll(g_now + 15000).size(), (size_t) 1);
+    // the +25 s retry never comes: the TTL fires first
+    ASSERT_TRUE(d.poll(g_now + 19999).empty());
+    ASSERT_TRUE(d.poll(g_now + 20000).empty());
+    ASSERT_EQ(reps.size(), (size_t) 1);
+    ASSERT_FALSE(reps[0].delivered);
+    ASSERT_EQ(reps[0].missing.size(), (size_t) 1);
+    ASSERT_EQ(reps[0].missing[0], "U2");
+    ASSERT_EQ(std::string(reps[0].why), "ttl");
+    ASSERT_EQ(d.undeliveredTotal(), 1);
+    ASSERT_EQ(d.pendingEvents(), 0);
+    ASSERT_EQ(d.undeliveredJson().size(), (size_t) 1);
+    ASSERT_EQ(d.undeliveredJson()[0]["id"], "ttl-1");
+    return true;
+}
+
+static bool test_delivery_catchup ()
+{
+    CEvDelivery d;
+    d.on_report = [] (const EvDeliveryReport&) {};
+    for (int i = 0; i < 3; ++i)
+    {
+        SvEvEnvelope e = makeEnv("SELF", i + 1);
+        e.id = "c" + std::to_string(i);
+        d.track(e, {"U2"}, g_now);
+    }
+    // the party comes back: every unacked event requeues, oldest first,
+    // one send per 200 ms
+    d.partyBack("U2", g_now);
+    std::vector<EvSend> s = d.poll(g_now);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].env.id, "c0");
+    ASSERT_TRUE(d.poll(g_now + 199).empty());
+    s = d.poll(g_now + 200);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].env.id, "c1");
+    s = d.poll(g_now + 400);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].env.id, "c2");
+    // a second partyBack re-queues the still-unacked events (a flapping
+    // party gets every "back" honoured), still paced at 5/s
+    d.partyBack("U2", g_now + 500);
+    s = d.poll(g_now + 600);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].env.id, "c0");
+
+    // an ack before its catch-up turn drops the event from the queue
+    CEvDelivery d2;
+    d2.on_report = [] (const EvDeliveryReport&) {};
+    SvEvEnvelope e = makeEnv("SELF", 9);
+    e.id = "c9"; e.ttl_s = 300;
+    d2.track(e, {"U4"}, g_now);
+    d2.partyBack("U4", g_now);
+    d2.ack("U4", {"c9"}, g_now + 50);          // DELIVERED before its turn
+    ASSERT_TRUE(d2.poll(g_now + 1000).empty()); // no catch-up, no retry
+    return true;
+}
+
+static bool test_delivery_memory_bound ()
+{
+    // 256 live undelivered events: nothing may be forgotten early - a
+    // new track reports the full table instead
+    CEvDelivery d;
+    int full = 0;
+    d.on_table_full = [&full] () { ++full; };
+    d.on_report = [] (const EvDeliveryReport&) {};
+    for (size_t i = 0; i < CEvDelivery::EV_TRACK_MAX; ++i)
+    {
+        SvEvEnvelope e = makeEnv("SELF", i + 1);
+        e.id = "live-" + std::to_string(i);
+        d.track(e, {"U2"}, g_now);
+    }
+    SvEvEnvelope extra = makeEnv("SELF", 999);
+    extra.id = "extra";
+    d.track(extra, {"U2"}, g_now);
+    ASSERT_EQ(full, 1);
+    ASSERT_EQ(d.pendingEvents(), (int64_t) CEvDelivery::EV_TRACK_MAX);
+
+    // delivered events are forgotten first - the bound never blocks a
+    // new event while stale delivered ones sit in the table
+    CEvDelivery d2;
+    d2.on_report = [] (const EvDeliveryReport&) {};
+    for (size_t i = 0; i < CEvDelivery::EV_TRACK_MAX; ++i)
+    {
+        SvEvEnvelope e = makeEnv("SELF", i + 1);
+        e.id = "done-" + std::to_string(i);
+        d2.track(e, {"U2"}, g_now);
+        d2.ack("U2", {e.id}, g_now);
+    }
+    int d2_full = 0;
+    d2.on_table_full = [&d2_full] () { ++d2_full; };
+    d2.track(extra, {"U2"}, g_now);
+    ASSERT_EQ(d2_full, 0);
+    return true;
+}
+
+static bool test_delivery_persist ()
+{
+    CEvDelivery d;
+    d.on_report = [] (const EvDeliveryReport&) {};
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "p1"; e.ttl_s = 300;
+    d.track(e, {"U2"}, g_now);
+    const Json_de st = d.stateJson(g_now + 500);
+    ASSERT_EQ(st["ev"].size(), (size_t) 1);
+    ASSERT_EQ(st["ev"][0]["age"].get<int64_t>(), 500);
+    ASSERT_EQ(st["mono"].get<int64_t>(), g_now + 500);
+
+    // same boot, de_comm restarted 1.5 s after the save: the age runs
+    // on and the resend is staggered at 1/s
+    CEvDelivery r;
+    r.on_report = [] (const EvDeliveryReport&) {};
+    r.restoreState(st, g_now + 2000, true);
+    ASSERT_TRUE(r.poll(g_now + 2999).empty());
+    std::vector<EvSend> s = r.poll(g_now + 3000);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].to, "U2");
+    ASSERT_EQ(s[0].env.age, 3000);            // 500 saved + 1500 + 1000
+
+    // a new boot: the saved mono is meaningless -> UNDELIVERED "reboot"
+    CEvDelivery dead;
+    std::vector<EvDeliveryReport> reps;
+    dead.on_report = [&reps] (const EvDeliveryReport& rr)
+    { reps.push_back(rr); };
+    dead.restoreState(st, g_now + 2000, false);
+    ASSERT_EQ(reps.size(), (size_t) 1);
+    ASSERT_FALSE(reps[0].delivered);
+    ASSERT_EQ(std::string(reps[0].why), "reboot");
+    ASSERT_TRUE(dead.poll(g_now + 60000).empty());
+    return true;
+}
+
+static bool test_delivery_empty_expected ()
+{
+    // nobody to reach -> DELIVERED reports at once (every event ends
+    // with a delivery report)
+    CEvDelivery d;
+    std::vector<EvDeliveryReport> reps;
+    d.on_report = [&reps] (const EvDeliveryReport& r)
+    { reps.push_back(r); };
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "solo";
+    d.track(e, {}, g_now);
+    ASSERT_EQ(reps.size(), (size_t) 1);
+    ASSERT_TRUE(reps[0].delivered);
+    return true;
+}
+
+
+// ------------------------------------------------------------- ack out
+
+static bool test_ack_batching ()
+{
+    CEvAckOut q;
+    // the 200 ms window gates a partial batch
+    q.note("U2", "run-1", "e1", g_now);
+    ASSERT_TRUE(q.poll(g_now + 199).empty());
+    std::vector<CEvAckOut::Batch> b = q.poll(g_now + 200);
+    ASSERT_EQ(b.size(), (size_t) 1);
+    ASSERT_EQ(b[0].to, "U2");
+    ASSERT_EQ(b[0].run, "run-1");
+    ASSERT_EQ(b[0].ids.size(), (size_t) 1);
+    ASSERT_EQ(b[0].ids[0], "e1");
+    ASSERT_EQ(q.size(), (size_t) 0);
+
+    // 32 ids flush immediately
+    for (int i = 0; i < (int) CEvAckOut::EV_ACK_MAX_IDS; ++i)
+        q.note("U3", "run-1", "x" + std::to_string(i), g_now);
+    b = q.poll(g_now);
+    ASSERT_EQ(b.size(), (size_t) 1);
+    ASSERT_EQ(b[0].ids.size(), CEvAckOut::EV_ACK_MAX_IDS);
+
+    // a repeated id in an open batch stays one ack
+    q.note("U2", "run-1", "e9", g_now);
+    q.note("U2", "run-1", "e9", g_now);
+    b = q.poll(g_now + 200);
+    ASSERT_EQ(b.size(), (size_t) 1);
+    ASSERT_EQ(b[0].ids.size(), (size_t) 1);
+
+    // batches split per (to, run)
+    q.note("U2", "run-1", "a", g_now);
+    q.note("U2", "run-2", "b", g_now);
+    q.note("U3", "run-1", "c", g_now);
+    b = q.poll(g_now + 200);
+    ASSERT_EQ(b.size(), (size_t) 3);
+    return true;
+}
+
+static bool test_ack_parse ()
+{
+    SvEvAck a;
+    std::string why;
+    ASSERT_TRUE(evAckParse(
+        Json{{"v", 1}, {"run", "r"}, {"ids", {"a", "b"}}, {"from", "U2"}},
+        a, why));
+    ASSERT_EQ(a.from, "U2");
+    ASSERT_EQ(a.ids.size(), (size_t) 2);
+
+    ASSERT_FALSE(evAckParse(Json::array(), a, why));
+    ASSERT_FALSE(evAckParse(Json{{"v", 2}, {"run", "r"},
+                                 {"ids", {"a"}}, {"from", "U2"}}, a, why));
+    ASSERT_FALSE(evAckParse(Json{{"v", 1}, {"run", "r"},
+                                 {"from", "U2"}}, a, why));      // no ids
+    ASSERT_FALSE(evAckParse(Json{{"v", 1}, {"run", "r"},
+                                 {"ids", Json::array()},
+                                 {"from", "U2"}}, a, why));      // empty
+    ASSERT_FALSE(evAckParse(Json{{"v", 1}, {"run", "r"},
+                                 {"ids", {1}},
+                                 {"from", "U2"}}, a, why));      // non-string
+    ASSERT_FALSE(evAckParse(Json{{"v", 1}, {"run", "r"},
+                                 {"ids", {"a"}}}, a, why));      // no from
+    return true;
+}
+
+static bool test_learned_recipients ()
+{
+    CEvLearnedRecipients l;
+    l.note("U2", "oh1", "run-1");
+    l.note("U3", "oh1", "run-2");
+    std::set<std::string> out;
+    l.expected("run-1", out);
+    ASSERT_EQ(out.size(), (size_t) 1);
+    ASSERT_TRUE(out.count("U2") == 1);
+    out.clear();
+    l.expected("run-2", out);
+    ASSERT_EQ(out.size(), (size_t) 1);
+    ASSERT_TRUE(out.count("U3") == 1);
+    return true;
+}
+
+
+// ------------------------------------------------------------- bus + P4A-05
+
+static bool test_bus_ack_on_receive ()
+{
+    BusFixture f;
+    SvEvEnvelope e = makeEnv("U2", 1);
+    e.ack = true;
+    f.bus.onWire(wireOf(e, "U2"));
+    ASSERT_TRUE(f.sent.empty());            // batch window still open
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_EQ(f.sent.size(), (size_t) 1);
+    const Json_de& w = f.sent[0];
+    ASSERT_EQ(w["mt"].get<int>(), 1091);
+    ASSERT_EQ(w["tg"].get<std::string>(), "U2");
+    ASSERT_EQ(w["ms"]["v"].get<int>(), 1);
+    ASSERT_EQ(w["ms"]["run"].get<std::string>(), "run-1");
+    ASSERT_EQ(w["ms"]["from"].get<std::string>(), "SELF");
+    ASSERT_EQ(w["ms"]["ids"].size(), (size_t) 1);
+    ASSERT_EQ(w["ms"]["ids"][0].get<std::string>(), e.id);
+    return true;
+}
+
+static bool test_bus_ack_dup_and_expired ()
+{
+    BusFixture f;
+    SvEvEnvelope e = makeEnv("U2", 1);
+    e.ack = true;
+    f.bus.onWire(wireOf(e, "U2"));          // accepted -> queued
+    f.bus.onWire(wireOf(e, "U2"));          // duplicate -> queued again,
+                                            // deduped inside the batch
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_EQ(f.sent.size(), (size_t) 1);
+    ASSERT_EQ(f.sent[0]["ms"]["ids"].size(), (size_t) 1);
+
+    // an expired copy is still acked (it stops useless retries)
+    SvEvEnvelope old = makeEnv("U3", 1);
+    old.ack = true; old.age = 9999; old.ttl_s = 1; old.id = "dead";
+    f.bus.onWire(wireOf(old, "U3"));
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_EQ(f.sent.size(), (size_t) 2);
+    ASSERT_EQ(f.sent[1]["tg"].get<std::string>(), "U3");
+    ASSERT_EQ(f.sent[1]["ms"]["ids"][0].get<std::string>(), "dead");
+    return true;
+}
+
+static bool test_bus_ack_not_for_other_run ()
+{
+    BusFixture f;
+    SvEvEnvelope e = makeEnv("U2", 1, "other-run");
+    e.ack = true;
+    f.bus.onWire(wireOf(e, "U2"));          // "other run" drop - no ack
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_TRUE(f.sent.empty());
+    // and a no-ack envelope never produces a 1091
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_TRUE(f.sent.empty());
+    return true;
+}
+
+static bool test_bus_retry_and_delivered ()
+{
+    BusFixture f;
+    // U2 speaks -> learned as a recipient of this run
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));
+    const Json_de wire = f.bus.publish("area.clear", Json::object());
+    const std::string id = wire["ms"]["id"].get<std::string>();
+    ASSERT_TRUE(wire["ms"]["ack"].get<bool>());
+    ASSERT_EQ(f.bus.pendingEvents(), 1);    // waiting on U2
+
+    // +1 s: a resend to U2 individually + a BUS_RETRY journal line
+    g_now += 1100;
+    f.bus.onTick();
+    bool resent = false;
+    for (const Json_de& m : f.sent)
+        if (m.value("mt", 0) == 1090 && m.value("tg", "") == "U2")
+            resent = true;
+    ASSERT_TRUE(resent);
+    ASSERT_EQ(f.journalCount("BUS_RETRY"), 1);
+
+    // U2's 1091 lands -> DELIVERED journal, resends stop
+    const Json_de ack = {{"v", 1}, {"run", "run-1"},
+                         {"ids", {id}}, {"from", "U2"}};
+    f.bus.onAck(ack, "U2");
+    ASSERT_EQ(f.journalCount("DELIVERED"), 1);
+    ASSERT_EQ(f.bus.pendingEvents(), 0);
+    const size_t n = f.sent.size();
+    g_now += 30000;
+    f.bus.onTick();
+    ASSERT_EQ(f.sent.size(), n);            // nothing more went out
+    return true;
+}
+
+static bool test_bus_undelivered ()
+{
+    BusFixture f;
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));   // learn U2
+    std::vector<std::string> notes;
+    f.bus.notify = [&notes] (const std::string& t) { notes.push_back(t); };
+    f.ctx.event_ttl["quick"] = 3;                  // 3 s ttl
+    f.bus.publish("quick", Json::object());
+    g_now += 3100;                                 // past the ttl
+    f.bus.onTick();
+    ASSERT_EQ(f.journalCount("UNDELIVERED"), 1);
+    ASSERT_TRUE(f.journalHas("UNDELIVERED", "why", "ttl"));
+    ASSERT_EQ(notes.size(), (size_t) 1);           // GCS warning
+    ASSERT_EQ(f.bus.undeliveredTotal(), 1);
+    ASSERT_EQ(f.bus.undeliveredJson().size(), (size_t) 1);
+    return true;
+}
+
+static bool test_bus_catchup_on_peer_traffic ()
+{
+    BusFixture f;
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));   // learn U2
+    f.bus.publish("a", Json::object());             // pending U2
+    const size_t n = f.sent.size();
+    // U2's next event proves it is back -> the missed event is resent
+    // to it right away (catch-up, before the 1 s retry)
+    f.bus.onWire(wireOf(makeEnv("U2", 2), "U2"));
+    f.bus.onTick();
+    bool resent = false;
+    for (size_t i = n; i < f.sent.size(); ++i)
+        if (f.sent[i].value("mt", 0) == 1090 &&
+            f.sent[i].value("tg", "") == "U2")
+            resent = true;
+    ASSERT_TRUE(resent);
+    return true;
+}
+
+static bool test_bus_delivery_persist ()
+{
+    BusFixture f;
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));
+    f.bus.publish("a", Json::object());             // pending U2
+    f.bus.boot_id = [] () { return std::string("boot-1"); };
+    const Json_de st = f.bus.stateJson();
+    ASSERT_TRUE(st.contains("dlv"));
+    ASSERT_EQ(st["dlv"]["ev"].size(), (size_t) 1);
+    ASSERT_EQ(st["dlv"]["boot"].get<std::string>(), "boot-1");
+
+    // same boot -> the retry schedule resumes (throttled, 1 event/s)
+    BusFixture g;
+    g.bus.boot_id = [] () { return std::string("boot-1"); };
+    g.bus.restoreState(st);
+    g_now += 1000;
+    g.bus.onTick();
+    bool resent = false;
+    for (const Json_de& m : g.sent)
+        if (m.value("mt", 0) == 1090 && m.value("tg", "") == "U2")
+            resent = true;
+    ASSERT_TRUE(resent);
+    ASSERT_EQ(g.journalCount("UNDELIVERED"), 0);
+
+    // a new boot -> UNDELIVERED "reboot", nothing resent
+    BusFixture h;
+    h.bus.boot_id = [] () { return std::string("boot-2"); };
+    h.bus.restoreState(st);
+    ASSERT_EQ(h.journalCount("UNDELIVERED"), 1);
+    ASSERT_TRUE(h.journalHas("UNDELIVERED", "why", "reboot"));
+    g_now += 60000;
+    h.bus.onTick();
+    ASSERT_TRUE(h.sent.empty());
+    return true;
+}
+
+static bool test_bus_ack_sender_mismatch ()
+{
+    BusFixture f;
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));
+    const Json_de wire = f.bus.publish("a", Json::object());
+    const std::string id = wire["ms"]["id"].get<std::string>();
+    // an ack whose "from" does not match the stamped sender is dropped
+    const Json_de forged = {{"v", 1}, {"run", "run-1"},
+                            {"ids", {id}}, {"from", "U3"}};
+    f.bus.onAck(forged, "U4");
+    ASSERT_EQ(f.journalCount("DELIVERED"), 0);
+    ASSERT_EQ(f.bus.pendingEvents(), 1);
+    ASSERT_TRUE(f.journalHas("BUS_DROP", "why", "ack sender mismatch"));
+    return true;
+}
+
+static bool test_bus_own_echo_not_acked ()
+{
+    BusFixture f;
+    const Json_de wire = f.bus.publish("a", Json::object());
+    f.bus.onWire(Json{{"ms", wire["ms"]}, {"sd", "SELF"}});  // own echo
+    g_now += CEvAckOut::EV_ACK_FLUSH_MS;
+    f.bus.onTick();
+    ASSERT_TRUE(f.sent.size() == 1);        // only the original send
+    return true;
+}
+
+
+// ------------------------------------------------------------- send queue
+
+static bool test_sendq_priority ()
+{
+    CEvSendQueue q;
+    q.push(EvSendPrio::EVENT, Json{{"n", 1}});
+    q.push(EvSendPrio::ACK,   Json{{"n", 2}});
+    q.push(EvSendPrio::EVENT, Json{{"n", 3}});
+    q.push(EvSendPrio::ACK,   Json{{"n", 4}});
+    Json_de m;
+    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 2);   // acks first
+    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 4);
+    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 1);   // then events
+    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 3);
+    q.stop();
+    ASSERT_FALSE(q.pop(m));                 // stopped + drained
+    return true;
+}
+
+static bool test_sendq_thread ()
+{
+    CEvSendQueue q;
+    std::vector<int> got;
+    std::mutex mtx;
+    std::thread t([&] ()
+    {
+        Json_de m;
+        while (q.pop(m))
+        {
+            std::lock_guard<std::mutex> l(mtx);
+            got.push_back(m["n"].get<int>());
+        }
+    });
+    q.push(EvSendPrio::EVENT, Json{{"n", 1}});
+    q.push(EvSendPrio::ACK,   Json{{"n", 2}});
+    q.stop();                               // drains first, then exits
+    t.join();
+    ASSERT_EQ(got.size(), (size_t) 2);
+    ASSERT_EQ(got[0], 2);
+    ASSERT_EQ(got[1], 1);
+    return true;
+}
+
+
 // ------------------------------------------------------------- routing
 
 static bool test_routing_emit_legs ()
@@ -931,6 +1462,26 @@ int main ()
     run("bus_receiver_restart",   test_bus_receiver_restart);
     run("bus_first_drop_journals", test_bus_first_drop_journals);
     run("bus_via_counters",       test_bus_via_counters);
+    run("delivery_schedule",      test_delivery_schedule);
+    run("delivery_ttl",           test_delivery_ttl);
+    run("delivery_catchup",       test_delivery_catchup);
+    run("delivery_memory_bound",  test_delivery_memory_bound);
+    run("delivery_persist",       test_delivery_persist);
+    run("delivery_empty_expected", test_delivery_empty_expected);
+    run("ack_batching",           test_ack_batching);
+    run("ack_parse",              test_ack_parse);
+    run("learned_recipients",     test_learned_recipients);
+    run("bus_ack_on_receive",     test_bus_ack_on_receive);
+    run("bus_ack_dup_and_expired", test_bus_ack_dup_and_expired);
+    run("bus_ack_not_for_other_run", test_bus_ack_not_for_other_run);
+    run("bus_retry_and_delivered", test_bus_retry_and_delivered);
+    run("bus_undelivered",        test_bus_undelivered);
+    run("bus_catchup_on_peer_traffic", test_bus_catchup_on_peer_traffic);
+    run("bus_delivery_persist",   test_bus_delivery_persist);
+    run("bus_ack_sender_mismatch", test_bus_ack_sender_mismatch);
+    run("bus_own_echo_not_acked", test_bus_own_echo_not_acked);
+    run("sendq_priority",         test_sendq_priority);
+    run("sendq_thread",           test_sendq_thread);
     run("routing_emit_legs",      test_routing_emit_legs);
     run("routing_fleet_twin",     test_routing_fleet_twin);
     run("routing_republish",      test_routing_republish);

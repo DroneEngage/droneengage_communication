@@ -93,6 +93,9 @@ class CSupervisor
         /// "ms" envelope, sd the server-stamped sender party id - the
         /// bus validates/hash/run/sd/ttl/dedupe/order, then delivers.
         void onFleetEvent (const Json_de& ms, const std::string& sd);
+        /// P4A-05: a 1091 DE_EVENT_ACK batch {v,run,ids,from} - resolves
+        /// pending retries in the bus delivery tracker
+        void onFleetEventAck (const Json_de& ms, const std::string& sd);
         /// P4A-04: a module-bus Sync_EventFire (local modules + the
         /// in-process unit events). Feeds the lanes; a package-declared
         /// event on a fleet package is republished as a 1090 envelope
@@ -249,6 +252,12 @@ class CSupervisor
         // send_msg() are bound in init().
         bus::CEventBus   m_bus;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
+        // P4A-05: the bus sender thread - every bus wire message (1090
+        // events, 1091 acks) queues here instead of writing on the
+        // caller's thread; acks drain before events. Private to the bus
+        // until global TASK-07 lands (then send as class "critical").
+        bus::CEvSendQueue m_bus_sendq;
+        std::thread       m_bus_send_thread;
 
         CSupervisorCore  m_core;
         // SU-02: the sensor lane (de.package/2.1) - up to 4 sensor

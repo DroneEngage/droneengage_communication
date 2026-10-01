@@ -24,6 +24,8 @@ SV_SENSOR_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp \
                     $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
 EV_BUS_SOURCES = $(SRCDIR)/de_mission_supervisor/bus/ev_envelope.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_dedupe.cpp \
+                 $(SRCDIR)/de_mission_supervisor/bus/ev_delivery.cpp \
+                 $(SRCDIR)/de_mission_supervisor/bus/ev_ack.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_bus.cpp
 GEO_PROJ_SOURCES = $(SRCDIR)/de_geo/de_geo_projector.cpp \
                    $(SRCDIR)/de_common/helpers/helpers.cpp
@@ -45,7 +47,7 @@ SV_PKG_OBJECTS = sv_package_model_io.o sv_package_io.o sv_action_bridge.o
 CAP_OBJECTS = de_capability_registry.o cap_schema.o
 SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
 SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_package_model_sl.o
-EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_bus.o
+EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_delivery.o ev_ack.o ev_bus.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o

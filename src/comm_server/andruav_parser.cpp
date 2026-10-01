@@ -324,6 +324,14 @@ void de::andruav_servers::CAndruavParser::parseCommand(
         msg_cmd, sender_party_id);
   } break;
 
+  case TYPE_AndruavMessage_DE_EVENT_ACK: {
+    // P4A-05: a fleet event ack batch {v,run,ids,from} - resolves the
+    // sender's retry table; non-fleet packages drop it. (A GCS-sent
+    // copy never reaches here - the permission gate drops it.)
+    mission_supervisor::CSupervisor::getInstance().onFleetEventAck(
+        msg_cmd, sender_party_id);
+  } break;
+
   case TYPE_AndruavMessage_Sync_EventFire: {
     // Events received from another units.
 

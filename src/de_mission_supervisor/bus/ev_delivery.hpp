@@ -1,0 +1,196 @@
+#ifndef EV_DELIVERY_H_
+#define EV_DELIVERY_H_
+
+/**
+ * @file ev_delivery.hpp
+ * @brief P4A-05: sender-side reliability for the 1090 bus - pending
+ * recipient sets, backoff retries, age-based TTL, catch-up.
+ *
+ * Pure bookkeeping - no sockets, no globals, no threads. The caller
+ * (CEventBus) feeds it published envelopes, 1091 acks and a monotonic
+ * clock; poll() hands back the retransmits due now and on_report()
+ * produces the journal outcomes (DELIVERED / UNDELIVERED).
+ *
+ * Retry cadence per event: 1 s, 2 s, 4 s, 8 s, then every 10 s, to each
+ * still-missing party individually (tg = party), until pending is empty
+ * (DELIVERED) or age >= ttl (UNDELIVERED). TTL is age on the sender's
+ * own monotonic clock (CLOCK.md T1) - no wall clock anywhere.
+ *
+ * Catch-up: a party that comes back (roster P4A-07; any inbound traffic
+ * until then) is resent every unexpired event it has not acked, oldest
+ * first, paced at EV_CATCHUP_MS per party.
+ *
+ * Memory bound: at most EV_TRACK_MAX events are tracked; the oldest
+ * delivered (then reported-undelivered) ones are forgotten first; an
+ * event still inside its TTL is never forgotten - a table full of them
+ * journals an error via on_table_full.
+ *
+ * Persistence rides the P2-11 run file ("bus"."dlv"): events carry
+ * their age at save + the save-time mono; same boot_id restores them
+ * as age + (mono_now - mono_saved) and restaggers resends at 1/s; a new
+ * boot means the elapsed time is unknown - every event is reported
+ * UNDELIVERED (why "reboot") and dropped.
+ */
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../../de_common/helpers/json_nlohmann.hpp"
+#include "ev_envelope.hpp"
+
+namespace de
+{
+namespace mission_supervisor
+{
+namespace bus
+{
+
+/// who a fleet event must reach - plug-in point for the PREPARE binding
+/// (P4A-09) and the roster's lost/back view (P4A-07)
+class IEvRecipients
+{
+    public:
+        virtual ~IEvRecipients () = default;
+        /// add the expected recipients of `run` to `out` (excluding self
+        /// - the bus filters); implementations union, not replace
+        virtual void expected (const std::string& run,
+                               std::set<std::string>& out) const = 0;
+        /// a party the roster considers lost - skipped until it is back
+        virtual bool lost (const std::string& party) const
+        { (void) party; return false; }
+};
+
+/// the fallback recipient set: parties observed sending 1090/1092 for
+/// this operation - the bus feeds note() from authenticated envelopes
+class CEvLearnedRecipients : public IEvRecipients
+{
+    public:
+        /// remember the (op, run) a peer last spoke for
+        void note (const std::string& src, const std::string& oh,
+                   const std::string& run);
+        void clear () { m_peers.clear(); }
+        void expected (const std::string& run,
+                       std::set<std::string>& out) const override;
+    private:
+        struct Seen { std::string oh; std::string run; };
+        std::map<std::string, Seen> m_peers;
+};
+
+/// a single retransmission poll() hands out
+struct EvSend
+{
+    SvEvEnvelope env;           // age refreshed to the poll time
+    std::string    to;          // tg = this party
+};
+
+/// a delivery outcome - the bus journals it (DELIVERED / UNDELIVERED)
+struct EvDeliveryReport
+{
+    std::string              id;
+    std::string              name;
+    bool                     delivered = false;  // DELIVERED / UNDELIVERED
+    std::vector<std::string> missing;            // UNDELIVERED: the parties
+    int64_t                  latency_ms = 0;     // DELIVERED: publish->all-acked
+    const char*              why = "";           // UNDELIVERED: ttl|reboot|reset|full
+};
+
+class CEvDelivery
+{
+    public:
+        /// inter-retry gaps: 1 s, 2 s, 4 s, 8 s, then every EV_RETRY_TAIL_MS
+        static constexpr int64_t EV_RETRY_SCHEDULE_MS[4] = {1000, 2000,
+                                                            4000, 8000};
+        static constexpr int64_t EV_RETRY_TAIL_MS    = 10000;
+        static constexpr size_t  EV_TRACK_MAX        = 256;
+        static constexpr int64_t EV_CATCHUP_MS       = 200;   // max 5/s/party
+        static constexpr int64_t EV_RESTORE_DRIP_MS  = 1000;  // 1 event/s
+
+        std::function<void (const EvDeliveryReport&)> on_report;
+        /// the table is full of still-live undelivered events - journal
+        std::function<void ()>                        on_table_full;
+
+        /// a published event starts tracking; an empty `expected` reports
+        /// DELIVERED at once. now_mono = sender steady ms.
+        void track (const SvEvEnvelope& e,
+                    const std::set<std::string>& expected,
+                    const int64_t now_mono);
+
+        /// a 1091 batch from `from`: resolves pending parties; a report
+        /// fires when a tracked event's pending set empties
+        void ack (const std::string& from,
+                  const std::vector<std::string>& ids,
+                  const int64_t now_mono);
+
+        /// retransmits due now: per event past its schedule one EvSend
+        /// per missing party, then catch-up sends paced at EV_CATCHUP_MS
+        std::vector<EvSend> poll (const int64_t now_mono);
+
+        /// party is reachable again - resend every unexpired event it
+        /// has not acked, oldest first, EV_CATCHUP_MS apart per party
+        void partyBack (const std::string& party, const int64_t now_mono);
+
+        /// the party set currently missing for `id` (status/tests)
+        std::set<std::string> pendingOf (const std::string& id) const;
+        bool isPendingFor (const std::string& party) const;
+
+        /// drop everything; pending events report UNDELIVERED "reset"
+        void reset (const int64_t now_mono);
+
+        /// run-file "dlv" block: {mono, boot(set by caller), ev:[...]}
+        Json_de stateJson (const int64_t now_mono) const;
+        /// same_boot false -> every entry reports UNDELIVERED "reboot";
+        /// restored events resend staggered EV_RESTORE_DRIP_MS apart
+        void restoreState (const Json_de& dlv, const int64_t now_mono,
+                           const bool same_boot);
+
+        // 1087 "bus" status
+        int64_t pendingEvents () const;      // tracked, still missing acks
+        int64_t undeliveredTotal () const { return m_undelivered; }
+        int64_t avgDeliveryMs () const;
+        /// recent UNDELIVERED detail for the GCS panel (newest last)
+        Json_de undeliveredJson () const;
+
+    private:
+        struct Tracked
+        {
+            SvEvEnvelope           env;
+            /// mono time at which the event's age was 0: for a fresh
+            /// publish = now (age 0); restored = now - carried age
+            int64_t                created_mono;
+            std::set<std::string>  pending;
+            int64_t                next_retry;
+            int                    retry_idx = 0;
+            bool                   report_done = false;
+        };
+
+        int64_t retryGap (const int idx) const;
+        void report (Tracked& t, const bool delivered, const char* why,
+                     const int64_t now_mono);
+        bool evictOne ();          // oldest delivered, else oldest reported
+        int64_t ageOf (const Tracked& t, const int64_t now_mono) const;
+
+        std::map<std::string, Tracked> m_by_id;
+        std::deque<std::string>        m_order;   // insertion order (evict)
+
+        /// party -> event ids queued for catch-up, oldest first
+        std::map<std::string, std::deque<std::string>> m_catchup;
+        std::map<std::string, int64_t>                 m_catchup_last;
+
+        int64_t m_delivered   = 0;
+        int64_t m_undelivered = 0;
+        int64_t m_latency_sum = 0;
+
+        static constexpr size_t UNDEL_KEEP = 16;
+        std::deque<EvDeliveryReport>   m_undel_recent;
+};
+
+} // namespace bus
+} // namespace mission_supervisor
+} // namespace de
+
+#endif // EV_DELIVERY_H_

@@ -3,6 +3,7 @@
  * @brief CSupervisor - mission-supervisor IO shell (TASK-P2-03/05).
  */
 
+#include <cmath>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -2308,27 +2309,40 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     const ANDRUAV_UNIT_LOCATION& loc = me.getUnitLocationInfo();
 
     const int tq = m_clock.tq(now);
-    Json_de ms = {{"v", 1}, {"op", ctx.op}, {"oh", ctx.op_hash},
+    // compact on purpose (a heartbeat every 5 s to every peer): the op
+    // hash travels short, values are rounded, and fields at their default
+    // are left out - receivers read a missing bat as -1, fly/arm as
+    // false, mis/mst as none, hz as 0.2, t/terr as "no fleet time"
+    Json_de ms = {{"v", 1}, {"op", ctx.op}, {"oh", bus::evOhShort(ctx.op_hash)},
                   {"run", ctx.run}, {"src", ctx.src}, {"role", ctx.role},
                   {"st",  svEngineStateName(m_core.engineState())},
-                  {"mis", m_core.activeMissionId()},
-                  {"mst", svMissionStateName(m_core.missionState())},
-                  {"bat", m_health_bat},
-                  {"fly", ui.is_flying},
-                  {"arm", (ui.armed_status & 0x02) != 0},
-                  // our send rate: receivers derive stale/lost from it
-                  {"hz",  m_cfg_roster_hz},
-                  {"t",   tq >= 1 ? m_clock.nowFleet(now) : (int64_t) 0},
-                  {"tq",  tq},
-                  {"terr", m_clock.errMs(now)}};
+                  {"tq",  tq}};
+    const std::string mis = m_core.activeMissionId();
+    if (!mis.empty())
+    {
+        ms["mis"] = mis;
+        ms["mst"] = svMissionStateName(m_core.missionState());
+    }
+    if (m_health_bat >= 0) ms["bat"] = m_health_bat;
+    if (ui.is_flying) ms["fly"] = true;
+    if ((ui.armed_status & 0x02) != 0) ms["arm"] = true;
+    // our send rate: receivers derive stale/lost from it
+    if (m_cfg_roster_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
+        ms["hz"] = m_cfg_roster_hz;
+    if (tq >= 1)
+    {
+        ms["t"]    = m_clock.nowFleet(now);
+        ms["terr"] = m_clock.errMs(now);
+    }
     // pos [lat,lng,alt_rel_m] - static units report the configured
-    // "baselocation" through the same field (SU-03)
+    // "baselocation" through the same field (SU-03); 1e-7 deg (the wire
+    // resolution), 0.1 m, whole degrees
     if (loc.is_valid)
     {
-        ms["pos"] = {loc.latitude * 1e-7, loc.longitude * 1e-7,
+        ms["pos"] = {loc.latitude / 1e7, loc.longitude / 1e7,
                      loc.altitude_relative == INT32_MIN ? 0.0
-                          : loc.altitude_relative * 0.001};
-        if (loc.yaw != 65535) ms["hdg"] = loc.yaw * 0.01;
+                          : std::round(loc.altitude_relative * 0.01) / 10.0};
+        if (loc.yaw != 65535) ms["hdg"] = (int) std::lround(loc.yaw * 0.01);
     }
     // cap: 16-hex of the sha256 over this unit's sorted namespaces
     {

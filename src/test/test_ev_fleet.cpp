@@ -17,6 +17,7 @@
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "../de_mission_supervisor/bus/ev_clock.hpp"
 #include "../de_mission_supervisor/bus/ev_roster.hpp"
+#include "../de_mission_supervisor/bus/ev_routing.hpp"
 
 using namespace de::mission_supervisor::bus;
 using Json = nlohmann::json;
@@ -345,6 +346,25 @@ static bool test_roster_peer_hz ()
     return true;
 }
 
+// trimmed roster: the op hash travels as its 16-hex short form
+static bool test_roster_short_oh ()
+{
+    const std::string full = "sha256:f67797dbedceeea4caeaf6de98bf1aa2bcb385019651da4da117936bed5221f0";
+    ASSERT_TRUE(evOhShort(full) == "f67797dbedceeea4");
+    ASSERT_TRUE(evOhMatches("f67797dbedceeea4", full));
+    ASSERT_TRUE(evOhMatches(full, full));                 // older sender
+    ASSERT_FALSE(evOhMatches("0000000000000000", full));
+    ASSERT_FALSE(evOhMatches("", full));
+    CEvRoster r;
+    r.setRates(1.0, 15000);
+    r.setScope(full, "run-1", "me", false);
+    r.note(rosterMs("u2", "run-1", "f67797dbedceeea4"), "u2", 0);
+    ASSERT_EQ(r.size(), 1u);
+    r.note(rosterMs("u3", "run-1", "0123456789abcdef"), "u3", 0);
+    ASSERT_EQ(r.size(), 1u);                             // other operation
+    return true;
+}
+
 static bool test_roster_lost_across_start ()
 {
     // R2: a peer that vanished just before START is still declared LOST
@@ -489,6 +509,7 @@ int main ()
         {"roster lost across start",  test_roster_lost_across_start},
         {"roster rate clamp",         test_roster_rate_clamp},
         {"roster peer hz",            test_roster_peer_hz},
+        {"roster short oh",           test_roster_short_oh},
         {"roster stale recovery",     test_roster_stale_recovery},
         {"roster binding",            test_roster_binding},
         {"roster recipients iface",   test_roster_recipients_iface},

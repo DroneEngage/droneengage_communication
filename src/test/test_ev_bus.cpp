@@ -1371,7 +1371,7 @@ static bool test_bus_beacon ()
     ASSERT_EQ(f.beacons.size(), (size_t) 1);
     const Json_de& ms = f.beacons[0]["ms"];
     ASSERT_EQ(ms["src"].get<std::string>(), "SELF");
-    ASSERT_EQ(ms["oh"].get<std::string>(), "sha256:op");
+    ASSERT_EQ(ms["oh"].get<std::string>(), evOhShort("sha256:op"));   // short form
     ASSERT_EQ(ms["run"].get<std::string>(), "run-1");
     ASSERT_EQ(ms["role"].get<std::string>(), "scout");
     g_now += 1000;

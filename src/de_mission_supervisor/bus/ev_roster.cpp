@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "ev_roster.hpp"
+#include "ev_routing.hpp"
 
 using namespace de::mission_supervisor::bus;
 
@@ -71,7 +72,7 @@ CEvRoster::note (const Json_de& ms, const std::string& sd,
     if (src.empty()) return out;
     if (!sd.empty() && src != sd) return out;      // sender mismatch
     if (src == m_self) return out;                 // own echo
-    if (m_oh.empty() || oh != m_oh) return out;    // other operation
+    if (!evOhMatches(oh, m_oh)) return out;        // other operation
     if (!m_ready && run != m_run) return out;      // other run
     if (!m_binding.empty() && !m_binding.count(src)) return out;
 

@@ -411,7 +411,8 @@ void CEventBus::sendBeacon (const int64_t now_mono, const EvBusContext& ctx)
     const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_ROSTER},
                           {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
                           {"ms", {{"v", 1}, {"op", ctx.op},
-                                  {"oh", ctx.op_hash}, {"run", ctx.run},
+                                  {"oh", evOhShort(ctx.op_hash)},
+                                  {"run", ctx.run},
                                   {"src", ctx.src}, {"role", ctx.role}}}};
     if (send_msg) send_msg(wire);
 }
@@ -587,7 +588,7 @@ void CEventBus::onRoster (const Json_de& ms, const std::string& sd)
     }
     // another operation's beacon is normal fleet chatter - ignore it
     // silently (no drop counter)
-    if (oh.empty() || oh != ctx.op_hash || src == ctx.src) return;
+    if (!evOhMatches(oh, ctx.op_hash) || src == ctx.src) return;
     heard(src, now_ms);
     learnPeer(src, oh, run, now_ms, ctx);
 }

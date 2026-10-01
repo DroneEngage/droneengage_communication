@@ -152,6 +152,27 @@ class CEvDrainQueue
         bool               m_draining = false;
 };
 
+/// P4A-07: the 1092 roster/beacon carries a SHORT op hash - the first 16
+/// hex chars (64 bits) of the 1090 "oh" - to keep the 5 s heartbeat small
+/// (the full "sha256:<64 hex>" was a fifth of the entry). The 1090
+/// envelope keeps the full hash.
+inline std::string evOhShort (const std::string& oh)
+{
+    const std::string pre = "sha256:";
+    const std::string hex = oh.compare(0, pre.size(), pre) == 0
+                          ? oh.substr(pre.size()) : oh;
+    return hex.substr(0, 16);
+}
+
+/// a roster's "oh" names our operation: the short form, or (older
+/// senders) the full hash
+inline bool evOhMatches (const std::string& wire, const std::string& own)
+{
+    return !wire.empty() && !own.empty() &&
+           (wire == own || wire == evOhShort(own));
+}
+
+
 /// P4A-05: top-level wire key (never sent - API_sendCMD takes only
 /// tg/mt/ms) carrying the sender mono at which a 1090's age was 0, so
 /// the send thread stamps the age when the copy actually leaves

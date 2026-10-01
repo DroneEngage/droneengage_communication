@@ -311,26 +311,26 @@ void de::andruav_servers::CWSASession::close(beast::websocket::close_code code)
     beast::error_code ec;
     try
     {
-        // Cancel any pending async operations on the underlying socket first
-        // This will cause ws_.read() to return with operation_aborted error
-        auto& lowest_layer = get_lowest_layer(ws_);
-        if (lowest_layer.is_open())
+        // close() runs on another thread than the receiver (the ping
+        // watchdog on a dead link, uninit, a failed write) while the
+        // receiver is blocked in ws_.read() on the same stream. A beast
+        // stream is not thread-safe: ws_.close() from here wrote the close
+        // frame and set the stream's wr_close while read() was inside it,
+        // and when the server's close reply arrived the reader aborted the
+        // process on beast's `! impl.wr_close` assertion (seen in SITL on a
+        // link cut). So never touch the websocket layer from here: shut the
+        // TCP socket down both ways - the blocked read() returns with an
+        // error, the receiver thread leaves its loop, and the session is
+        // torn down from there. The server sees the TCP close.
+        auto& sock = get_lowest_layer(ws_);
+        if (sock.is_open())
         {
-            lowest_layer.cancel(ec);
-            if (ec) {
-                PLOG(plog::warning) << "Error canceling socket operations: " << ec.message();
-            }
-        }
-
-        // Now close the WebSocket gracefully if it's still open
-        if (ws_.is_open())
-        {
-            ws_.close(code, ec);
-            if (ec) {
-                PLOG(plog::warning) << "Error closing WebSocket: " << ec.message();
-            } else {
-                PLOG(plog::info) << "WebSocket closed with code: " << static_cast<int>(code);
-            }
+            sock.shutdown(tcp::socket::shutdown_both, ec);
+            if (ec && ec != boost::asio::error::not_connected)
+                PLOG(plog::warning) << "Error shutting the socket down: " << ec.message();
+            else
+                PLOG(plog::info) << "WebSocket closed (socket shutdown, code "
+                                 << static_cast<int>(code) << ")";
         }
     }
     catch (const boost::exception& ex) {

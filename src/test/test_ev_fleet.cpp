@@ -240,14 +240,45 @@ static bool test_roster_ready_any_run ()
     r.note(rosterMs("u2", "run-a"), "u2", 0);        // any run accepted
     r.note(rosterMs("u3", "run-b"), "u3", 0);
     ASSERT_EQ(r.size(), 2u);
-    // START flips us to run-1: the READY-window peers clear, only
-    // same-run rosters count from now on
+    // START flips us to run-1: the READY-window peers are KEPT (their
+    // liveness carries across START) but are not alive in the run until
+    // they report it; a foreign-run roster no longer refreshes them
     r.setScope("oh-1", "run-1", "me", false);
-    ASSERT_EQ(r.size(), 0u);
-    r.note(rosterMs("u2", "run-a"), "u2", 0);
-    ASSERT_EQ(r.size(), 0u);
+    ASSERT_EQ(r.size(), 2u);
+    ASSERT_EQ(r.alive().size(), 0u);
+    std::set<std::string> exp;
+    r.expected("run-1", exp);
+    ASSERT_EQ(exp.size(), 0u);
+    r.note(rosterMs("u2", "run-a"), "u2", 1000);     // rejected: other run
+    ASSERT_EQ(r.alive().size(), 0u);
+    r.note(rosterMs("u2", "run-1"), "u2", 1000);     // u2 started too
+    ASSERT_EQ(r.alive().size(), 1u);
+    exp.clear();
+    r.expected("run-1", exp);
+    ASSERT_EQ(exp.count("u2"), 1u);
+    return true;
+}
+
+static bool test_roster_lost_across_start ()
+{
+    // R2: a peer that vanished just before START is still declared LOST
+    // in the run (the table is not wiped by the run change)
+    CEvRoster r;
+    r.setRates(1.0, 15000);
+    r.setScope("oh-1", "", "me", true);
     r.note(rosterMs("u2", "run-1"), "u2", 0);
-    ASSERT_EQ(r.size(), 1u);
+    r.note(rosterMs("u3", "run-1"), "u3", 0);
+    r.setScope("oh-1", "run-1", "me", false);       // START
+    r.note(rosterMs("u2", "run-1"), "u2", 14000);   // u2 keeps talking
+    std::vector<EvRosterTransition> tr = r.tick(15000);
+    bool u3_lost = false;
+    for (const auto& t : tr)
+        if (t.party == "u3" && t.to == EvPeerState::LOST) u3_lost = true;
+    ASSERT_TRUE(u3_lost);
+    ASSERT_EQ(r.count("", EvPeerState::LOST), 1u);
+    // another operation does wipe the table
+    r.setScope("oh-2", "run-9", "me", false);
+    ASSERT_EQ(r.size(), 0u);
     return true;
 }
 
@@ -367,6 +398,7 @@ int main ()
         {"roster stale/lost/back",    test_roster_stale_lost_back},
         {"roster filtering",          test_roster_filtering},
         {"roster ready any run",      test_roster_ready_any_run},
+        {"roster lost across start",  test_roster_lost_across_start},
         {"roster binding",            test_roster_binding},
         {"roster recipients iface",   test_roster_recipients_iface},
         {"roster stale still expected", test_roster_stale_still_expected},

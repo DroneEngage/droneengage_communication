@@ -11,7 +11,13 @@ using namespace de::mission_supervisor::bus;
 void CEvRoster::setScope (const std::string& oh, const std::string& run,
                           const std::string& self, const bool ready)
 {
-    if (oh != m_oh || run != m_run) m_peers.clear();
+    // only another operation empties the table. A new run (READY ->
+    // START) keeps the peers and their liveness: a peer that vanished
+    // just before START must still turn LOST (sys.peer_lost) in the
+    // run, and the recipient set must not start empty. expected()
+    // filters by each entry's own run, and a peer's rosters for the
+    // new run refresh it as soon as it starts too.
+    if (oh != m_oh) m_peers.clear();
     m_oh    = oh;
     m_run   = run;
     m_self  = self;
@@ -124,12 +130,23 @@ EvPeerState CEvRoster::state (const std::string& party) const
 }
 
 
+bool CEvRoster::inRun (const Peer& p) const
+{
+    // READY (or no run yet): every peer of the operation counts; in a
+    // run only the peers that report it - one kept from before START
+    // still ages to LOST but is not "alive in the run"
+    return m_ready || m_run.empty() ||
+           p.entry.value("run", std::string()) == m_run;
+}
+
+
 std::vector<std::string> CEvRoster::alive (const std::string& role) const
 {
     std::vector<std::string> out;
     for (const auto& kv : m_peers)
     {
         if (kv.second.state == EvPeerState::LOST) continue;
+        if (!inRun(kv.second)) continue;
         if (!role.empty() &&
             kv.second.entry.value("role", std::string()) != role)
             continue;
@@ -146,6 +163,9 @@ size_t CEvRoster::count (const std::string& role,
     for (const auto& kv : m_peers)
     {
         if (kv.second.state != st) continue;
+        // a LOST peer counts whatever run it last reported (it may have
+        // vanished before it could start); the live states need the run
+        if (st != EvPeerState::LOST && !inRun(kv.second)) continue;
         if (!role.empty() &&
             kv.second.entry.value("role", std::string()) != role)
             continue;

@@ -1389,6 +1389,49 @@ static bool test_bus_beacon ()
     return true;
 }
 
+struct FakeRecipients : public IEvRecipients
+{
+    std::set<std::string> peers;
+    std::set<std::string> lost_set;
+    void expected (const std::string&, std::set<std::string>& out) const override
+    { out.insert(peers.begin(), peers.end()); }
+    bool lost (const std::string& p) const override { return lost_set.count(p) > 0; }
+};
+
+static bool test_bus_back_joins_events_sent_while_lost ()
+{
+    // R1: U3 is LOST when the event goes out (skipped at publish); on
+    // its back edge it joins the still-live event and gets it
+    BusFixture f;
+    FakeRecipients rc;
+    rc.peers = {"U2", "U3"};
+    rc.lost_set = {"U3"};
+    f.bus.addRecipients(&rc);
+    const Json_de wire = f.bus.publish("area.clear", Json::object());
+    const std::string id = wire["ms"]["id"].get<std::string>();
+    f.bus.onAck(Json{{"v", 1}, {"run", "run-1"}, {"ids", {id}},
+                     {"from", "U2"}}, "U2");
+    ASSERT_EQ(f.journalCount("DELIVERED"), 1);       // U2 was all we knew
+    ASSERT_EQ(f.bus.pendingEvents(), 0);
+
+    g_now += 20000;
+    rc.lost_set.clear();                             // the roster: back
+    f.bus.onPartyBack("U3");
+    ASSERT_EQ(f.bus.pendingEvents(), 1);
+    f.bus.onTick();
+    ASSERT_EQ(sentTo(f, "U3"), (size_t) 0);          // ack grace first
+    g_now += CEvDelivery::EV_ACK_GRACE_MS;
+    f.bus.onTick();
+    ASSERT_EQ(sentTo(f, "U3"), (size_t) 1);
+    f.bus.onAck(Json{{"v", 1}, {"run", "run-1"}, {"ids", {id}},
+                     {"from", "U3"}}, "U3");
+    ASSERT_EQ(f.bus.pendingEvents(), 0);
+    // a party that already acked is never re-added
+    f.bus.onPartyBack("U2");
+    ASSERT_EQ(f.bus.pendingEvents(), 0);
+    return true;
+}
+
 static bool test_bus_delivery_persist ()
 {
     BusFixture f;
@@ -1739,6 +1782,7 @@ int main ()
     run("bus_learn_from_roster",  test_bus_learn_from_roster);
     run("bus_late_joiner",        test_bus_late_joiner);
     run("bus_beacon",             test_bus_beacon);
+    run("bus_back_joins_lost",    test_bus_back_joins_events_sent_while_lost);
     run("delivery_late_join",     test_delivery_late_join);
     run("delivery_order_pruned",  test_delivery_order_pruned);
     run("bus_delivery_persist",   test_bus_delivery_persist);

@@ -118,9 +118,10 @@ class CEventBus
         /// grows the beacon into the full roster entry.
         void onRoster (const Json_de& ms, const std::string& sd);
 
-        /// P4A-05: a peer is reachable again (roster P4A-07; until then
-        /// any inbound traffic from a pending party triggers it) -
-        /// resend every unexpired event it has not acked, oldest first
+        /// P4A-05: a peer is reachable again (roster P4A-07 back edge) -
+        /// resend every unexpired event it has not acked, oldest first,
+        /// AND join it to the live events of the run published while it
+        /// was lost (those skipped it at publish)
         void onPartyBack (const std::string& party);
 
         /// START committed: deliver still-valid buffered events for

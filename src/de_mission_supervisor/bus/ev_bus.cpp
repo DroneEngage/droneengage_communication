@@ -595,7 +595,16 @@ void CEventBus::onRoster (const Json_de& ms, const std::string& sd)
 
 void CEventBus::onPartyBack (const std::string& party)
 {
-    m_delivery.partyBack(party, now());
+    const int64_t now_ms = now();
+    const EvBusContext ctx = context ? context() : m_ctx;
+    m_ctx = ctx;
+    // events it still owes acks for: paced catch-up, oldest first
+    m_delivery.partyBack(party, now_ms);
+    // events published while it was LOST skipped it (expectedFor drops
+    // lost parties) - it joins every live one of the run it has not
+    // acked, so a peer back from a link cut still gets them
+    if (!ctx.run.empty() && party != ctx.src)
+        m_delivery.join(party, ctx.run, now_ms);
 }
 
 

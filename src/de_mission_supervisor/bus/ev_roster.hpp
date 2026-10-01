@@ -62,9 +62,10 @@ struct EvRosterTransition
 class CEvRoster : public IEvRecipients
 {
     public:
-        /// own scope; peers are cleared when (oh, run) changes - a peer
-        /// of the previous run is not a peer of the new one. `ready`
-        /// (our engine is READY) relaxes the run filter to any run.
+        /// own scope; peers are cleared only when the op hash changes -
+        /// a run change keeps them (lost detection carries across START;
+        /// expected() filters by each entry's run). `ready` (our engine
+        /// is READY) relaxes the run filter to any run.
         void setScope (const std::string& oh, const std::string& run,
                        const std::string& self, const bool ready);
         void setRates (const double roster_hz, const int64_t lost_ms);
@@ -105,6 +106,9 @@ class CEvRoster : public IEvRecipients
             int64_t      rx_mono = 0;
             EvPeerState  state = EvPeerState::ALIVE;
         };
+
+        /// the peer reports our run (or we are READY / have none)
+        bool inRun (const Peer& p) const;
 
         int64_t staleMs () const
         { return (int64_t) (3000.0 / (m_hz > 0.0 ? m_hz : 1.0)); }

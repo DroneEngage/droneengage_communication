@@ -2283,6 +2283,8 @@ void CSupervisor::rosterSendLocked (const int64_t now,
                   {"bat", m_health_bat},
                   {"fly", ui.is_flying},
                   {"arm", (ui.armed_status & 0x02) != 0},
+                  // our send rate: receivers derive stale/lost from it
+                  {"hz",  m_cfg_roster_hz},
                   {"t",   tq >= 1 ? m_clock.nowFleet(now) : (int64_t) 0},
                   {"tq",  tq},
                   {"terr", m_clock.errMs(now)}};

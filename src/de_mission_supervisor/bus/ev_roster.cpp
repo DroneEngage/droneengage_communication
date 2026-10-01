@@ -30,11 +30,10 @@ void CEvRoster::setScope (const std::string& oh, const std::string& run,
 void CEvRoster::setRates (const double roster_hz, const int64_t lost_ms)
 {
     if (roster_hz > 0.0) m_hz = roster_hz;
+    // the configured floor; lostMsFor() lifts it to 2x stale per sender
+    // rate (at 0.2 Hz stale is 15 s - a fixed 15 s lost would swallow
+    // the stale state entirely)
     if (lost_ms > 0) m_lost_ms = lost_ms;
-    // lost must sit well past stale (3 periods): at a slow roster rate
-    // (0.2 Hz -> stale 15 s) a fixed 15 s lost would swallow the stale
-    // state entirely
-    m_lost_ms = std::max(m_lost_ms, 2 * staleMs());
 }
 
 
@@ -105,14 +104,15 @@ std::vector<EvRosterTransition> CEvRoster::tick (const int64_t now_mono)
     {
         Peer& p = kv.second;
         const int64_t age = now_mono - p.rx_mono;
-        if (p.state != EvPeerState::LOST && age >= m_lost_ms)
+        const double hz = peerHz(p);
+        if (p.state != EvPeerState::LOST && age >= lostMsFor(hz))
         {
             out.push_back({kv.first,
                            p.entry.value("role", std::string()),
                            p.state, EvPeerState::LOST});
             p.state = EvPeerState::LOST;
         }
-        else if (p.state == EvPeerState::ALIVE && age >= staleMs())
+        else if (p.state == EvPeerState::ALIVE && age >= staleMsFor(hz))
         {
             out.push_back({kv.first,
                            p.entry.value("role", std::string()),
@@ -121,6 +121,17 @@ std::vector<EvRosterTransition> CEvRoster::tick (const int64_t now_mono)
         }
     }
     return out;
+}
+
+
+double CEvRoster::peerHz (const Peer& p) const
+{
+    if (p.entry.contains("hz") && p.entry["hz"].is_number())
+    {
+        const double hz = p.entry["hz"].get<double>();
+        if (hz > 0.0) return hz;
+    }
+    return m_hz;
 }
 
 

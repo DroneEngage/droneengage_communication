@@ -79,13 +79,16 @@
     // below which the "battery_low" handler fires (must hold for 5 s).
     // "sv_battery_low_pct"       : 25,
 
-    // "sv_roster_hz" is optional, default 1.0. Fleet roster (1092) send
-    // rate while READY/RUNNING/PAUSED; peers go "stale" after 3/rate s.
-    // "sv_roster_hz"             : 1.0,
+    // "sv_roster_hz" is optional, default 0.2 (one roster per 5 s - DE
+    // links are thin). Fleet roster (1092) send rate while READY/RUNNING/
+    // PAUSED; the rate rides each roster ("hz") and receivers mark a peer
+    // "stale" after 3/hz s (15 s at 0.2 Hz).
+    // "sv_roster_hz"             : 0.2,
 
     // "sv_peer_lost_s" is optional, default 15. Seconds without a roster
     // message before a fleet peer is "lost" (sys.peer_lost fires; a
-    // later roster flips it back with sys.peer_back).
+    // later roster flips it back with sys.peer_back). Never below 2x the
+    // peer's stale time (30 s at 0.2 Hz).
     // "sv_peer_lost_s"           : 15,
 
     // "de_journal_dir" is optional; directory where the supervisor keeps

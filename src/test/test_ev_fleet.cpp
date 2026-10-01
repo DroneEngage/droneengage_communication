@@ -322,6 +322,29 @@ static bool test_roster_stale_recovery ()
     return true;
 }
 
+// a peer's advertised "hz" sets its thresholds: a 0.2 Hz sender is not
+// stale at 3 s even when we roster at 1 Hz; default rate is 0.2 Hz
+static bool test_roster_peer_hz ()
+{
+    CEvRoster r;
+    r.setRates(1.0, 15000);
+    r.setScope("oh-1", "run-1", "me", false);
+    Json_de ms = rosterMs("u2");
+    ms["hz"] = 0.2;
+    r.note(ms, "u2", 0);
+    ASSERT_TRUE(r.tick(14000).empty());               // 3/0.2 = 15 s
+    std::vector<EvRosterTransition> t = r.tick(15000);
+    ASSERT_EQ(t.size(), 1u);
+    ASSERT_TRUE(t[0].to == EvPeerState::STALE);
+    ASSERT_TRUE(r.tick(29000).empty());               // lost = 2 x 15 s
+    t = r.tick(30000);
+    ASSERT_EQ(t.size(), 1u);
+    ASSERT_TRUE(t[0].to == EvPeerState::LOST);
+    CEvRoster d;                                      // defaults
+    ASSERT_EQ(d.lostMs(), 30000);
+    return true;
+}
+
 static bool test_roster_lost_across_start ()
 {
     // R2: a peer that vanished just before START is still declared LOST
@@ -465,6 +488,7 @@ int main ()
         {"roster ready any run",      test_roster_ready_any_run},
         {"roster lost across start",  test_roster_lost_across_start},
         {"roster rate clamp",         test_roster_rate_clamp},
+        {"roster peer hz",            test_roster_peer_hz},
         {"roster stale recovery",     test_roster_stale_recovery},
         {"roster binding",            test_roster_binding},
         {"roster recipients iface",   test_roster_recipients_iface},

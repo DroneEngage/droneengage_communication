@@ -11,8 +11,9 @@
  * local monotonic clock (CLOCK.md T1: roster aging never uses fleet or
  * wall time).
  *
- *   stale: no roster for 3 / sv_roster_hz seconds
- *   lost:  no roster for sv_peer_lost_s seconds (default 15 s)
+ *   stale: no roster for 3 / hz seconds (hz = the peer's advertised
+ *          rate, default sv_roster_hz 0.2 -> 15 s)
+ *   lost:  no roster for max(sv_peer_lost_s, 2 x stale) (0.2 Hz -> 30 s)
  *   back:  a roster from a LOST peer flips it to ALIVE
  *
  * tick() and note() return the state transitions so the caller journals
@@ -31,6 +32,7 @@
  * back edge).
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -62,6 +64,9 @@ struct EvRosterTransition
 class CEvRoster : public IEvRecipients
 {
     public:
+        /// default sv_roster_hz: one roster per 5 s - DE links are thin
+        static constexpr double EV_ROSTER_HZ_DEFAULT = 0.2;
+
         /// own scope; peers are cleared only when the op hash changes -
         /// a run change keeps them (lost detection carries across START;
         /// expected() filters by each entry's run). `ready` (our engine
@@ -70,7 +75,8 @@ class CEvRoster : public IEvRecipients
                        const std::string& self, const bool ready);
         /// lost is clamped to at least 2x the stale threshold
         void setRates (const double roster_hz, const int64_t lost_ms);
-        int64_t lostMs () const { return m_lost_ms; }
+        /// lost threshold for a peer sending at our own rate
+        int64_t lostMs () const { return lostMsFor(m_hz); }
         /// P4A-09 binding: once known, peers outside it are ignored;
         /// an empty set means "no binding yet" (everyone counts)
         void setBinding (const std::set<std::string>& parties);
@@ -112,14 +118,20 @@ class CEvRoster : public IEvRecipients
         /// the peer reports our run (or we are READY / have none)
         bool inRun (const Peer& p) const;
 
-        int64_t staleMs () const
-        { return (int64_t) (3000.0 / (m_hz > 0.0 ? m_hz : 1.0)); }
+        /// thresholds per sender rate: a peer advertises its own "hz" in
+        /// the roster (a mixed-rate fleet must not mark a slow sender
+        /// stale); entries without it (the bus beacon) use ours
+        static int64_t staleMsFor (const double hz)
+        { return (int64_t) (3000.0 / (hz > 0.0 ? hz : EV_ROSTER_HZ_DEFAULT)); }
+        int64_t lostMsFor (const double hz) const
+        { return std::max(m_lost_ms, 2 * staleMsFor(hz)); }
+        double  peerHz (const Peer& p) const;
 
         std::string m_oh;               // own op hash ("" = nothing valid)
         std::string m_run;
         std::string m_self;
         bool        m_ready = false;    // our engine is READY (any run ok)
-        double      m_hz = 1.0;         // sv_roster_hz
+        double      m_hz = EV_ROSTER_HZ_DEFAULT;   // sv_roster_hz
         int64_t     m_lost_ms = 15000;  // sv_peer_lost_s
         std::set<std::string> m_binding;
         std::map<std::string, Peer> m_peers;

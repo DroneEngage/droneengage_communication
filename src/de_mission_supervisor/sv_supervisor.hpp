@@ -449,7 +449,7 @@ class CSupervisor
         int         m_health_bat = -1;       // bat % (-1 unknown/SU)
         int64_t     m_health_gps_ms = 0;     // "tg" - FC GPS ms (journal only)
         // roster send pacing (sv_roster_hz) + change-signature burst
-        double      m_cfg_roster_hz = 1.0;   // sv_roster_hz
+        double      m_cfg_roster_hz = bus::CEvRoster::EV_ROSTER_HZ_DEFAULT; // sv_roster_hz
         int64_t     m_cfg_peer_lost_ms = 15000; // sv_peer_lost_s * 1000
         int64_t     m_roster_next_ms = 0;    // next periodic send
         int64_t     m_roster_burst_ms = 0;   // last change send (<=5/s)

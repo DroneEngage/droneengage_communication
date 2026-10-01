@@ -20,6 +20,7 @@
 #include "sv_package_model.hpp"
 #include "sv_action_bridge.hpp"
 #include "sv_action_dispatch.hpp"
+#include "sv_op_control.hpp"
 
 #include "../de_broker/de_capability_registry.hpp"
 
@@ -425,6 +426,27 @@ void CSupervisor::loadPackageFileAtBoot ()
             m_bus.resetAll();
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
+            // P4A-09: a PREPARE binding persisted with the package file
+            // restores too - the unit is READY-for-run again and a GCS
+            // restart's STATUS sees it
+            if (stored.contains("bind") && stored["bind"].is_object())
+            {
+                for (auto it = stored["bind"].begin();
+                     it != stored["bind"].end(); ++it)
+                    if (it.value().is_string())
+                        m_op_bind[it.key()] = it.value().get<std::string>();
+                m_op_run   = stored.value("op_run", "");
+                m_op_bound = !m_op_bind.empty() && !m_op_run.empty();
+                if (m_op_bound)
+                {
+                    std::set<std::string> parties;
+                    for (const auto& kv : m_op_bind) parties.insert(kv.first);
+                    parties.insert(
+                        de::CAndruavUnitMe::getInstance()
+                            .getUnitInfo().party_id);
+                    m_roster.setBinding(parties);
+                }
+            }
             if (have_run && saved_run.is_object())
             {
                 m_bus.setBusSeq(saved_run.value("bus_seq", (int64_t) 0));
@@ -529,19 +551,8 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
     }
     pkg.hash = hash;
 
-    // SU-02: a package with FC segments needs the nav adapter; a
-    // sensor-only one never sends an FC command
-    const bool needs_fcb = pkg.hasFlightMissions();
-
     // vehicle-class check
-    const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
-    std::string cls = svVehicleClassName(vt);
-    // SU-02: UNKNOWN maps to "static" only while no de_mavlink is
-    // registered - on a real drone it may simply not be up yet
-    if (cls.empty() && vt == 0 /*VEHICLE_TYPE_UNKNOWN*/ &&
-        !de::comm::CUavosModulesManager::getInstance()
-                .hasAliveModuleOfClass(MODULE_CLASS_FCB))
-        cls = "static";
+    const std::string cls = vehicleClassNow();
     if (cls.empty())
     {
         errorToGcs("vehicle type not known yet, retry");
@@ -553,11 +564,62 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         return;
     }
 
+    // P4A-09: a plain upload is not an operation deploy - drop any
+    // leftover 1094 binding so it cannot outlive the package it named
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        opResetLocked();
+    }
+    loadPackageValidated(pkg, pkg_text, hash);
+}
+
+
+std::string CSupervisor::vehicleClassNow () const
+{
+    const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
+    std::string cls = svVehicleClassName(vt);
+    // SU-02: UNKNOWN (or a de_comm-only "control_unit" before de_mavlink
+    // reports the real VT) maps to "static" only while no de_mavlink is
+    // registered - on a real drone it may simply not be up yet
+    if (cls.empty() && (vt == 0 /*VEHICLE_TYPE_UNKNOWN*/ ||
+            vt == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) &&
+        !de::comm::CUavosModulesManager::getInstance()
+                .hasAliveModuleOfClass(MODULE_CLASS_FCB))
+        cls = "static";
+    return cls;
+}
+
+
+void CSupervisor::packageLoadFail (const std::string& text)
+{
+    std::string sender, run;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_op_prepare.active)
+        {
+            sender = m_op_prepare.sender;
+            run    = m_op_prepare.run;
+            m_op_prepare = decltype(m_op_prepare){};
+        }
+    }
+    if (!sender.empty())
+        opReply(sender, svOpReplyFail(run, text));
+    errorToGcs(text);
+}
+
+
+void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_text,
+                                        const std::string& hash)
+{
+    // SU-02: a package with FC segments needs the nav adapter; a
+    // sensor-only one never sends an FC command
+    const bool needs_fcb = pkg.hasFlightMissions();
+
     // nav adapter support (de_mavlink e:"hello") - flight missions only;
     // a sensor-only package loads without de_mavlink entirely
     if (needs_fcb && !m_nav_hello_seen)
     {
-        errorToGcs("de_mavlink does not support v2 packages (update de_mavlink)");
+        packageLoadFail("de_mavlink does not support v2 packages (update de_mavlink)");
         return;
     }
 
@@ -567,12 +629,12 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         const SvEngineState st = m_core.engineState();
         if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
         {
-            errorToGcs("stop the current run first");
+            packageLoadFail("stop the current run first");
             return;
         }
         if (m_load_pending.active)
         {
-            errorToGcs("a v2 package load is already in progress");
+            packageLoadFail("a v2 package load is already in progress");
             return;
         }
     }
@@ -608,7 +670,7 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         if (start_m == nullptr)
         {
             rollbackPackageFile();
-            errorToGcs("sv_force_paged: package has no FC segments");
+            packageLoadFail("sv_force_paged: package has no FC segments");
             return;
         }
         journalAppend("sv_force_paged - paged load of mission " + start_m->id);
@@ -634,6 +696,7 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
         journalAppend("package READY - engine v2 (static: no FC upload)");
         execCommands(cmds);
+        opPrepareDone(true, "");        // P4A-09: READY replies now
         return;
     }
 
@@ -708,6 +771,17 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         {
             errorToGcs("no v2 package loaded");
             return;
+        }
+        // P4A-09: a fleet (de.package/2.2) package binds and starts only
+        // through DE_OP_CONTROL - a plain 1086 start has no run binding,
+        // no coordinated t_start and no READY gating, so it is refused
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (m_core.hasPackage() && m_core.package().has_fleet)
+            {
+                errorToGcs("fleet package: start via DE_OP_CONTROL (1094)");
+                return;
+            }
         }
         // optional: begin the run with this mission instead of op.start
         const std::string first_mission =
@@ -909,6 +983,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             m_bus.resetAll();           // P4A-04: fleet state dies with it
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
+            opResetLocked();            // P4A-09: the binding/sched too
         }
         // don't drop the persisted package if the unload was rejected -
         // a RUNNING engine still owns it and expects it back after reboot.
@@ -1035,6 +1110,351 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
 }
 
 
+// ---------------------------------------------------------- P4A-09
+// DE_OP_CONTROL (1094) - the two-phase fleet deploy
+
+
+void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
+{
+    if (!cmd.is_object()) return;
+    const std::string a = cmd.value("a", "");
+    if (a == "prepare")      opPrepare(sender, cmd);
+    else if (a == "start")   opStart(sender, cmd);
+    else if (a == "abort")   opAbort(sender, cmd);
+    else if (a == "status")  opStatus(sender);
+    else
+        errorToGcs("unknown op-control action '" + a + "'");
+}
+
+
+void CSupervisor::opReply (const std::string& target, const Json_de& ms)
+{
+    de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
+        target.empty() ? std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS) : target,
+        TYPE_AndruavMessage_DE_OP_CONTROL, ms);
+}
+
+
+void CSupervisor::opResetLocked ()
+{
+    // caller holds m_lock - the deploy state belongs to the loaded
+    // package; both die together (unload paths all pass here)
+    m_op_prepare = decltype(m_op_prepare){};
+    m_op_sched   = decltype(m_op_sched){};
+    m_op_bound   = false;
+    m_op_run.clear();
+    m_op_bind.clear();
+    m_roster.setBinding({});
+}
+
+
+void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
+{
+    std::string sender, run, hash;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_op_prepare.active) return;
+        sender = m_op_prepare.sender;
+        run    = m_op_prepare.run;
+        if (ok)
+        {
+            m_op_bound = true;
+            m_op_run   = run;
+            m_op_bind  = m_op_prepare.bind;
+            // P4A-09: scope the roster to the bound fleet - the set
+            // includes ourselves so our own beacons stay counted
+            std::set<std::string> parties;
+            for (const auto& kv : m_op_bind) parties.insert(kv.first);
+            parties.insert(
+                de::CAndruavUnitMe::getInstance().getUnitInfo().party_id);
+            m_roster.setBinding(parties);
+            hash = m_core.hasPackage() ? m_core.package().hash : "";
+            m_status_dirty = true;
+            journalAppend("PREPARE " + run + " - bound as " +
+                          m_core.package().role + " (" +
+                          std::to_string(m_op_bind.size()) +
+                          " units), READY");
+        }
+        else
+        {
+            journalAppend("PREPARE " + run + " failed: " + why);
+        }
+        m_op_prepare = decltype(m_op_prepare){};
+    }
+    if (!sender.empty())
+        opReply(sender, ok ? svOpReplyReady(run, hash)
+                           : svOpReplyFail(run, why));
+}
+
+
+void CSupervisor::opPrepare (const std::string& sender, const Json_de& cmd)
+{
+    const SvOpPrepare p = svOpParsePrepare(cmd);
+    if (!p.ok)
+    {
+        opReply(sender, svOpReplyFail("", p.why));
+        return;
+    }
+    if (svSha256Hex(p.pkg) != p.hash)
+    {
+        opReply(sender, svOpReplyFail(p.run, "package hash mismatch"));
+        return;
+    }
+    SvPackage pkg;
+    try
+    {
+        pkg = svPackageFromJson(Json_de::parse(p.pkg));
+    }
+    catch (const std::exception& e)
+    {
+        // the deploy dialog renders exactly "bad package" as the
+        // "unit software too old" hint - keep the wire reason short
+        journalAppend(std::string("PREPARE ") + p.run +
+                      " bad package: " + e.what());
+        opReply(sender, svOpReplyFail(p.run, "bad package"));
+        return;
+    }
+    pkg.hash = p.hash;
+
+    const std::string our =
+        de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+    std::string why =
+        svOpCheckPrepare(p, our, pkg.role, pkg.op_hash, pkg.has_fleet);
+    if (!why.empty())
+    {
+        opReply(sender, svOpReplyFail(p.run, why));
+        return;
+    }
+    const std::string cls = vehicleClassNow();
+    if (cls.empty())
+    {
+        opReply(sender, svOpReplyFail(p.run, "vehicle type not known yet, retry"));
+        return;
+    }
+    if (cls != pkg.vehicle_type)
+    {
+        opReply(sender, svOpReplyFail(p.run,
+            "package is for " + pkg.vehicle_type + ", this unit is " + cls));
+        return;
+    }
+
+    // a fresh PREPARE supersedes whatever binding/schedule we held
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        opResetLocked();
+        m_op_prepare.active = true;
+        m_op_prepare.sender = sender;
+        m_op_prepare.run    = p.run;
+        m_op_prepare.bind   = p.bind;
+    }
+    journalAppend("PREPARE " + p.run + " op=" + p.op + " role=" +
+                  pkg.role + " - loading package");
+    loadPackageValidated(pkg, p.pkg, p.hash);   // answers via opPrepareDone
+}
+
+
+void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
+{
+    const SvOpStart s = svOpParseStart(cmd);
+    if (!s.ok)
+    {
+        opReply(sender, svOpReplyFail(s.run, s.why));
+        return;
+    }
+
+    const int64_t now = nowMs();
+    std::string mission;
+    bool fire_now = false;
+    Json_de check_ms;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_op_bound || !m_core.hasPackage() ||
+            !m_core.package().has_fleet)
+        {
+            opReply(sender, svOpReplyFail(s.run, "not prepared"));
+            return;
+        }
+        if (s.run != m_op_run)
+        {
+            opReply(sender, svOpReplyFail(s.run, "wrong run"));
+            return;
+        }
+        const SvPackage& pkg = m_core.package();
+        const SvEngineState st = m_core.engineState();
+        if (st != SvEngineState::READY)
+        {
+            opReply(sender, svOpReplyFail(s.run,
+                "engine is " + std::string(svEngineStateName(st))));
+            return;
+        }
+        // A6: this role's mission from the START map; absent = the
+        // package's op.start default
+        mission = svOpStartMission(s, pkg.role);
+        if (!mission.empty() && pkg.missions.count(mission) == 0)
+        {
+            opReply(sender, svOpReplyFail(s.run,
+                "unknown mission '" + mission + "'"));
+            return;
+        }
+        const std::vector<std::string> missing = missingCapabilities(pkg);
+        if (!missing.empty())
+        {
+            opReply(sender, svOpReplyFail(s.run,
+                "missing capability: " + missing.front()));
+            return;
+        }
+        // SU-02: the arming gate applies to flight missions only - a
+        // sensor-only run (or a sensor start mission) arms nothing
+        bool needs_fcb = pkg.hasFlightMissions();
+        if (needs_fcb && !mission.empty())
+        {
+            const auto it = pkg.missions.find(mission);
+            if (it != pkg.missions.end() && it->second.is_sensor)
+                needs_fcb = false;
+        }
+        if (needs_fcb && !m_last_armed)
+        {
+            opReply(sender, svOpReplyFail(s.run, "not armed"));
+            return;
+        }
+        if (m_start_check.active || m_load_pending.active)
+        {
+            opReply(sender, svOpReplyFail(s.run, "busy"));
+            return;
+        }
+
+        const SvOpStartDecision d =
+            svOpScheduleStart(m_clock.tq(now), m_clock.nowFleet(now), s);
+        if (d.kind == SvOpStartKind::FAIL)
+        {
+            opReply(sender, svOpReplyFail(s.run, d.why));
+            return;
+        }
+        const int64_t fire_fleet = (d.kind == SvOpStartKind::LATER &&
+                                    s.has_t_start && m_clock.tq(now) >= 1)
+                                   ? s.t_start : 0;
+        const int64_t fire_mono  = (fire_fleet == 0)
+                                   ? now + d.wait_ms : 0;
+        if (!d.why.empty())
+            journalAppend("START " + s.run + ": " + d.why);
+
+        if (needs_fcb)
+        {
+            // the FC must still hold the package before the schedule is
+            // armed - the read-back runs now, the run fires at t_start.
+            // Paged with no known segment (boot restore) uploads on
+            // activation - nothing to compare, schedule at once.
+            Json_de items;
+            if (!m_paged)
+                items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+            else if (m_loaded.valid)
+                items = fcItemsJson(pkg, m_loaded.start, m_loaded.end);
+            if (!items.is_null())
+            {
+                const int nav_id = ++m_io_nav_counter;
+                m_start_check = {true, nav_id, now + SV_RESYNC_CHECK_MS,
+                                 sender, mission, s.run,
+                                 true, fire_fleet, fire_mono};
+                journalAppend("fleet START " + s.run +
+                              ": checking the FC mission against the package (nav id=" +
+                              std::to_string(nav_id) + ")");
+                check_ms = {{"a", "check"}, {"id", nav_id},
+                            {"hash", pkg.hash}, {"items", items}};
+            }
+        }
+        if (check_ms.is_null() && d.wait_ms <= 0) fire_now = true;
+        else if (check_ms.is_null())
+        {
+            m_op_sched = {true, fire_fleet == 0, fire_fleet, fire_mono,
+                          s.run, mission, sender};
+            journalAppend("fleet START " + s.run + " scheduled" +
+                          (fire_fleet > 0
+                           ? " at fleet " + std::to_string(fire_fleet)
+                           : " in " + std::to_string(d.wait_ms) + " ms"));
+        }
+    }
+    if (!check_ms.is_null())
+    {
+        sendNavAction(check_ms);    // the module bus, never under m_lock
+        return;
+    }
+    if (fire_now)
+    {
+        startRunNow(sender, mission, s.run);
+        bool running = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            running = m_core.engineState() == SvEngineState::RUNNING;
+        }
+        opReply(sender, running ? svOpReplyStarted(s.run)
+                                : svOpReplyFail(s.run, "start refused"));
+    }
+}
+
+
+void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
+{
+    const std::string run = cmd.value("run", "");
+    const std::string why = cmd.value("why", "operator");
+    std::vector<SvCommand> cmds;
+    bool matched = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const std::string cur =
+            !m_op_run.empty() ? m_op_run :
+            (m_op_prepare.active ? m_op_prepare.run : m_op_sched.run);
+        matched = (!m_op_bound && !m_op_prepare.active &&
+                   !m_op_sched.active) ? false
+                  : (run.empty() || run == cur ||
+                     run == m_core.runId());
+        if (matched)
+        {
+            journalAppend("ABORT " + cur + " (" + why + ")");
+            // a pending PREPARE load / scheduled START die with the
+            // abort; the engine state decides the rest
+            m_op_prepare = decltype(m_op_prepare){};
+            m_op_sched   = decltype(m_op_sched){};
+            const SvEngineState st = m_core.engineState();
+            if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
+            {
+                // the supervisor stops driving; the FC keeps its mission
+                cmds = m_core.onStop();
+            }
+            // READY-or-idle: back to the loaded/no-run state
+            m_op_bound = false;
+            m_op_run.clear();
+            m_op_bind.clear();
+            m_roster.setBinding({});
+            m_persist_dirty = true;
+            m_status_dirty = true;
+        }
+    }
+    if (matched)
+        execCommands(cmds);
+    // ABORT is idempotent: answer even when the run is already gone
+    opReply(sender, Json_de{{"a", "aborted"}, {"run", run}, {"why", why}});
+}
+
+
+void CSupervisor::opStatus (const std::string& sender)
+{
+    Json_de r;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // the live run id first (a started op), else the prepared one;
+        // "" when this unit is in neither
+        const std::string run = !m_core.runId().empty() ? m_core.runId()
+                                : (m_op_bound ? m_op_run : std::string());
+        r = svOpReplyStatus(run,
+                svEngineStateName(m_core.engineState()),
+                m_core.hasPackage() ? m_core.package().role : "",
+                m_core.hasPackage() ? m_core.package().hash : "",
+                m_last_armed);
+    }
+    opReply(sender, r);
+}
+
+
 void CSupervisor::onFcMissionChanged (const Json_de& ms)
 {
     const std::string src = ms.value("src", "?");
@@ -1060,6 +1480,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
                 m_roster.clear();           // P4A-07: peers die with it
                 wmResetLocked();            // P4A-08: the model (+ its log) too
+                opResetLocked();            // P4A-09: binding/sched too
                 m_resync.active = false;
                 unloaded = true;
             }
@@ -1114,6 +1535,8 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         // pre-start FC mission check
         {
             bool hit = false;
+            bool op_reply = false;
+            int64_t sched_fleet = 0, sched_fire = 0;
             std::string who, first_mission, run_id;
             {
                 std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -1123,6 +1546,9 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     who = m_start_check.sender;
                     first_mission = m_start_check.mission;
                     run_id = m_start_check.run;
+                    op_reply = m_start_check.op_reply;
+                    sched_fleet = m_start_check.sched_fleet_ms;
+                    sched_fire  = m_start_check.sched_fire_ms;
                     m_start_check.active = false;
                 }
             }
@@ -1131,18 +1557,43 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 if (ok)
                 {
                     journalAppend("start: FC mission matches the package");
-                    startRunNow(who, first_mission, run_id);
+                    if (sched_fleet > 0 || sched_fire > 0)
+                    {
+                        // P4A-09: the FC provably holds the package - arm
+                        // the coordinated START; the tick fires it
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(m_lock);
+                            m_op_sched = {true, sched_fleet == 0,
+                                          sched_fleet, sched_fire,
+                                          run_id, first_mission, who};
+                        }
+                        journalAppend("fleet START " + run_id + " scheduled" +
+                                      (sched_fleet > 0
+                                       ? " at fleet " + std::to_string(sched_fleet)
+                                       : " in " + std::to_string(
+                                             sched_fire - now) + " ms"));
+                    }
+                    else
+                    {
+                        startRunNow(who, first_mission, run_id);
+                    }
                 }
                 else if (err.find("mismatch") != std::string::npos)
                 {
                     // the FC holds another mission (Mission Planner, ...)
                     errorToGcs("start refused: the FC mission is not the v2 package (" +
                                err + ") - package unloaded");
+                    if (op_reply)
+                        opReply(who, svOpReplyFail(run_id,
+                            "FC mission is not the package"));
                     onFcMissionChanged({{"src", "start-check"}});
                 }
                 else
                 {
                     errorToGcs("start refused: FC mission check failed (" + err + ")");
+                    if (op_reply)
+                        opReply(who, svOpReplyFail(run_id,
+                            "FC mission check failed: " + err));
                 }
                 return;
             }
@@ -1213,6 +1664,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                               (m_paged ? " (paged: loaded segment " +
                                          m_loaded.mission + ")" : ""));
                 execCommands(cmds);
+                opPrepareDone(true, "");    // P4A-09: READY answers 1094
             }
             else if (!pending_paged && err.rfind("ack:4", 0) == 0)
             {
@@ -1224,6 +1676,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     rollbackPackageFile();
                     journalAppend("nav load failed: ack:4 and package has no FC segments");
                     errorToGcs("FC mission load failed: " + err);
+                    opPrepareDone(false, "FC mission load failed: " + err);
                     return;
                 }
                 journalAppend("full layout rejected (" + err +
@@ -1235,6 +1688,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 rollbackPackageFile();
                 journalAppend("nav load failed: " + err);
                 errorToGcs("FC mission load failed: " + err);
+                opPrepareDone(false, "FC mission load failed: " + err);
             }
             return;
         }
@@ -2605,6 +3059,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         m_bus.resetAll();           // P4A-04: fleet state dies with it
         m_roster.clear();           // P4A-07: peers die with it
         wmResetLocked();            // P4A-08: the model (+ its log) too
+        opResetLocked();            // P4A-09: binding/sched die with it
         m_resync.active = false;    // P2-11
     }
     deletePackageFile();
@@ -2631,6 +3086,7 @@ void CSupervisor::onTick ()
     int64_t ping_bid = 0;
     std::string journal_target;
     int64_t journal_from = 0;
+    std::string op_fire_run, op_fire_mission, op_fire_sender; // P4A-09
     Json_de resync_saved;                       // SU-02: restore the lane on abort
     // P3-03: {id, module_id, invoke_ms} needing a same-id resend this tick
     std::vector<std::tuple<std::string, std::string, Json_de>> invoke_resends;
@@ -2707,8 +3163,29 @@ void CSupervisor::onTick ()
         // pre-start FC mission check never answered
         if (m_start_check.active && now > m_start_check.deadline_ms)
         {
+            const bool op_reply = m_start_check.op_reply;
+            const std::string who = m_start_check.sender;
+            const std::string run = m_start_check.run;
             m_start_check.active = false;
+            if (op_reply)
+                opReply(who, svOpReplyFail(run, "FC mission check timed out"));
             cmds.push_back(SvCommand::error("start refused: FC mission check timed out"));
+        }
+
+        // P4A-09: a scheduled fleet START fires on the fleet clock (or
+        // on the local clock for the start_in_ms fallback, tq 0)
+        if (m_op_sched.active)
+        {
+            const bool due = m_op_sched.rel
+                ? (now >= m_op_sched.fire_at_ms)
+                : (m_clock.nowFleet(now) >= m_op_sched.fleet_ms);
+            if (due)
+            {
+                op_fire_run     = m_op_sched.run;
+                op_fire_mission = m_op_sched.mission;
+                op_fire_sender  = m_op_sched.sender;
+                m_op_sched.active = false;
+            }
         }
 
         // P3-03: pending capability invokes - one resend at dl+2 s, then
@@ -2812,6 +3289,20 @@ void CSupervisor::onTick ()
         journalFileFlush(now);
     }
 
+    if (!op_fire_run.empty())
+    {
+        // P4A-09: the coordinated START fires - startRunNow re-checks
+        // engine/armed once more; the answer rides 1094
+        startRunNow(op_fire_sender, op_fire_mission, op_fire_run);
+        bool running = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            running = m_core.engineState() == SvEngineState::RUNNING;
+        }
+        opReply(op_fire_sender, running ? svOpReplyStarted(op_fire_run)
+                                        : svOpReplyFail(op_fire_run,
+                                                        "start refused"));
+    }
     if (status_now) sendStatus();
     if (ping_now)
     {
@@ -2832,6 +3323,7 @@ void CSupervisor::onTick ()
     {
         rollbackPackageFile();
         errorToGcs("FC mission load timed out - package not loaded");
+        opPrepareDone(false, "nav load timed out");   // P4A-09
     }
     execCommands(cmds);
     if (resync_saved.is_object()) restoreSensorLane(resync_saved);
@@ -3363,6 +3855,10 @@ void CSupervisor::sendStatus ()
         // P2-08: paged mode - the FC holds only one mission segment
         if (m_paged) j["paged"] = true;
         j["run"] = m_core.runId();
+        // P4A-09: a bound-but-not-started unit still reports its
+        // prepared run so a second deploy marks it busy
+        if (j["run"].get<std::string>().empty() && m_op_bound)
+            j["run"] = m_op_run;
         j["mis"] = m_core.activeMissionId();
         j["mst"] = svMissionStateName(m_core.missionState());
         j["step"] = m_core.currentStep();
@@ -3635,7 +4131,22 @@ std::vector<std::string> CSupervisor::missingCapabilities (const SvPackage& pkg)
 
 void CSupervisor::persistPackage (const std::string& pkg_text, const std::string& hash)
 {
-    const Json_de stored = {{"pkg", pkg_text}, {"hash", hash}};
+    Json_de stored = {{"pkg", pkg_text}, {"hash", hash}};
+    {
+        // P4A-09: the fleet binding rides the package file - a reboot
+        // mid-deploy restores it so a GCS STATUS rebuilds its matrix
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_op_prepare.active && !m_op_prepare.bind.empty())
+        {
+            stored["bind"]   = m_op_prepare.bind;
+            stored["op_run"] = m_op_prepare.run;
+        }
+        else if (m_op_bound)
+        {
+            stored["bind"]   = m_op_bind;
+            stored["op_run"] = m_op_run;
+        }
+    }
     const std::string tmp = m_package_file_path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::trunc);

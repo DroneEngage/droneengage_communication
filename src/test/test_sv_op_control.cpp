@@ -1,0 +1,191 @@
+/**
+ * @file test_sv_op_control.cpp
+ * @brief TASK-P4A-09 - the pure 1094 op-control helpers: PREPARE parse +
+ *        role/oh checks, START parse + the schedule decision (fleet time,
+ *        relative fallback, past/too-far rejection) and the reply shapes.
+ *
+ * Build & run:  make -C src/test run-sv-op-control
+ */
+#include <iostream>
+#include <string>
+
+#include "../de_mission_supervisor/sv_op_control.hpp"
+
+using namespace de::mission_supervisor;
+
+#define ASSERT_TRUE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::cerr << "ASSERTION FAILED: " << #condition << " at line " << __LINE__ << std::endl; \
+            return false; \
+        } \
+    } while(0)
+
+#define ASSERT_FALSE(condition) ASSERT_TRUE(!(condition))
+#define ASSERT_EQ(val1, val2) ASSERT_TRUE((val1) == (val2))
+
+
+// --------------------------------------------------------------- PREPARE
+
+bool test_prepare_parse ()
+{
+    const Json_de cmd = Json_de::parse(R"({
+        "a":"prepare", "op":"rescue", "oh":"sha256:op", "run":"r1",
+        "bind":{"U1":"scout","U2":"cam"}, "pkg":"{}", "hash":"sha256:p"})");
+    const SvOpPrepare p = svOpParsePrepare(cmd);
+    ASSERT_TRUE(p.ok);
+    ASSERT_EQ(p.op, "rescue");
+    ASSERT_EQ(p.oh, "sha256:op");
+    ASSERT_EQ(p.run, "r1");
+    ASSERT_EQ(p.bind.size(), 2u);
+    ASSERT_EQ(p.bind.at("U2"), "cam");
+    ASSERT_EQ(p.hash, "sha256:p");
+    return true;
+}
+
+bool test_prepare_parse_rejects_incomplete ()
+{
+    // missing bind / pkg / hash -> not ok, a why for the FAIL reply
+    ASSERT_FALSE(svOpParsePrepare(Json_de::parse(R"({"a":"prepare","op":"x"})")).ok);
+    ASSERT_FALSE(svOpParsePrepare(Json_de::parse(
+        R"({"a":"prepare","op":"x","oh":"h","run":"r","bind":{},"pkg":"{}","hash":"h"})")).ok);
+    // non-string fields are skipped, never crash
+    const SvOpPrepare p = svOpParsePrepare(Json_de::parse(
+        R"({"a":"prepare","op":"x","oh":"h","run":"r","bind":{"U1":42},"pkg":"{}","hash":"h"})"));
+    ASSERT_FALSE(p.ok);   // bind ends up empty
+    return true;
+}
+
+bool test_prepare_check ()
+{
+    SvOpPrepare p;
+    p.ok = true; p.run = "r1"; p.oh = "sha256:op";
+    p.bind = {{"U1","scout"},{"U2","cam"}};
+
+    // happy path
+    ASSERT_EQ(svOpCheckPrepare(p, "U1", "scout", "sha256:op", true), "");
+    // missing party
+    ASSERT_EQ(svOpCheckPrepare(p, "U9", "scout", "sha256:op", true), "not bound");
+    // wrong role (bound as cam but the package is scout's)
+    ASSERT_EQ(svOpCheckPrepare(p, "U2", "scout", "sha256:op", true), "wrong role");
+    // operation hash mismatch (a stale op compile)
+    ASSERT_EQ(svOpCheckPrepare(p, "U1", "scout", "sha256:other", true), "operation hash mismatch");
+    // a non-fleet package on the 1094 channel
+    ASSERT_EQ(svOpCheckPrepare(p, "U1", "scout", "", false), "not a fleet package");
+    return true;
+}
+
+// --------------------------------------------------------------- START
+
+bool test_start_parse ()
+{
+    const SvOpStart s = svOpParseStart(Json_de::parse(
+        R"({"a":"start","run":"r1","t_start":50000,"start_in_ms":5000,
+            "start":{"scout":"m2"}})"));
+    ASSERT_TRUE(s.ok);
+    ASSERT_EQ(s.run, "r1");
+    ASSERT_TRUE(s.has_t_start);
+    ASSERT_EQ(s.t_start, 50000);
+    ASSERT_EQ(s.start_in_ms, 5000);
+    ASSERT_EQ(svOpStartMission(s, "scout"), "m2");
+    ASSERT_EQ(svOpStartMission(s, "cam"), "");   // missing role -> package default
+    return true;
+}
+
+bool test_schedule_fleet_time ()
+{
+    SvOpStart s; s.ok = true; s.run = "r1"; s.has_t_start = true; s.t_start = 50000;
+
+    // tq 2, 5 s ahead -> wait 5 s
+    SvOpStartDecision d = svOpScheduleStart(2, 45000, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
+    ASSERT_EQ(d.wait_ms, 5000);
+
+    // t_start just reached / barely past (clock jitter) -> NOW
+    d = svOpScheduleStart(2, 50000, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::NOW);
+    d = svOpScheduleStart(2, 50500, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::NOW);
+
+    // more than 30 s ahead -> FAIL
+    d = svOpScheduleStart(2, 10000, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::FAIL);
+    ASSERT_EQ(d.why, "t_start too far ahead");
+
+    // more than 1 s in the past -> FAIL (a stale START)
+    d = svOpScheduleStart(2, 52000, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::FAIL);
+    ASSERT_EQ(d.why, "t_start in the past");
+    return true;
+}
+
+bool test_schedule_relative ()
+{
+    SvOpStart s; s.ok = true; s.run = "r1";
+    s.has_t_start = true; s.t_start = 50000; s.start_in_ms = 4000;
+
+    // tq 0 -> relative wait, the "start relative" journal note
+    SvOpStartDecision d = svOpScheduleStart(0, 0, s);
+    ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
+    ASSERT_EQ(d.wait_ms, 4000);
+    ASSERT_EQ(d.why, "start relative (no fleet time)");
+
+    // no t_start at all -> relative even with fleet time
+    SvOpStart s2; s2.ok = true; s2.run = "r1"; s2.start_in_ms = 2000;
+    d = svOpScheduleStart(2, 45000, s2);
+    ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
+    ASSERT_EQ(d.wait_ms, 2000);
+
+    // start_in_ms out of range -> FAIL
+    SvOpStart s3; s3.ok = true; s3.run = "r1"; s3.start_in_ms = 99999;
+    d = svOpScheduleStart(0, 0, s3);
+    ASSERT_TRUE(d.kind == SvOpStartKind::FAIL);
+
+    // nothing at all -> the 5 s default
+    SvOpStart s4; s4.ok = true; s4.run = "r1";
+    d = svOpScheduleStart(0, 0, s4);
+    ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
+    ASSERT_EQ(d.wait_ms, SV_OP_START_DEFAULT_IN_MS);
+    return true;
+}
+
+// --------------------------------------------------------------- replies
+
+bool test_reply_shapes ()
+{
+    ASSERT_EQ(svOpReplyReady("r1","sha256:x").dump(),
+              "{\"a\":\"ready\",\"hash\":\"sha256:x\",\"run\":\"r1\"}");
+    ASSERT_EQ(svOpReplyFail("r1","bad package").dump(),
+              "{\"a\":\"fail\",\"run\":\"r1\",\"why\":\"bad package\"}");
+    ASSERT_EQ(svOpReplyStarted("r1").dump(),
+              "{\"a\":\"started\",\"run\":\"r1\"}");
+    const Json_de st = svOpReplyStatus("r1", "READY", "scout", "sha256:x", true);
+    ASSERT_EQ(st["a"], "status");
+    ASSERT_EQ(st["st"], "READY");
+    ASSERT_EQ(st["armed"], true);
+    return true;
+}
+
+
+int main ()
+{
+    struct { const char* name; bool (*fn)(); } tests[] = {
+        {"prepare_parse",              test_prepare_parse},
+        {"prepare_parse_rejects",      test_prepare_parse_rejects_incomplete},
+        {"prepare_check",              test_prepare_check},
+        {"start_parse",                test_start_parse},
+        {"schedule_fleet_time",        test_schedule_fleet_time},
+        {"schedule_relative",          test_schedule_relative},
+        {"reply_shapes",               test_reply_shapes},
+    };
+    int passed = 0, total = 0;
+    for (const auto& t : tests)
+    {
+        ++total;
+        const bool ok = t.fn();
+        std::cout << (ok ? "PASS " : "FAIL ") << t.name << std::endl;
+        if (ok) ++passed;
+    }
+    std::cout << std::endl << passed << "/" << total << " tests passed" << std::endl;
+    return passed == total ? 0 : 1;
+}

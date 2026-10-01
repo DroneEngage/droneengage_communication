@@ -81,10 +81,11 @@ EV_FLEET_TARGET = test_ev_fleet
 GEO_PROJ_TARGET = test_static_geo_projection
 PERM_TARGET = test_permission_map
 WM_CORE_TARGET = test_wm_core
+SV_OPC_TARGET = test_sv_op_control
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map run-wm-core clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map run-wm-core run-sv-op-control clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -108,9 +109,15 @@ permission-map: $(PERM_TARGET)
 
 wm-core: $(WM_CORE_TARGET)
 
+sv-op-control: $(SV_OPC_TARGET)
+
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_package_file.cpp
+
+# P4A-09: header-only 1094 op-control parse + schedule decisions
+$(SV_OPC_TARGET): test_sv_op_control.cpp $(SRCDIR)/de_mission_supervisor/sv_op_control.hpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_op_control.cpp
 
 $(SV_CORE_TARGET): $(SV_OBJECTS) $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
@@ -250,7 +257,10 @@ $(WM_CORE_TEST_OBJECTS): $(WM_CORE_TEST_SOURCES)
 run-wm-core: $(WM_CORE_TARGET)
 	./$(WM_CORE_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core
+run-sv-op-control: $(SV_OPC_TARGET)
+	./$(SV_OPC_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -262,11 +272,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(GEO_PROJ_TARGET)
 	./$(PERM_TARGET)
 	./$(WM_CORE_TARGET)
+	./$(SV_OPC_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -284,6 +295,7 @@ help:
 	@echo "  run-ev-bus     - Build and run the fleet event bus test (P4A-04)"
 	@echo "  run-ev-fleet   - Build and run the fleet clock + roster test (P4A-07)"
 	@echo "  run-wm-core    - Build and run the world-model conformance test (P4A-08)"
+	@echo "  run-sv-op-control - Build and run the 1094 op-control test (P4A-09)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

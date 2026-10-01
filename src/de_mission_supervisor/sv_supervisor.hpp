@@ -107,6 +107,9 @@ class CSupervisor
         /// {v,run,ops:[{o:"state",tid,st,t,by}]} - the permission gate
         /// (WP_CONTROL, GCS only) already ran in the parser
         void onWorldDecision (const Json_de& ms, const std::string& sd);
+        /// P4A-09: a 1094 DE_OP_CONTROL - the two-phase fleet deploy
+        /// (prepare/start/abort/status)
+        void onOpControl (const std::string& sender, const Json_de& cmd);
         /// P4A-07 / CLOCK.md T2: the 9007 connected message's server ts
         /// (ms) - coarse fleet sync + the immediate 3-ping burst
         void onServerTimePush (const int64_t ts_ms);
@@ -261,6 +264,31 @@ class CSupervisor
         void clockTickLocked (const int64_t now);
         /// journal the CLOCK line (helper for the two call sites)
         void clockJournalLocked (const int64_t now);
+        // -------- P4A-09: DE_OP_CONTROL (1094) - the two-phase deploy
+        void opPrepare (const std::string& sender, const Json_de& cmd);
+        void opStart (const std::string& sender, const Json_de& cmd);
+        void opAbort (const std::string& sender, const Json_de& cmd);
+        void opStatus (const std::string& sender);
+        /// a 1094 answer to the requesting GCS party
+        void opReply (const std::string& target, const Json_de& ms);
+        /// the PREPARE's package load resolved - READY + the roster
+        /// binding, or FAIL with the reason
+        void opPrepareDone (const bool ok, const std::string& why);
+        /// deploy state dies with the package/run it belongs to
+        /// (called with the lock held)
+        void opResetLocked ();
+        /// the unit's resolved vehicle class for the package check -
+        /// "" means "not known yet" (caller holds nothing; reads the
+        /// unit info + the module registry)
+        std::string vehicleClassNow () const;
+        /// the 1085/1094-shared upload tail: nav support, engine gate,
+        /// caps warnings, persist, then the static / paged / full
+        /// NavLoad paths. Fatal errors go through packageLoadFail so a
+        /// PREPARE's failure also answers {a:"fail"} to its GCS.
+        void loadPackageValidated (SvPackage& pkg, const std::string& pkg_text,
+                                   const std::string& hash);
+        /// errorToGcs + (while a PREPARE is pending) the FAIL reply
+        void packageLoadFail (const std::string& text);
         /// true while a ping burst (or the periodic one) wants a ping
         /// out - the actual API_pingServer runs after the lock
         bool pingTickLocked (const int64_t now);
@@ -412,7 +440,39 @@ class CSupervisor
             std::string mission;   // run starts with this mission ("" = op.start)
             std::string run;       // P4A-04/09: GCS-supplied run id (""
                                    // = generate locally)
+            // P4A-09: a fleet START - the check result arms m_op_sched
+            // instead of starting now, and failures answer on 1094
+            bool        op_reply = false;
+            int64_t     sched_fleet_ms = 0;   // t_start (0 = none)
+            int64_t     sched_fire_ms = 0;    // mono fire (rel fallback, 0 none)
         } m_start_check;
+
+        // P4A-09 DE_OP_CONTROL (1094): a PREPARE whose package load is
+        // still in flight - its result answers READY/FAIL to the GCS
+        // (m_op_prepare) instead of the plain 1085 error path
+        struct {
+            bool        active = false;
+            std::string sender;
+            std::string run;
+            std::map<std::string, std::string> bind;   // party -> role
+        } m_op_prepare;
+        // the accepted binding: this unit is READY for m_op_run - START
+        // moves the run id into the core; ABORT/unload clears it
+        bool        m_op_bound = false;
+        std::string m_op_run;
+        std::map<std::string, std::string> m_op_bind;
+        // a scheduled fleet START: fleet_ms (rel=false) fires when the
+        // fleet clock reaches t_start; the rel=true fallback fires on
+        // the local clock receipt+start_in_ms (CLOCK.md tq 0)
+        struct {
+            bool        active = false;
+            bool        rel = false;
+            int64_t     fleet_ms = 0;
+            int64_t     fire_at_ms = 0;     // local mono (rel=true)
+            std::string run;
+            std::string mission;            // "" = the package's op.start
+            std::string sender;
+        } m_op_sched;
 
         // a 1085 upload whose NavLoad is awaiting the adapter result
         struct {

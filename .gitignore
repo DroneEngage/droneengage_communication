@@ -36,3 +36,6 @@ demo_state/
 src/test/*.d
 src/test/test_static_geo_projection
 src/test/test_permission_map
+src/test/test_ev_fleet
+src/test/test_wm_core
+src/test/test_sv_op_control

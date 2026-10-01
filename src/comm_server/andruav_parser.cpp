@@ -530,6 +530,24 @@ void de::andruav_servers::CAndruavParser::parseCommand(
         sender_party_id, jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD]);
   } break;
 
+  case TYPE_AndruavMessage_DE_OP_CONTROL: {
+    /**
+     * @brief P4A-09: the two-phase fleet deploy - prepare/start/abort/
+     *  status. The permission gate (GCS + WP_CONTROL) ran upstream; the
+     *  supervisor validates the binding, loads the package on the
+     *  Phase-2 path and answers READY/FAIL/STARTED on 1094.
+     */
+
+    de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();
+    de::ANDRUAV_UNIT_INFO &unit_info = andruavMe.getUnitInfo();
+
+    if (unit_info.is_gcs_blocked)
+      break;
+
+    mission_supervisor::CSupervisor::getInstance().onOpControl(
+        sender_party_id, jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD]);
+  } break;
+
   case TYPE_AndruavMessage_UNIT_CAPABILITIES: {
     /**
      * @brief P3-02: read-only request {r:true} - answer with the unit's

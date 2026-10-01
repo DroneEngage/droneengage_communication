@@ -96,6 +96,9 @@ class CSupervisor
         /// P4A-05: a 1091 DE_EVENT_ACK batch {v,run,ids,from} - resolves
         /// pending retries in the bus delivery tracker
         void onFleetEventAck (const Json_de& ms, const std::string& sd);
+        /// P4A-05: a 1092 presence beacon - feeds the bus's learned
+        /// recipients and back detection (P4A-07 grows it into the roster)
+        void onFleetRoster (const Json_de& ms, const std::string& sd);
         /// P4A-04: a module-bus Sync_EventFire (local modules + the
         /// in-process unit events). Feeds the lanes; a package-declared
         /// event on a fleet package is republished as a 1090 envelope

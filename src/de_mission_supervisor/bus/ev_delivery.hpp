@@ -9,21 +9,34 @@
  * Pure bookkeeping - no sockets, no globals, no threads. The caller
  * (CEventBus) feeds it published envelopes, 1091 acks and a monotonic
  * clock; poll() hands back the retransmits due now and on_report()
- * produces the journal outcomes (DELIVERED / UNDELIVERED).
+ * produces the journal outcomes (DELIVERED / UNDELIVERED /
+ * NO_RECIPIENTS).
  *
  * Retry cadence per event: 1 s, 2 s, 4 s, 8 s, then every 10 s, to each
  * still-missing party individually (tg = party), until pending is empty
  * (DELIVERED) or age >= ttl (UNDELIVERED). TTL is age on the sender's
  * own monotonic clock (CLOCK.md T1) - no wall clock anywhere.
  *
- * Catch-up: a party that comes back (roster P4A-07; any inbound traffic
- * until then) is resent every unexpired event it has not acked, oldest
- * first, paced at EV_CATCHUP_MS per party.
+ * Catch-up: a party that comes back (roster P4A-07; until then the bus
+ * calls it when a party is heard again after EV_BACK_SILENCE_MS of
+ * silence) is resent every unexpired event it has not acked, oldest
+ * first, paced at EV_CATCHUP_MS per party. An event sent less than
+ * EV_ACK_GRACE_MS ago is skipped - its ack may still sit in the
+ * receiver's 200 ms batch.
+ *
+ * Late joiners: a recipient learned after the publish joins every live
+ * event of its run it has not acked (join()); the event's next retry
+ * moves to EV_ACK_GRACE_MS out, so an ack already on its way cancels
+ * the copy and the joiner never waits for the 10 s retry tail. An event
+ * stays live until its TTL even when every known party acked, so a
+ * party learned later still gets it; an event that never had a
+ * recipient ends with a NO_RECIPIENTS report at its TTL (kept out of
+ * the delivered stats).
  *
  * Memory bound: at most EV_TRACK_MAX events are tracked; the oldest
- * delivered (then reported-undelivered) ones are forgotten first; an
- * event still inside its TTL is never forgotten - a table full of them
- * journals an error via on_table_full.
+ * fully-acked ones are forgotten first, then finished ones; an event
+ * with a missing party inside its TTL is never forgotten - a table full
+ * of them journals an error via on_table_full.
  *
  * Persistence rides the P2-11 run file ("bus"."dlv"): events carry
  * their age at save + the save-time mono; same boot_id restores them
@@ -65,13 +78,16 @@ class IEvRecipients
         { (void) party; return false; }
 };
 
-/// the fallback recipient set: parties observed sending 1090/1092 for
-/// this operation - the bus feeds note() from authenticated envelopes
+/// the fallback recipient set: parties observed sending 1090/1092 (or
+/// acking with 1091) for this operation - the bus feeds note() from
+/// authenticated traffic
 class CEvLearnedRecipients : public IEvRecipients
 {
     public:
-        /// remember the (op, run) a peer last spoke for
-        void note (const std::string& src, const std::string& oh,
+        /// remember the (op, run) a peer last spoke for; true when this
+        /// is a new (peer, run) association - the caller joins the peer
+        /// to the live events of that run
+        bool note (const std::string& src, const std::string& oh,
                    const std::string& run);
         void clear () { m_peers.clear(); }
         void expected (const std::string& run,
@@ -86,9 +102,12 @@ struct EvSend
 {
     SvEvEnvelope env;           // age refreshed to the poll time
     std::string    to;          // tg = this party
+    /// sender mono at which the event's age was 0 - the send thread
+    /// restamps the age when the copy actually leaves
+    int64_t        created_mono = 0;
 };
 
-/// a delivery outcome - the bus journals it (DELIVERED / UNDELIVERED)
+/// a delivery outcome - the bus journals it
 struct EvDeliveryReport
 {
     std::string              id;
@@ -96,7 +115,13 @@ struct EvDeliveryReport
     bool                     delivered = false;  // DELIVERED / UNDELIVERED
     std::vector<std::string> missing;            // UNDELIVERED: the parties
     int64_t                  latency_ms = 0;     // DELIVERED: publish->all-acked
-    const char*              why = "";           // UNDELIVERED: ttl|reboot|reset|full
+    const char*              why = "";           // UNDELIVERED: ttl|reboot|reset
+    /// TTL reached and nobody was ever expected - neither delivered nor
+    /// undelivered (journal NO_RECIPIENTS, kept out of the stats)
+    bool                     no_recipients = false;
+    /// DELIVERED again after a late joiner re-opened the event (the
+    /// stats count the first DELIVERED only)
+    bool                     late = false;
 };
 
 class CEvDelivery
@@ -109,13 +134,20 @@ class CEvDelivery
         static constexpr size_t  EV_TRACK_MAX        = 256;
         static constexpr int64_t EV_CATCHUP_MS       = 200;   // max 5/s/party
         static constexpr int64_t EV_RESTORE_DRIP_MS  = 1000;  // 1 event/s
+        /// a copy sent this recently may have its ack still batched at
+        /// the receiver (200 ms window + transit) - no catch-up for it
+        static constexpr int64_t EV_ACK_GRACE_MS     = 500;
+        /// silence after which a party heard again counts as "back":
+        /// more than two missed 5 s presence beacons (CEventBus)
+        static constexpr int64_t EV_BACK_SILENCE_MS  = 12000;
 
         std::function<void (const EvDeliveryReport&)> on_report;
         /// the table is full of still-live undelivered events - journal
         std::function<void ()>                        on_table_full;
 
-        /// a published event starts tracking; an empty `expected` reports
-        /// DELIVERED at once. now_mono = sender steady ms.
+        /// a published event starts tracking; an empty `expected` keeps
+        /// it open for late joiners until its TTL. now_mono = sender
+        /// steady ms. A repeated id is ignored.
         void track (const SvEvEnvelope& e,
                     const std::set<std::string>& expected,
                     const int64_t now_mono);
@@ -134,9 +166,17 @@ class CEvDelivery
         /// has not acked, oldest first, EV_CATCHUP_MS apart per party
         void partyBack (const std::string& party, const int64_t now_mono);
 
+        /// a recipient of `run` learned after the publish: it joins every
+        /// live event of that run it has not acked; the event's next
+        /// retry is rescheduled EV_ACK_GRACE_MS out. Returns the count.
+        size_t join (const std::string& party, const std::string& run,
+                     const int64_t now_mono);
+
         /// the party set currently missing for `id` (status/tests)
         std::set<std::string> pendingOf (const std::string& id) const;
         bool isPendingFor (const std::string& party) const;
+        size_t trackedCount () const { return m_by_id.size(); }
+        size_t orderCount () const   { return m_order.size(); }
 
         /// drop everything; pending events report UNDELIVERED "reset"
         void reset (const int64_t now_mono);
@@ -161,18 +201,35 @@ class CEvDelivery
             SvEvEnvelope           env;
             /// mono time at which the event's age was 0: for a fresh
             /// publish = now (age 0); restored = now - carried age
-            int64_t                created_mono;
+            int64_t                created_mono = 0;
             std::set<std::string>  pending;
-            int64_t                next_retry;
+            /// parties that acked (a late join never re-adds them)
+            std::set<std::string>  acked;
+            int64_t                next_retry = 0;
             int                    retry_idx = 0;
+            /// last publish/retry send - catch-up skips a fresh copy
+            int64_t                last_send = 0;
+            /// final: TTL/reset/reboot outcome fired, no more sends
             bool                   report_done = false;
+            /// first DELIVERED reported (the stats count it once)
+            bool                   delivered_reported = false;
+            /// ever had a party to wait for (NO_RECIPIENTS otherwise)
+            bool                   had_recipients = false;
         };
 
         int64_t retryGap (const int idx) const;
         void report (Tracked& t, const bool delivered, const char* why,
                      const int64_t now_mono);
-        bool evictOne ();          // oldest delivered, else oldest reported
+        /// pending just emptied: DELIVERED (late on a re-opened event)
+        void reportDrained (Tracked& t, const int64_t now_mono);
+        /// at TTL: UNDELIVERED / NO_RECIPIENTS / quiet finish
+        void finish (Tracked& t, const int64_t now_mono);
+        /// the event may be (re)sent to `party` by catch-up now
+        bool catchupWanted (const Tracked& t, const std::string& party,
+                            const int64_t now_mono) const;
+        bool evictOne ();          // oldest acked, else oldest finished
         int64_t ageOf (const Tracked& t, const int64_t now_mono) const;
+        bool expired (const Tracked& t, const int64_t now_mono) const;
 
         std::map<std::string, Tracked> m_by_id;
         std::deque<std::string>        m_order;   // insertion order (evict)

@@ -112,6 +112,7 @@ static const char* svJournalKind (const std::string& l)
     if (pre("BUS_BLOCKED")) return "BUS_BLOCKED";
     if (pre("DELIVERED"))   return "DELIVERED";
     if (pre("UNDELIVERED")) return "UNDELIVERED";
+    if (pre("NO_RECIPIENTS")) return "NO_RECIPIENTS";
     if (pre("FAULT"))                                     return "FAULT";
     if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";
@@ -270,11 +271,16 @@ void CSupervisor::init ()
     {
         Json_de msg;
         while (m_bus_sendq.pop(msg))
+        {
+            // the age is stamped as the copy leaves (same steady clock
+            // as the bus); an event that expired while queued is dropped
+            if (!bus::evStampAge(msg, nowMs())) continue;
             de::andruav_servers::CAndruavCommServerManager::getInstance()
                 .API_sendCMD(
                     msg.value("tg", std::string(ANDRUAV_PROTOCOL_SENDER_ALL)),
                     msg.value("mt", 0),
                     msg.contains("ms") ? msg["ms"] : Json_de::object());
+        }
     });
 
     m_tick_exit = false;
@@ -294,7 +300,9 @@ void CSupervisor::uninit ()
 {
     m_tick_exit = true;
     if (m_tick_thread.joinable()) m_tick_thread.join();
-    m_bus_sendq.stop();                 // drain what is left, then exit
+    // discard what is left: a stalled socket must not hang shutdown; the
+    // run file's pending table resumes the retries after a restart
+    m_bus_sendq.stop(true);
     if (m_bus_send_thread.joinable()) m_bus_send_thread.join();
     m_initialized = false;
     {
@@ -1617,6 +1625,14 @@ void CSupervisor::onFleetEventAck (const Json_de& ms, const std::string& sd)
 }
 
 
+void CSupervisor::onFleetRoster (const Json_de& ms, const std::string& sd)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    if (!m_core.hasPackage() || !m_core.package().has_fleet) return;
+    m_bus.onRoster(ms, sd);
+}
+
+
 bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
                                  const std::string& sender,
                                  const bool allow_fleet)
@@ -2494,7 +2510,9 @@ void CSupervisor::sendStatus ()
                             {"undelivered", m_bus.undeliveredTotal()},
                             {"undel", m_bus.undeliveredJson()},
                             {"avg_delivery_ms", m_bus.avgDeliveryMs()},
-                            {"sq", "bus"}};
+                            {"sq", "bus"},
+                            {"sq_len", (int64_t) m_bus_sendq.size()},
+                            {"sq_drop", m_bus_sendq.dropped()}};
             }
         }
         // P2-08: paged mode - the FC holds only one mission segment

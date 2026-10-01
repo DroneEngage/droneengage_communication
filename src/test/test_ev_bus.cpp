@@ -70,7 +70,8 @@ struct BusFixture
     bus::CEventBus bus;
     EvBusContext   ctx;
     std::vector<SvEvEnvelope> delivered;
-    std::vector<Json_de>      sent;
+    std::vector<Json_de>      sent;       // 1090/1091
+    std::vector<Json_de>      beacons;    // 1092 presence (P4A-05)
     std::vector<std::pair<std::string, Json_de>> journal;
 
     BusFixture ()
@@ -81,7 +82,10 @@ struct BusFixture
         bus.context = [this] () { return ctx; };
         bus.now_mono = [] () { return g_now; };
         bus.deliver = [this] (const SvEvEnvelope& e) { delivered.push_back(e); };
-        bus.send_msg = [this] (const Json_de& m) { sent.push_back(m); };
+        bus.send_msg = [this] (const Json_de& m)
+        {
+            (m.value("mt", 0) == 1092 ? beacons : sent).push_back(m);
+        };
         bus.journal = [this] (const std::string& k, const Json_de& f)
         { journal.push_back({k, f}); };
     }
@@ -855,25 +859,28 @@ static bool test_delivery_catchup ()
         e.id = "c" + std::to_string(i);
         d.track(e, {"U2"}, g_now);
     }
-    // the party comes back: every unacked event requeues, oldest first,
-    // one send per 200 ms
-    d.partyBack("U2", g_now);
-    std::vector<EvSend> s = d.poll(g_now);
+    // "back" right after the publish: every copy is inside the ack
+    // grace (its ack may still be batched) - nothing is requeued
+    d.partyBack("U2", g_now + 100);
+    ASSERT_TRUE(d.poll(g_now + 100).empty());
+
+    // the party comes back later: every unacked event requeues, oldest
+    // first, one send per 200 ms (ahead of the 1 s retry)
+    const int64_t b = g_now + CEvDelivery::EV_ACK_GRACE_MS;
+    d.partyBack("U2", b);
+    std::vector<EvSend> s = d.poll(b);
     ASSERT_EQ(s.size(), (size_t) 1);
     ASSERT_EQ(s[0].env.id, "c0");
-    ASSERT_TRUE(d.poll(g_now + 199).empty());
-    s = d.poll(g_now + 200);
+    ASSERT_TRUE(d.poll(b + 199).empty());
+    s = d.poll(b + 200);
     ASSERT_EQ(s.size(), (size_t) 1);
     ASSERT_EQ(s[0].env.id, "c1");
-    s = d.poll(g_now + 400);
+    // a second partyBack before c2's turn does not queue twice
+    d.partyBack("U2", b + 300);
+    s = d.poll(b + 400);
     ASSERT_EQ(s.size(), (size_t) 1);
     ASSERT_EQ(s[0].env.id, "c2");
-    // a second partyBack re-queues the still-unacked events (a flapping
-    // party gets every "back" honoured), still paced at 5/s
-    d.partyBack("U2", g_now + 500);
-    s = d.poll(g_now + 600);
-    ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].env.id, "c0");
+    ASSERT_EQ(s[0].env.age, CEvDelivery::EV_ACK_GRACE_MS + 400);
 
     // an ack before its catch-up turn drops the event from the queue
     CEvDelivery d2;
@@ -881,8 +888,8 @@ static bool test_delivery_catchup ()
     SvEvEnvelope e = makeEnv("SELF", 9);
     e.id = "c9"; e.ttl_s = 300;
     d2.track(e, {"U4"}, g_now);
-    d2.partyBack("U4", g_now);
-    d2.ack("U4", {"c9"}, g_now + 50);          // DELIVERED before its turn
+    d2.partyBack("U4", g_now + 600);
+    d2.ack("U4", {"c9"}, g_now + 650);         // DELIVERED before its turn
     ASSERT_TRUE(d2.poll(g_now + 1000).empty()); // no catch-up, no retry
     return true;
 }
@@ -963,17 +970,103 @@ static bool test_delivery_persist ()
 
 static bool test_delivery_empty_expected ()
 {
-    // nobody to reach -> DELIVERED reports at once (every event ends
-    // with a delivery report)
+    // nobody known yet -> the event stays open (no fake DELIVERED, no
+    // stats); with nobody ever joining it ends NO_RECIPIENTS at its TTL
     CEvDelivery d;
     std::vector<EvDeliveryReport> reps;
     d.on_report = [&reps] (const EvDeliveryReport& r)
     { reps.push_back(r); };
     SvEvEnvelope e = makeEnv("SELF", 1);
-    e.id = "solo";
+    e.id = "solo"; e.ttl_s = 10;
     d.track(e, {}, g_now);
+    ASSERT_TRUE(reps.empty());
+    ASSERT_TRUE(d.poll(g_now + 5000).empty());
+    d.poll(g_now + 10000);
+    ASSERT_EQ(reps.size(), (size_t) 1);
+    ASSERT_TRUE(reps[0].no_recipients);
+    ASSERT_FALSE(reps[0].delivered);
+    ASSERT_EQ(d.avgDeliveryMs(), 0);
+    ASSERT_EQ(d.undeliveredTotal(), 0);
+    return true;
+}
+
+
+static bool test_delivery_late_join ()
+{
+    CEvDelivery d;
+    std::vector<EvDeliveryReport> reps;
+    d.on_report = [&reps] (const EvDeliveryReport& r)
+    { reps.push_back(r); };
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "lj"; e.ttl_s = 60;
+    d.track(e, {"U2"}, g_now);
+    d.ack("U2", {"lj"}, g_now + 300);
     ASSERT_EQ(reps.size(), (size_t) 1);
     ASSERT_TRUE(reps[0].delivered);
+
+    // U3 learned later: joins the still-live event; an ack inside the
+    // grace window cancels its copy
+    ASSERT_EQ(d.join("U3", "run-1", g_now + 1000), (size_t) 1);
+    ASSERT_TRUE(d.poll(g_now + 1200).empty());
+    d.ack("U3", {"lj"}, g_now + 1300);
+    ASSERT_EQ(reps.size(), (size_t) 2);
+    ASSERT_TRUE(reps[1].delivered);
+    ASSERT_TRUE(reps[1].late);
+    ASSERT_EQ(d.avgDeliveryMs(), 300);              // counted once
+
+    // an acked party, another run, or the source never join
+    ASSERT_EQ(d.join("U2", "run-1", g_now + 2000), (size_t) 0);
+    ASSERT_EQ(d.join("U4", "run-2", g_now + 2000), (size_t) 0);
+    ASSERT_EQ(d.join("SELF", "run-1", g_now + 2000), (size_t) 0);
+
+    // a joiner that never acks gets the copy after the grace, then
+    // UNDELIVERED at the TTL
+    ASSERT_EQ(d.join("U5", "run-1", g_now + 3000), (size_t) 1);
+    std::vector<EvSend> s =
+        d.poll(g_now + 3000 + CEvDelivery::EV_ACK_GRACE_MS);
+    ASSERT_EQ(s.size(), (size_t) 1);
+    ASSERT_EQ(s[0].to, "U5");
+    d.poll(g_now + 60000);
+    ASSERT_EQ(reps.back().missing.size(), (size_t) 1);
+    ASSERT_FALSE(reps.back().delivered);
+    // an expired event is not joined
+    ASSERT_EQ(d.join("U6", "run-1", g_now + 61000), (size_t) 0);
+    return true;
+}
+
+static bool test_delivery_order_pruned ()
+{
+    // evicted ids leave the order list too - it never outgrows the table
+    CEvDelivery d;
+    d.on_report = [] (const EvDeliveryReport&) {};
+    for (size_t i = 0; i < 3 * CEvDelivery::EV_TRACK_MAX; ++i)
+    {
+        SvEvEnvelope e = makeEnv("SELF", i + 1);
+        e.id = "o-" + std::to_string(i);
+        d.track(e, {"U2"}, g_now);
+        d.ack("U2", {e.id}, g_now);
+    }
+    ASSERT_EQ(d.trackedCount(), CEvDelivery::EV_TRACK_MAX);
+    ASSERT_EQ(d.orderCount(), CEvDelivery::EV_TRACK_MAX);
+    // a repeated id is tracked once
+    SvEvEnvelope e = makeEnv("SELF", 1);
+    e.id = "o-" + std::to_string(3 * CEvDelivery::EV_TRACK_MAX - 1);
+    d.track(e, {"U2"}, g_now);
+    ASSERT_EQ(d.orderCount(), CEvDelivery::EV_TRACK_MAX);
+
+    // events that never had a recipient are evictable too
+    CEvDelivery d2;
+    int full = 0;
+    d2.on_table_full = [&full] () { ++full; };
+    d2.on_report = [] (const EvDeliveryReport&) {};
+    for (size_t i = 0; i < CEvDelivery::EV_TRACK_MAX + 10; ++i)
+    {
+        SvEvEnvelope x = makeEnv("SELF", i + 1);
+        x.id = "z-" + std::to_string(i);
+        d2.track(x, {}, g_now);
+    }
+    ASSERT_EQ(full, 0);
+    ASSERT_EQ(d2.orderCount(), CEvDelivery::EV_TRACK_MAX);
     return true;
 }
 
@@ -1176,22 +1269,123 @@ static bool test_bus_undelivered ()
     return true;
 }
 
+static size_t sentTo (const BusFixture& f, const std::string& to,
+                      const size_t from = 0)
+{
+    size_t n = 0;
+    for (size_t i = from; i < f.sent.size(); ++i)
+        if (f.sent[i].value("mt", 0) == 1090 &&
+            f.sent[i].value("tg", "") == to)
+            ++n;
+    return n;
+}
+
+static Json_de rosterOf (const std::string& src,
+                         const std::string& oh = "sha256:op",
+                         const std::string& run = "run-1")
+{
+    return Json{{"v", 1}, {"op", "op1"}, {"oh", oh}, {"run", run},
+                {"src", src}, {"role", "worker"}};
+}
+
 static bool test_bus_catchup_on_peer_traffic ()
 {
     BusFixture f;
-    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));   // learn U2
+    f.bus.onRoster(rosterOf("U2"), "U2");          // learn U2
     f.bus.publish("a", Json::object());             // pending U2
     const size_t n = f.sent.size();
-    // U2's next event proves it is back -> the missed event is resent
-    // to it right away (catch-up, before the 1 s retry)
-    f.bus.onWire(wireOf(makeEnv("U2", 2), "U2"));
+
+    // U2 reacts at once (its ack still sits in its 200 ms batch): that
+    // is not a link loss - no catch-up copy, scenario 4 stays 1 + N
+    g_now += 100;
+    f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));
     f.bus.onTick();
-    bool resent = false;
-    for (size_t i = n; i < f.sent.size(); ++i)
-        if (f.sent[i].value("mt", 0) == 1090 &&
-            f.sent[i].value("tg", "") == "U2")
-            resent = true;
-    ASSERT_TRUE(resent);
+    ASSERT_EQ(sentTo(f, "U2", n), (size_t) 0);
+
+    // U2 then goes silent (retries at 1, 3, 7 s go unanswered) and is
+    // heard again after > EV_BACK_SILENCE_MS: the missed event is resent
+    // right away, before the 15 s retry
+    for (int i = 0; i < 130; ++i) { g_now += 100; f.bus.onTick(); }
+    const size_t before = sentTo(f, "U2");
+    ASSERT_EQ(before, (size_t) 3);
+    f.bus.onRoster(rosterOf("U2"), "U2");          // back
+    f.bus.onTick();
+    ASSERT_EQ(sentTo(f, "U2"), before + 1);
+    return true;
+}
+
+static bool test_bus_learn_from_roster ()
+{
+    BusFixture f;
+    // another operation's beacon is ignored silently
+    f.bus.onRoster(rosterOf("U9", "sha256:other"), "U9");
+    // a forged src is dropped
+    f.bus.onRoster(rosterOf("U3"), "U4");
+    ASSERT_TRUE(f.journalHas("BUS_DROP", "why", "roster sender mismatch"));
+    // U2's beacon makes it an expected recipient of the run
+    f.bus.onRoster(rosterOf("U2"), "U2");
+    const Json_de wire = f.bus.publish("a", Json::object());
+    const std::string id = wire["ms"]["id"].get<std::string>();
+    ASSERT_EQ(f.bus.pendingEvents(), 1);
+    f.bus.onAck(Json{{"v", 1}, {"run", "run-1"}, {"ids", {id}},
+                     {"from", "U2"}}, "U2");
+    ASSERT_EQ(f.journalCount("DELIVERED"), 1);
+    return true;
+}
+
+static bool test_bus_late_joiner ()
+{
+    BusFixture f;
+    // published before any peer was heard: no fake DELIVERED
+    const Json_de wire = f.bus.publish("area.clear", Json::object());
+    const std::string id = wire["ms"]["id"].get<std::string>();
+    ASSERT_EQ(f.journalCount("DELIVERED"), 0);
+
+    // U2 acks the broadcast before we ever heard from it: it is learned
+    // through the ack and is NOT re-added to the event it acked
+    f.bus.onAck(Json{{"v", 1}, {"run", "run-1"}, {"ids", {id}},
+                     {"from", "U2"}}, "U2");
+
+    // U3 shows up later (beacon) without having acked: it joins and
+    // gets the event once the ack grace has passed
+    g_now += 2000;
+    f.bus.onRoster(rosterOf("U3"), "U3");
+    ASSERT_EQ(f.bus.pendingEvents(), 1);
+    f.bus.onTick();
+    ASSERT_EQ(sentTo(f, "U3"), (size_t) 0);         // grace window
+    g_now += CEvDelivery::EV_ACK_GRACE_MS;
+    f.bus.onTick();
+    ASSERT_EQ(sentTo(f, "U3"), (size_t) 1);
+    ASSERT_EQ(sentTo(f, "U2"), (size_t) 0);
+    f.bus.onAck(Json{{"v", 1}, {"run", "run-1"}, {"ids", {id}},
+                     {"from", "U3"}}, "U3");
+    ASSERT_EQ(f.journalCount("DELIVERED"), 1);
+    ASSERT_EQ(f.bus.pendingEvents(), 0);
+    return true;
+}
+
+static bool test_bus_beacon ()
+{
+    BusFixture f;
+    f.bus.onTick();
+    ASSERT_EQ(f.beacons.size(), (size_t) 1);
+    const Json_de& ms = f.beacons[0]["ms"];
+    ASSERT_EQ(ms["src"].get<std::string>(), "SELF");
+    ASSERT_EQ(ms["oh"].get<std::string>(), "sha256:op");
+    ASSERT_EQ(ms["run"].get<std::string>(), "run-1");
+    ASSERT_EQ(ms["role"].get<std::string>(), "scout");
+    g_now += 1000;
+    f.bus.onTick();
+    ASSERT_EQ(f.beacons.size(), (size_t) 1);        // slow: 5 s period
+    // a broadcast 1090 announces us too - the beacon timer restarts
+    g_now += 3000;
+    f.bus.publish("a", Json::object());
+    g_now += 2000;
+    f.bus.onTick();
+    ASSERT_EQ(f.beacons.size(), (size_t) 1);
+    g_now += 3000;
+    f.bus.onTick();
+    ASSERT_EQ(f.beacons.size(), (size_t) 2);
     return true;
 }
 
@@ -1299,6 +1493,71 @@ static bool test_sendq_thread ()
     ASSERT_EQ(got.size(), (size_t) 2);
     ASSERT_EQ(got[0], 2);
     ASSERT_EQ(got[1], 1);
+    return true;
+}
+
+
+static bool test_sendq_bound_and_dedupe ()
+{
+    CEvSendQueue q;
+    const Json_de ev = {{"mt", 1090}, {"tg", "U2"},
+                        {"ms", {{"id", "e1"}, {"ttl", 60}}}};
+    q.push(EvSendPrio::EVENT, ev);
+    q.push(EvSendPrio::EVENT, ev);                  // same copy waits
+    ASSERT_EQ(q.size(), (size_t) 1);
+    Json_de other = ev;
+    other["tg"] = "U3";                             // another target
+    q.push(EvSendPrio::EVENT, other);
+    ASSERT_EQ(q.size(), (size_t) 2);
+    Json_de m;
+    ASSERT_TRUE(q.pop(m));
+    q.push(EvSendPrio::EVENT, ev);                  // popped -> queues again
+    ASSERT_EQ(q.size(), (size_t) 2);
+    q.clear();
+
+    // the event lane is bounded: the oldest falls out
+    for (size_t i = 0; i < CEvSendQueue::EV_SENDQ_MAX_EVENTS + 3; ++i)
+        q.push(EvSendPrio::EVENT,
+               Json{{"mt", 1090}, {"tg", "U2"},
+                    {"ms", {{"id", "b" + std::to_string(i)}}}});
+    ASSERT_EQ(q.size(), CEvSendQueue::EV_SENDQ_MAX_EVENTS);
+    ASSERT_EQ(q.dropped(), 3);
+    ASSERT_TRUE(q.pop(m));
+    ASSERT_EQ(m["ms"]["id"].get<std::string>(), "b3");
+
+    // stop(discard) drops the rest - shutdown never waits on a socket
+    q.stop(true);
+    ASSERT_FALSE(q.pop(m));
+    return true;
+}
+
+static bool test_stamp_age ()
+{
+    // the age is stamped when the copy leaves, not when it was queued
+    Json_de m = {{"mt", 1090}, {"tg", "U2"},
+                 {"ms", {{"id", "e1"}, {"age", 0}, {"ttl", 10}}}};
+    m[EV_WIRE_CREATED_KEY] = 1000;
+    Json_de a = m;
+    ASSERT_TRUE(evStampAge(a, 4500));
+    ASSERT_EQ(a["ms"]["age"].get<int64_t>(), 3500);
+    ASSERT_FALSE(a.contains(EV_WIRE_CREATED_KEY));
+    // expired while queued -> dropped
+    Json_de b = m;
+    ASSERT_FALSE(evStampAge(b, 11000));
+    // an unstamped message passes untouched
+    Json_de c = {{"mt", 1091}, {"ms", {{"v", 1}}}};
+    ASSERT_TRUE(evStampAge(c, 99999));
+    ASSERT_FALSE(c["ms"].contains("age"));
+
+    // the bus stamps its publish and retries with the creation mono
+    BusFixture f;
+    f.bus.onRoster(rosterOf("U2"), "U2");
+    const Json_de w = f.bus.publish("a", Json::object());
+    ASSERT_EQ(w[EV_WIRE_CREATED_KEY].get<int64_t>(), g_now);
+    g_now += 1000;
+    f.bus.onTick();
+    ASSERT_EQ(f.sent.back()[EV_WIRE_CREATED_KEY].get<int64_t>(),
+              g_now - 1000);
     return true;
 }
 
@@ -1477,11 +1736,18 @@ int main ()
     run("bus_retry_and_delivered", test_bus_retry_and_delivered);
     run("bus_undelivered",        test_bus_undelivered);
     run("bus_catchup_on_peer_traffic", test_bus_catchup_on_peer_traffic);
+    run("bus_learn_from_roster",  test_bus_learn_from_roster);
+    run("bus_late_joiner",        test_bus_late_joiner);
+    run("bus_beacon",             test_bus_beacon);
+    run("delivery_late_join",     test_delivery_late_join);
+    run("delivery_order_pruned",  test_delivery_order_pruned);
     run("bus_delivery_persist",   test_bus_delivery_persist);
     run("bus_ack_sender_mismatch", test_bus_ack_sender_mismatch);
     run("bus_own_echo_not_acked", test_bus_own_echo_not_acked);
     run("sendq_priority",         test_sendq_priority);
     run("sendq_thread",           test_sendq_thread);
+    run("sendq_bound_and_dedupe", test_sendq_bound_and_dedupe);
+    run("stamp_age",              test_stamp_age);
     run("routing_emit_legs",      test_routing_emit_legs);
     run("routing_fleet_twin",     test_routing_fleet_twin);
     run("routing_republish",      test_routing_republish);

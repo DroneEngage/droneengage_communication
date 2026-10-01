@@ -11,10 +11,12 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
 #include "../../de_common/helpers/json_nlohmann.hpp"
+#include "../../de_common/de_databus/messages.hpp"
 
 namespace de
 {
@@ -150,25 +152,77 @@ class CEvDrainQueue
         bool               m_draining = false;
 };
 
+/// P4A-05: top-level wire key (never sent - API_sendCMD takes only
+/// tg/mt/ms) carrying the sender mono at which a 1090's age was 0, so
+/// the send thread stamps the age when the copy actually leaves
+static constexpr const char* EV_WIRE_CREATED_KEY = "_cm";
+
+/**
+ * P4A-05: restamp a queued wire message just before it is written: a
+ * 1090 carrying EV_WIRE_CREATED_KEY gets ms.age = now - created (a copy
+ * that waited in the queue must not claim to be younger than it is,
+ * CLOCK.md T1); the key is stripped. Returns false when the event
+ * expired while queued - the caller drops it (never send an event past
+ * its TTL). Messages without the key pass unchanged.
+ */
+inline bool evStampAge (Json_de& msg, const int64_t now_mono)
+{
+    if (!msg.is_object() || !msg.contains(EV_WIRE_CREATED_KEY)) return true;
+    const int64_t created = msg[EV_WIRE_CREATED_KEY].is_number()
+                          ? msg[EV_WIRE_CREATED_KEY].get<int64_t>()
+                          : now_mono;
+    msg.erase(EV_WIRE_CREATED_KEY);
+    if (!msg.contains("ms") || !msg["ms"].is_object()) return true;
+    Json_de& ms = msg["ms"];
+    const int64_t age = now_mono > created ? now_mono - created : 0;
+    ms["age"] = age;
+    const int64_t ttl_s = ms.contains("ttl") && ms["ttl"].is_number()
+                        ? ms["ttl"].get<int64_t>() : 0;
+    return ttl_s <= 0 || age < ttl_s * 1000;
+}
+
+
 /**
  * P4A-05: the bus sender queue. Acks (1091) always drain before events
- * (1090); each lane keeps FIFO. pop() blocks until an item is available
- * or stop() is called (returns false when stopped AND drained - the
- * sender thread exits only once everything queued has gone out).
+ * (1090/1092); each lane keeps FIFO. pop() blocks until an item is
+ * available or stop() is called (returns false when stopped AND drained).
  * Other de_comm traffic keeps its own path; only the bus's wire
  * messages ride this queue.
+ *
+ * Bounded: a stalled socket must not grow it without limit. A copy of an
+ * event already queued for the same target (same tg + id, or a second
+ * 1092 beacon) is not queued twice - the queued one leaves with a fresh
+ * age anyway. A full lane drops its oldest item (the retry schedule
+ * resends events; a lost ack only costs one retry).
  */
 enum class EvSendPrio { ACK = 0, EVENT = 1 };
 
 class CEvSendQueue
 {
     public:
+        static constexpr size_t EV_SENDQ_MAX_EVENTS = 512;
+        static constexpr size_t EV_SENDQ_MAX_ACKS   = 256;
+
         void push (const EvSendPrio prio, Json_de msg)
         {
             {
                 std::lock_guard<std::mutex> lock(m_mtx);
-                (prio == EvSendPrio::ACK ? m_acks : m_events)
-                    .push_back(std::move(msg));
+                if (m_stop) return;
+                const bool ack = prio == EvSendPrio::ACK;
+                std::deque<Item>& q = ack ? m_acks : m_events;
+                Item it;
+                it.key = ack ? std::string() : keyOf(msg);
+                if (!it.key.empty() && !m_keys.insert(it.key).second)
+                    return;                 // the same copy already waits
+                if (q.size() >= (ack ? EV_SENDQ_MAX_ACKS
+                                     : EV_SENDQ_MAX_EVENTS))
+                {
+                    if (!q.front().key.empty()) m_keys.erase(q.front().key);
+                    q.pop_front();
+                    ++m_dropped;
+                }
+                it.msg = std::move(msg);
+                q.push_back(std::move(it));
             }
             m_cv.notify_one();
         }
@@ -179,18 +233,28 @@ class CEvSendQueue
             std::unique_lock<std::mutex> lock(m_mtx);
             m_cv.wait(lock, [this]
             { return m_stop || !m_acks.empty() || !m_events.empty(); });
-            std::deque<Json_de>& q = m_acks.empty() ? m_events : m_acks;
+            std::deque<Item>& q = m_acks.empty() ? m_events : m_acks;
             if (q.empty()) return false;    // stopped + drained
-            out = std::move(q.front());
+            if (!q.front().key.empty()) m_keys.erase(q.front().key);
+            out = std::move(q.front().msg);
             q.pop_front();
             return true;
         }
 
-        void stop ()
+        /// discard = true drops whatever is still queued (shutdown must
+        /// not hang behind a stalled socket - the persisted pending table
+        /// resumes the retries after a restart; a lost ack costs a retry)
+        void stop (const bool discard = false)
         {
             {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 m_stop = true;
+                if (discard)
+                {
+                    m_acks.clear();
+                    m_events.clear();
+                    m_keys.clear();
+                }
             }
             m_cv.notify_all();
         }
@@ -200,6 +264,7 @@ class CEvSendQueue
             std::lock_guard<std::mutex> lock(m_mtx);
             m_acks.clear();
             m_events.clear();
+            m_keys.clear();
         }
 
         /// undo a stop() - init() calls it so a re-init reopens the queue
@@ -215,11 +280,38 @@ class CEvSendQueue
             return m_acks.size() + m_events.size();
         }
 
+        /// items dropped by the bound (status)
+        int64_t dropped () const
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            return m_dropped;
+        }
+
     private:
+        struct Item { Json_de msg; std::string key; };
+
+        /// one queued copy per (target, event id); one queued beacon
+        static std::string keyOf (const Json_de& msg)
+        {
+            if (!msg.is_object() || !msg.contains("ms") ||
+                !msg["ms"].is_object())
+                return std::string();
+            const Json_de& ms = msg["ms"];
+            const int mt = msg.value("mt", 0);
+            if (mt == TYPE_AndruavMessage_DE_ROSTER) return "roster";
+            if (mt != TYPE_AndruavMessage_DE_EVENT || !ms.contains("id") ||
+                !ms["id"].is_string())
+                return std::string();
+            return msg.value("tg", std::string()) + "|" +
+                   ms["id"].get<std::string>();
+        }
+
         mutable std::mutex      m_mtx;
         std::condition_variable m_cv;
-        std::deque<Json_de>     m_acks;
-        std::deque<Json_de>     m_events;
+        std::deque<Item>        m_acks;
+        std::deque<Item>        m_events;
+        std::set<std::string>   m_keys;
+        int64_t                 m_dropped = 0;
         bool                    m_stop = false;
 };
 

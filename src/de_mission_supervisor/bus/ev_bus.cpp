@@ -43,12 +43,21 @@ CEventBus::CEventBus ()
     m_delivery.on_report = [this] (const EvDeliveryReport& r)
     {
         markDirty();                // pending table rides the run file
+        if (r.no_recipients)
+        {
+            // nobody was ever expected (no peer of this run heard before
+            // the TTL) - not a delivery, not a failure
+            if (journal)
+                journal("NO_RECIPIENTS", {{"id", r.id}, {"n", r.name},
+                                          {"via", "srv"}});
+            return;
+        }
         if (r.delivered)
         {
-            if (journal)
-                journal("DELIVERED", {{"id", r.id}, {"n", r.name},
-                                      {"in_ms", r.latency_ms},
-                                      {"via", "srv"}});
+            Json_de f = {{"id", r.id}, {"n", r.name},
+                         {"in_ms", r.latency_ms}, {"via", "srv"}};
+            if (r.late) f["late"] = true;   // a late joiner acked too
+            if (journal) journal("DELIVERED", f);
             return;
         }
         if (journal)
@@ -78,6 +87,8 @@ void CEventBus::reset ()
     m_delivery.reset(now());      // pending events report UNDELIVERED
     m_acks.reset();
     m_learned.clear();
+    m_last_heard.clear();
+    m_beacon_sent = false;
     m_pre_start.clear();
     m_drop_last.clear();
     // keep m_bus_seq: the same run resumes after a reconnect/reload;
@@ -210,16 +221,22 @@ Json_de CEventBus::publish (const std::string& name,
 
     // the supervisor's send_msg hook maps {tg,mt,ms} onto API_sendCMD;
     // _GD_ reaches the whole fleet incl. the GCS event log
-    const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
-                          {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
-                          {"ms", e.toJson()}};
+    const int64_t now_ms = now();
+    Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
+                    {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
+                    {"ms", e.toJson()}};
+    // the send thread restamps the age when the copy leaves (P4A-05)
+    wire[EV_WIRE_CREATED_KEY] = now_ms;
     if (send_msg) send_msg(wire);
+    // a broadcast envelope announces us like a beacon does
+    m_beacon_sent = true;
+    m_last_beacon = now_ms;
     if (journal)
         journal("BUS_OUT", {{"n", name}, {"id", e.id}, {"seq", e.seq},
                             {"op", ctx.op}});
     // P4A-05: sender-side tracking - pending = expected - acked; the
     // retries run from onTick's poll, an empty set reports DELIVERED now
-    m_delivery.track(e, expectedFor(e.run, ctx), now());
+    m_delivery.track(e, expectedFor(e.run, ctx), now_ms);
     return wire;
 }
 
@@ -333,9 +350,10 @@ void CEventBus::sendRetries (const int64_t now_mono)
             order.push_back(s.env.id);
         }
         by_id[s.env.id]["to"].push_back(s.to);
-        const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
-                              {"tg", s.to},
-                              {"ms", s.env.toJson()}};
+        Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
+                        {"tg", s.to},
+                        {"ms", s.env.toJson()}};
+        wire[EV_WIRE_CREATED_KEY] = s.created_mono;
         if (send_msg) send_msg(wire);
     }
     if (journal)
@@ -346,6 +364,53 @@ void CEventBus::sendRetries (const int64_t now_mono)
             f["via"] = "srv";
             journal("BUS_RETRY", f);
         }
+}
+
+
+void CEventBus::learnPeer (const std::string& party, const std::string& oh,
+                           const std::string& run, const int64_t now_mono,
+                           const EvBusContext& ctx)
+{
+    if (party.empty() || party == ctx.src || run.empty()) return;
+    if (!m_learned.note(party, oh, run)) return;    // known already
+    // a roster-lost party is skipped until it is back (P4A-07)
+    for (const IEvRecipients* r : m_recipients)
+        if (r && r->lost(party)) return;
+    // a recipient learned after the publish joins the live events of
+    // its run - otherwise an event published before the peer was first
+    // heard would never be retried to it
+    m_delivery.join(party, run, now_mono);
+}
+
+
+void CEventBus::heard (const std::string& party, const int64_t now_mono)
+{
+    auto it = m_last_heard.find(party);
+    const bool back = it != m_last_heard.end() &&
+                      now_mono - it->second >= CEvDelivery::EV_BACK_SILENCE_MS;
+    m_last_heard[party] = now_mono;
+    // "back" = heard again after a silence; ordinary traffic from a
+    // party whose ack is still in its 200 ms batch is not a link loss
+    if (back && m_delivery.isPendingFor(party))
+        m_delivery.partyBack(party, now_mono);
+}
+
+
+void CEventBus::sendBeacon (const int64_t now_mono, const EvBusContext& ctx)
+{
+    if (!ctx.active || ctx.run.empty() || ctx.src.empty()) return;
+    if (m_beacon_sent && now_mono - m_last_beacon < EV_BEACON_MS) return;
+    m_beacon_sent = true;
+    m_last_beacon = now_mono;
+    // minimal 1092: who is in this operation run (learned recipients +
+    // back detection for idle peers); P4A-07 adds the roster fields.
+    // Sent only after EV_BEACON_MS without a broadcast of ours.
+    const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_ROSTER},
+                          {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
+                          {"ms", {{"v", 1}, {"op", ctx.op},
+                                  {"oh", ctx.op_hash}, {"run", ctx.run},
+                                  {"src", ctx.src}, {"role", ctx.role}}}};
+    if (send_msg) send_msg(wire);
 }
 
 
@@ -416,13 +481,12 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
 
     // P4A-05: an authenticated peer of this op - it joins the learned
     // recipient set (only role-bearing senders: a GCS manual fire has
-    // no role and a GCS never acks), and traffic from a party that
-    // still owes acks proves it is back (catch-up trigger until the
-    // roster lands)
+    // no role and a GCS never acks), and traffic after a silence from a
+    // party that still owes acks proves it is back (catch-up trigger
+    // until the roster lands)
+    heard(e.src, now_ms);
     if (!e.role.empty())
-        m_learned.note(e.src, e.oh, e.run);
-    if (m_delivery.isPendingFor(e.src))
-        m_delivery.partyBack(e.src, now_ms);
+        learnPeer(e.src, e.oh, e.run, now_ms, ctx);
 
     // TTL (CLOCK.md T1): age + elapsed monotonic > ttl. An expired copy
     // is still acked - it stops useless retries.
@@ -479,9 +543,47 @@ void CEventBus::onAck (const Json_de& ms, const std::string& sd,
     }
     m_delivery.ack(a.from, a.ids, now_ms);
     markDirty();                    // pending table rides the run file
-    // a party that answers is back - catch up whatever else it owes
-    if (m_delivery.isPendingFor(a.from))
-        m_delivery.partyBack(a.from, now_ms);
+    // an acking unit is a recipient of that run (its own sends may not
+    // have reached us yet); after a silence it is "back"
+    heard(a.from, now_ms);
+    learnPeer(a.from, ctx.op_hash, a.run, now_ms, ctx);
+}
+
+
+void CEventBus::onRoster (const Json_de& ms, const std::string& sd)
+{
+    const int64_t now_ms = now();
+    const EvBusContext ctx = context ? context() : m_ctx;
+    m_ctx = ctx;
+    if (!ctx.active) return;
+    if (!ms.is_object() || ms.value("v", 0) != 1)
+    {
+        drop("roster parse", {{"sd", sd}}, ctx);
+        return;
+    }
+    const auto str = [&ms] (const char* k)
+    {
+        return ms.contains(k) && ms[k].is_string()
+             ? ms[k].get<std::string>() : std::string();
+    };
+    const std::string src = str("src");
+    const std::string oh  = str("oh");
+    const std::string run = str("run");
+    if (src.empty() || run.empty())
+    {
+        drop("roster parse", {{"sd", sd}}, ctx);
+        return;
+    }
+    if (!sd.empty() && src != sd)
+    {
+        drop("roster sender mismatch", {{"src", src}, {"sd", sd}}, ctx);
+        return;
+    }
+    // another operation's beacon is normal fleet chatter - ignore it
+    // silently (no drop counter)
+    if (oh.empty() || oh != ctx.op_hash || src == ctx.src) return;
+    heard(src, now_ms);
+    learnPeer(src, oh, run, now_ms, ctx);
 }
 
 
@@ -555,4 +657,5 @@ void CEventBus::onTick ()
     // catch-up schedule ride the same heartbeat
     flushAcks(now_ms, ctx);
     sendRetries(now_ms);
+    sendBeacon(now_ms, ctx);
 }

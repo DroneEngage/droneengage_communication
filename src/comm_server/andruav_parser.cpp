@@ -332,6 +332,14 @@ void de::andruav_servers::CAndruavParser::parseCommand(
         msg_cmd, sender_party_id);
   } break;
 
+  case TYPE_AndruavMessage_DE_ROSTER: {
+    // P4A-05: the presence beacon {v,op,oh,run,src,role} - who is in the
+    // operation run (learned recipients) and who is back after a link
+    // loss; non-fleet packages drop it. P4A-07 adds the roster fields.
+    mission_supervisor::CSupervisor::getInstance().onFleetRoster(
+        msg_cmd, sender_party_id);
+  } break;
+
   case TYPE_AndruavMessage_Sync_EventFire: {
     // Events received from another units.
 

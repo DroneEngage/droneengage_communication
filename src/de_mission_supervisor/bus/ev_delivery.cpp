@@ -13,11 +13,15 @@ using namespace de::mission_supervisor::bus;
 
 // ------------------------------------------------------------- recipients
 
-void CEvLearnedRecipients::note (const std::string& src,
+bool CEvLearnedRecipients::note (const std::string& src,
                                  const std::string& oh,
                                  const std::string& run)
 {
+    auto it = m_peers.find(src);
+    if (it != m_peers.end() && it->second.oh == oh && it->second.run == run)
+        return false;
     m_peers[src] = {oh, run};
+    return true;
 }
 
 
@@ -43,6 +47,12 @@ int64_t CEvDelivery::retryGap (const int idx) const
 int64_t CEvDelivery::ageOf (const Tracked& t, const int64_t now_mono) const
 {
     return now_mono - t.created_mono;
+}
+
+
+bool CEvDelivery::expired (const Tracked& t, const int64_t now_mono) const
+{
+    return ageOf(t, now_mono) >= t.env.ttl_s * 1000;
 }
 
 
@@ -73,17 +83,62 @@ void CEvDelivery::report (Tracked& t, const bool delivered,
 }
 
 
+void CEvDelivery::reportDrained (Tracked& t, const int64_t now_mono)
+{
+    // not final: the event stays live until its TTL so a party learned
+    // later still joins it
+    EvDeliveryReport r;
+    r.id         = t.env.id;
+    r.name       = t.env.n;
+    r.delivered  = true;
+    r.latency_ms = now_mono - t.created_mono;
+    r.late       = t.delivered_reported;
+    if (!t.delivered_reported)
+    {
+        t.delivered_reported = true;
+        ++m_delivered;
+        m_latency_sum += r.latency_ms;
+    }
+    if (on_report) on_report(r);
+}
+
+
+void CEvDelivery::finish (Tracked& t, const int64_t now_mono)
+{
+    if (t.report_done) return;
+    if (!t.pending.empty())
+    {
+        report(t, false, "ttl", now_mono);
+        return;
+    }
+    t.report_done = true;
+    if (t.had_recipients) return;           // DELIVERED already reported
+    EvDeliveryReport r;
+    r.id            = t.env.id;
+    r.name          = t.env.n;
+    r.latency_ms    = now_mono - t.created_mono;
+    r.no_recipients = true;
+    if (on_report) on_report(r);
+}
+
+
 bool CEvDelivery::evictOne ()
 {
-    // delivered first, then reported-undelivered; a live event (pending,
-    // still inside its TTL reporting window) is never forgotten
+    // fully-acked first, then finished (TTL/reset reported) or still
+    // waiting for a first recipient; an event still owed by a party
+    // inside its TTL is never forgotten
     for (int pass = 0; pass < 2; ++pass)
-        for (const std::string& id : m_order)
+        for (auto oit = m_order.begin(); oit != m_order.end(); ++oit)
         {
-            auto it = m_by_id.find(id);
-            if (it == m_by_id.end() || !it->second.report_done) continue;
-            if (pass == 0 && !it->second.pending.empty()) continue;
+            auto it = m_by_id.find(*oit);
+            if (it == m_by_id.end()) continue;
+            const Tracked& t = it->second;
+            const bool evictable = pass == 0
+                ? (t.pending.empty() && t.had_recipients)
+                : (t.report_done || t.pending.empty());
+            if (!evictable) continue;
             m_by_id.erase(it);
+            m_order.erase(oit);
             return true;
         }
     return false;
@@ -94,6 +149,8 @@ void CEvDelivery::track (const SvEvEnvelope& e,
                          const std::set<std::string>& expected,
                          const int64_t now_mono)
 {
+    if (m_by_id.count(e.id)) return;            // already tracked
+
     while (m_by_id.size() >= EV_TRACK_MAX)
         if (!evictOne())
         {
@@ -104,17 +161,15 @@ void CEvDelivery::track (const SvEvEnvelope& e,
         }
 
     Tracked t;
-    t.env          = e;
-    t.created_mono = now_mono - e.age;   // age 0 is the publish instant
-    t.pending      = expected;
-    t.next_retry   = now_mono + retryGap(0);
-    t.retry_idx    = 1;
-    m_by_id[e.id]  = t;
+    t.env            = e;
+    t.created_mono   = now_mono - e.age;   // age 0 is the publish instant
+    t.pending        = expected;
+    t.had_recipients = !expected.empty();
+    t.next_retry     = now_mono + retryGap(0);
+    t.retry_idx      = 1;
+    t.last_send      = now_mono;
+    m_by_id[e.id]    = t;
     m_order.push_back(e.id);
-
-    Tracked& stored = m_by_id[e.id];
-    if (stored.pending.empty())
-        report(stored, true, "", now_mono);        // nobody to wait for
 }
 
 
@@ -127,10 +182,22 @@ void CEvDelivery::ack (const std::string& from,
         auto it = m_by_id.find(id);
         if (it == m_by_id.end()) continue;         // unknown/forgotten
         Tracked& t = it->second;
+        t.acked.insert(from);                      // a late join skips it
+        if (t.report_done) continue;               // final already
         if (t.pending.erase(from) == 0) continue;  // not awaited / dup ack
         if (t.pending.empty())
-            report(t, true, "", now_mono);
+            reportDrained(t, now_mono);
     }
+}
+
+
+bool CEvDelivery::catchupWanted (const Tracked& t, const std::string& party,
+                                 const int64_t now_mono) const
+{
+    return !t.report_done && t.pending.count(party) &&
+           !expired(t, now_mono) &&
+           // a copy that just left may have its ack still batched
+           now_mono - t.last_send >= EV_ACK_GRACE_MS;
 }
 
 
@@ -140,15 +207,15 @@ std::vector<EvSend> CEvDelivery::poll (const int64_t now_mono)
     for (const std::string& id : m_order)
     {
         auto it = m_by_id.find(id);
-        if (it == m_by_id.end()) continue;         // evicted
+        if (it == m_by_id.end()) continue;
         Tracked& t = it->second;
-        if (t.report_done || t.pending.empty()) continue;
-        if (ageOf(t, now_mono) >= t.env.ttl_s * 1000)
+        if (t.report_done) continue;
+        if (expired(t, now_mono))
         {
-            report(t, false, "ttl", now_mono);
+            finish(t, now_mono);
             continue;
         }
-        if (now_mono < t.next_retry) continue;
+        if (t.pending.empty() || now_mono < t.next_retry) continue;
         const int64_t age = ageOf(t, now_mono);
         for (const std::string& p : t.pending)
         {
@@ -156,8 +223,10 @@ std::vector<EvSend> CEvDelivery::poll (const int64_t now_mono)
             s.env = t.env;
             s.env.age = age;                       // CLOCK.md T1 refresh
             s.to  = p;
+            s.created_mono = t.created_mono;
             out.push_back(std::move(s));
         }
+        t.last_send  = now_mono;
         t.next_retry = now_mono + retryGap(t.retry_idx++);
     }
 
@@ -166,30 +235,25 @@ std::vector<EvSend> CEvDelivery::poll (const int64_t now_mono)
     {
         const std::string& party = kv.first;
         std::deque<std::string>& q = kv.second;
-        int64_t& last = m_catchup_last[party];
-        if (q.empty() || now_mono - last < EV_CATCHUP_MS) continue;
+        if (q.empty()) continue;
+        auto last_it = m_catchup_last.find(party);
+        if (last_it != m_catchup_last.end() &&
+            now_mono - last_it->second < EV_CATCHUP_MS) continue;
         while (!q.empty())
         {
             auto it = m_by_id.find(q.front());
-            if (it == m_by_id.end() || it->second.report_done ||
-                it->second.pending.count(party) == 0)
-            {
-                q.pop_front();                     // done for this party
-                continue;
-            }
-            Tracked& t = it->second;
-            if (ageOf(t, now_mono) >= t.env.ttl_s * 1000)
-            {
-                q.pop_front();                     // died while queued
-                continue;
-            }
+            q.pop_front();
+            if (it == m_by_id.end()) continue;     // forgotten
+            const Tracked& t = it->second;
+            // acked / expired / just sent - the regular schedule owns it
+            if (!catchupWanted(t, party, now_mono)) continue;
             EvSend s;
             s.env = t.env;
             s.env.age = ageOf(t, now_mono);
             s.to  = party;
+            s.created_mono = t.created_mono;
             out.push_back(std::move(s));
-            q.pop_front();
-            last = now_mono;
+            m_catchup_last[party] = now_mono;
             break;                                 // 5/s per party
         }
     }
@@ -205,12 +269,36 @@ void CEvDelivery::partyBack (const std::string& party,
     {
         auto it = m_by_id.find(id);
         if (it == m_by_id.end()) continue;
-        const Tracked& t = it->second;
-        if (t.report_done || t.pending.count(party) == 0) continue;
-        if (ageOf(t, now_mono) >= t.env.ttl_s * 1000) continue;
+        if (!catchupWanted(it->second, party, now_mono)) continue;
         if (std::find(q.begin(), q.end(), id) != q.end()) continue;
         q.push_back(id);
     }
+}
+
+
+size_t CEvDelivery::join (const std::string& party, const std::string& run,
+                          const int64_t now_mono)
+{
+    size_t n = 0;
+    for (const std::string& id : m_order)
+    {
+        auto it = m_by_id.find(id);
+        if (it == m_by_id.end()) continue;
+        Tracked& t = it->second;
+        if (t.report_done || t.env.run != run || t.env.src == party ||
+            t.acked.count(party) || t.pending.count(party) ||
+            expired(t, now_mono))
+            continue;
+        t.pending.insert(party);
+        t.had_recipients = true;
+        // the joiner may already have the broadcast copy with its ack on
+        // the way: the next retry (to every missing party) waits out the
+        // grace window, then goes out at once instead of at the backoff
+        // slot - a late joiner must not wait for the 10 s tail
+        t.next_retry = now_mono + EV_ACK_GRACE_MS;
+        ++n;
+    }
+    return n;
 }
 
 
@@ -258,9 +346,20 @@ Json_de CEvDelivery::stateJson (const int64_t now_mono) const
         if (t.report_done || t.pending.empty()) continue;  // nothing resumes
         ev.push_back({{"ms", t.env.toJson()},
                       {"pend", t.pending},
+                      {"acked", t.acked},
                       {"age", ageOf(t, now_mono)}});
     }
     return {{"mono", now_mono}, {"ev", ev}};
+}
+
+
+static std::set<std::string> svStrSet (const Json_de& j, const char* key)
+{
+    std::set<std::string> out;
+    if (!j.contains(key) || !j[key].is_array()) return out;
+    for (const Json_de& v : j[key])
+        if (v.is_string()) out.insert(v.get<std::string>());
+    return out;
 }
 
 
@@ -279,52 +378,44 @@ void CEvDelivery::restoreState (const Json_de& dlv, const int64_t now_mono,
         std::string why;
         if (!j.contains("ms") ||
             !evEnvelopeParse(j["ms"], e, why)) continue;
+        if (m_by_id.count(e.id)) continue;       // duplicate saved entry
         const int64_t saved_age = j.value("age", (int64_t) 0);
+        Tracked t;
+        t.env            = e;
+        t.pending        = svStrSet(j, "pend");
+        t.acked          = svStrSet(j, "acked");
+        t.had_recipients = !t.pending.empty();
+        if (t.pending.empty()) continue;         // nothing owed
         if (!same_boot)
         {
             // new boot: the elapsed time is unknown - never deliver an
             // event of unknown age
-            Tracked t;
-            t.env = e;
             t.created_mono = now_mono;
-            t.pending = j.contains("pend") && j["pend"].is_array()
-                      ? std::set<std::string>(j["pend"].begin(),
-                                              j["pend"].end())
-                      : std::set<std::string>{};
             report(t, false, "reboot", now_mono);
             continue;
         }
         const int64_t age_now = saved_age + (now_mono - saved_mono);
+        t.created_mono = now_mono - age_now;
         if (age_now >= e.ttl_s * 1000)
         {
-            Tracked t;
-            t.env = e;
-            t.created_mono = now_mono - age_now;
-            t.pending = j.contains("pend") && j["pend"].is_array()
-                      ? std::set<std::string>(j["pend"].begin(),
-                                              j["pend"].end())
-                      : std::set<std::string>{};
             report(t, false, "ttl", now_mono);
             continue;
         }
-        Tracked t;
-        t.env          = e;
-        t.created_mono = now_mono - age_now;
-        t.pending      = j.contains("pend") && j["pend"].is_array()
-                       ? std::set<std::string>(j["pend"].begin(),
-                                               j["pend"].end())
-                       : std::set<std::string>{};
         // restart-throttled resend: one event per second, 10 s tail after
-        t.next_retry   = now_mono + (++idx) * EV_RESTORE_DRIP_MS;
-        t.retry_idx    = (int) (sizeof(EV_RETRY_SCHEDULE_MS) /
-                                sizeof(EV_RETRY_SCHEDULE_MS[0]));
+        t.next_retry = now_mono + (++idx) * EV_RESTORE_DRIP_MS;
+        t.retry_idx  = (int) (sizeof(EV_RETRY_SCHEDULE_MS) /
+                              sizeof(EV_RETRY_SCHEDULE_MS[0]));
+        t.last_send  = now_mono;
+        bool full = false;
         while (m_by_id.size() >= EV_TRACK_MAX)
-            if (!evictOne()) { if (on_table_full) on_table_full(); break; }
-        auto res = m_by_id.emplace(e.id, t);
-        if (!res.second) continue;               // duplicate saved entry
+            if (!evictOne()) { full = true; break; }
+        if (full)
+        {
+            if (on_table_full) on_table_full();
+            continue;
+        }
+        m_by_id.emplace(e.id, t);
         m_order.push_back(e.id);
-        if (res.first->second.pending.empty())
-            report(res.first->second, true, "", now_mono);
     }
 }
 

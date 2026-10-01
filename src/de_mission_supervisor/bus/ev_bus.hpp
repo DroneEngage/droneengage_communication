@@ -38,6 +38,7 @@
 #include "ev_dedupe.hpp"
 #include "ev_delivery.hpp"
 #include "ev_envelope.hpp"
+#include "ev_routing.hpp"
 
 namespace de
 {
@@ -105,6 +106,12 @@ class CEventBus
         void onAck (const Json_de& ms, const std::string& sd,
                     const std::string& path = "srv");
 
+        /// P4A-05: a 1092 presence beacon {v,op,oh,run,src,role} off the
+        /// wire - a unit of this operation joins the learned recipients
+        /// of its run and counts as heard (catch-up trigger). P4A-07
+        /// grows the beacon into the full roster entry.
+        void onRoster (const Json_de& ms, const std::string& sd);
+
         /// P4A-05: a peer is reachable again (roster P4A-07; until then
         /// any inbound traffic from a pending party triggers it) -
         /// resend every unexpired event it has not acked, oldest first
@@ -115,7 +122,8 @@ class CEventBus
         void onStart ();
 
         /// heartbeat (~100ms): sweep due gap buffers, flush due ack
-        /// batches, run the retry/catch-up schedule.
+        /// batches, run the retry/catch-up schedule, send the 1092
+        /// presence beacon (every EV_BEACON_MS of broadcast silence).
         void onTick ();
 
         /// refresh cached context + idempotent seq persist
@@ -162,6 +170,10 @@ class CEventBus
         static constexpr int64_t DROP_LOG_MIN_MS = 1000; // <=1 line/s
                                                          // per reason
         static constexpr size_t  STATE_IDS_MAX = 256;    // ids persisted
+        /// P4A-05: 1092 presence beacon period - slow on purpose (DE
+        /// links are thin); a broadcast 1090 of ours resets the timer
+        /// since it announces us to every peer just the same
+        static constexpr int64_t EV_BEACON_MS  = 5000;
 
         /// the receive clock (now_mono override or real steady ms)
         int64_t now () const;
@@ -191,6 +203,16 @@ class CEventBus
         /// P4A-05: run the retry/catch-up schedule - one wire message
         /// per missing party per due event (tg = party)
         void sendRetries (const int64_t now_mono);
+        /// P4A-05: an authenticated peer of `run`: a new (peer, run)
+        /// joins the live events of that run (late joiner)
+        void learnPeer (const std::string& party, const std::string& oh,
+                        const std::string& run, const int64_t now_mono,
+                        const EvBusContext& ctx);
+        /// P4A-05: any authenticated traffic from `party`; heard again
+        /// after EV_BACK_SILENCE_MS while it owes acks -> catch-up
+        void heard (const std::string& party, const int64_t now_mono);
+        /// P4A-05: the 1092 presence beacon (EV_BEACON_MS)
+        void sendBeacon (const int64_t now_mono, const EvBusContext& ctx);
 
         CEvDedupe   m_dedupe;
         CEvDelivery m_delivery;
@@ -200,6 +222,10 @@ class CEventBus
         /// set is always in it (fallback), the PREPARE binding joins in
         /// P4A-09
         std::vector<IEvRecipients*> m_recipients;
+        /// P4A-05: last authenticated traffic per party (back detection)
+        std::map<std::string, int64_t> m_last_heard;
+        int64_t m_last_beacon = 0;
+        bool    m_beacon_sent = false;
 
         struct PreStart { SvEvEnvelope env; int64_t rx_mono; };
         std::deque<PreStart> m_pre_start;

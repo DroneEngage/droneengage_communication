@@ -34,6 +34,8 @@ GEO_PROJ_SOURCES = $(SRCDIR)/de_geo/de_geo_projector.cpp \
 PERM_SOURCES = $(SRCDIR)/comm_server/andruav_permission_map.cpp \
                $(SRCDIR)/comm_server/andruav_unit.cpp \
                $(SRCDIR)/de_common/helpers/helpers.cpp
+WM_CORE_SOURCES = $(SRCDIR)/de_mission_supervisor/world/wm_core.cpp \
+                  $(SRCDIR)/de_mission_supervisor/world/wm_model.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
@@ -43,6 +45,7 @@ EV_BUS_TEST_SOURCES = test_ev_bus.cpp
 EV_FLEET_TEST_SOURCES = test_ev_fleet.cpp
 GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
 PERM_TEST_SOURCES = test_permission_map.cpp
+WM_CORE_TEST_SOURCES = test_wm_core.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model.o sv_core.o
@@ -54,6 +57,7 @@ EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_delivery.o ev_ack.o ev_bus.o
 EV_FLEET_OBJECTS = ev_clock.o ev_roster.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
+WM_CORE_OBJECTS = wm_core.o wm_model.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
@@ -63,6 +67,7 @@ EV_BUS_TEST_OBJECTS = test_ev_bus.o
 EV_FLEET_TEST_OBJECTS = test_ev_fleet.o
 GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
 PERM_TEST_OBJECTS = test_permission_map.o
+WM_CORE_TEST_OBJECTS = test_wm_core.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -75,10 +80,11 @@ EV_BUS_TARGET = test_ev_bus
 EV_FLEET_TARGET = test_ev_fleet
 GEO_PROJ_TARGET = test_static_geo_projection
 PERM_TARGET = test_permission_map
+WM_CORE_TARGET = test_wm_core
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map run-wm-core clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -99,6 +105,8 @@ ev-fleet: $(EV_FLEET_TARGET)
 geo-projection: $(GEO_PROJ_TARGET)
 
 permission-map: $(PERM_TARGET)
+
+wm-core: $(WM_CORE_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -228,7 +236,21 @@ run-geo-projection: $(GEO_PROJ_TARGET)
 run-permission-map: $(PERM_TARGET)
 	./$(PERM_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map
+# P4A-08: the world model core (shared conformance vectors, -lcrypto
+# for the digest check)
+$(WM_CORE_TARGET): $(WM_CORE_OBJECTS) $(WM_CORE_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
+
+$(WM_CORE_OBJECTS): $(WM_CORE_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(WM_CORE_SOURCES)
+
+$(WM_CORE_TEST_OBJECTS): $(WM_CORE_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(WM_CORE_TEST_SOURCES)
+
+run-wm-core: $(WM_CORE_TARGET)
+	./$(WM_CORE_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -239,11 +261,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(EV_FLEET_TARGET)
 	./$(GEO_PROJ_TARGET)
 	./$(PERM_TARGET)
+	./$(WM_CORE_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -260,6 +283,7 @@ help:
 	@echo "  run-permission-map - Build and run the permission-map test (P4A-01)"
 	@echo "  run-ev-bus     - Build and run the fleet event bus test (P4A-04)"
 	@echo "  run-ev-fleet   - Build and run the fleet clock + roster test (P4A-07)"
+	@echo "  run-wm-core    - Build and run the world-model conformance test (P4A-08)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

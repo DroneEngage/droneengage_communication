@@ -1,0 +1,443 @@
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+#include "wm_core.hpp"
+
+using namespace de::mission_supervisor::world;
+
+// output rounding (README G3): positions 1e-7 deg, metres 0.01,
+// conf 1e-6. floor(x + .5) matches JS Math.round incl. negatives.
+static double wmRound (const double v, const double f)
+{
+    return std::floor(v * f + 0.5) / f;
+}
+
+static inline double deg2rad (const double d) { return d * M_PI / 180.0; }
+
+
+const char* de::mission_supervisor::world::wmStateName (WmState st)
+{
+    switch (st)
+    {
+        case WmState::Confirmed: return "confirmed";
+        case WmState::Dismissed: return "dismissed";
+        default:                 return "candidate";
+    }
+}
+
+bool de::mission_supervisor::world::wmStateParse (const std::string& s,
+                                                  WmState& out)
+{
+    if (s == "confirmed") { out = WmState::Confirmed; return true; }
+    if (s == "dismissed") { out = WmState::Dismissed; return true; }
+    if (s == "candidate") { out = WmState::Candidate; return true; }
+    return false;
+}
+
+
+double de::mission_supervisor::world::wmDistM (const double lat1, const double lng1,
+                                               const double lat2, const double lng2)
+{
+    const double mid_lat = deg2rad((lat1 + lat2) * 0.5);
+    const double dx = deg2rad(lng2 - lng1) * std::cos(mid_lat) * WM_EARTH_R_M;
+    const double dy = deg2rad(lat2 - lat1) * WM_EARTH_R_M;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+
+bool de::mission_supervisor::world::wmDetectionFromEvent (
+        const Json_de& p, const std::string& id, const std::string& src,
+        const double t, const std::string& cls, WmDetection& out)
+{
+    if (!p.is_object()) return false;
+    const auto& pos = p.contains("pos") ? p["pos"] : Json_de{};
+    if (!pos.is_array() || pos.size() < 2 ||
+        !pos[0].is_number() || !pos[1].is_number()) return false;
+    const double lat = pos[0].get<double>();
+    const double lng = pos[1].get<double>();
+    if (!std::isfinite(lat) || !std::isfinite(lng)) return false;
+
+    double unc = WM_DEFAULT_UNC_M;
+    if (p.contains("unc_m") && p["unc_m"].is_number() &&
+        p["unc_m"].get<double>() > 0)          unc = p["unc_m"].get<double>();
+    else if (p.contains("radius_m") && p["radius_m"].is_number() &&
+             p["radius_m"].get<double>() > 0)  unc = p["radius_m"].get<double>();
+
+    double conf = WM_DEFAULT_CONF;
+    if (p.contains("conf") && p["conf"].is_number())
+        conf = std::min(1.0, std::max(0.0, p["conf"].get<double>()));
+
+    out = WmDetection{};
+    out.id = id; out.cls = cls;
+    out.t = std::isfinite(t) ? t : 0.0;
+    out.lat = lat; out.lng = lng;
+    out.unc_m = unc; out.conf = conf; out.src = src;
+    return true;
+}
+
+
+// (t, id) ordering - the "earliest" member is a cluster's identity. A
+// t of 0 means the sender had no fleet time: it sorts after every real
+// time, so a detection from an unsynced unit never steals a target's id
+static double detT (const WmDetection& d)
+{
+    return d.t > 0 ? d.t : std::numeric_limits<double>::infinity();
+}
+
+bool de::mission_supervisor::world::wmDetLess (const WmDetection& a,
+                                               const WmDetection& b)
+{
+    const double ta = detT(a), tb = detT(b);
+    if (ta != tb) return ta < tb;
+    return a.id < b.id;
+}
+
+static bool detLess (const WmDetection& a, const WmDetection& b)
+{
+    return wmDetLess(a, b);
+}
+
+
+// union-find over one class's detections
+class WmUnion
+{
+public:
+    explicit WmUnion (size_t n) : m_parent(n)
+    {
+        for (size_t i = 0; i < n; ++i) m_parent[i] = i;
+    }
+    size_t find (size_t i)
+    {
+        size_t r = i;
+        while (m_parent[r] != r) r = m_parent[r];
+        while (m_parent[i] != r) { const size_t n = m_parent[i]; m_parent[i] = r; i = n; }
+        return r;
+    }
+    void join (size_t a, size_t b)
+    {
+        const size_t ra = find(a), rb = find(b);
+        if (ra != rb) m_parent[ra] = rb;
+    }
+private:
+    std::vector<size_t> m_parent;
+};
+
+
+static double wmReach (const WmDetection& a, const WmDetection& b,
+                       const WmConfig& cfg)
+{
+    return std::max(cfg.merge_min_m, a.unc_m + b.unc_m);
+}
+
+
+/*
+ * Link every pair of one class within reach - the same edge set as the
+ * all-pairs loop, found through a spatial grid.
+ *
+ * Pruning is conservative, so the components (and the table) are
+ * identical to the brute force:
+ *  - a pair (i, j) is searched from the member with the larger unc: its
+ *    reach max(m, unc_i + unc_j) <= R_i = max(m, 2 * unc_i);
+ *  - the grid projects with cos(lat_ref), lat_ref = the class's largest
+ *    |lat|, so projected east-west spans never exceed the wmDistM ones
+ *    (which use the pair's mid latitude) - a pair in reach is always in
+ *    the searched square;
+ *  - the final test is the exact wmDistM <= reach.
+ */
+static void linkClass (const std::vector<WmDetection>& dets,
+                       const WmConfig& cfg, WmUnion& u)
+{
+    const size_t n = dets.size();
+    if (n < 2) return;
+    double lat_ref = 0;
+    for (const auto& d : dets) lat_ref = std::max(lat_ref, std::fabs(d.lat));
+    const double cos_ref = std::cos(deg2rad(std::min(lat_ref, 89.9)));
+    const double cell = std::max(cfg.merge_min_m, 50.0);
+
+    std::vector<double> xs(n), ys(n);
+    std::vector<int64_t> cx(n), cy(n);
+    std::unordered_map<int64_t, std::vector<size_t>> grid;
+    const auto key = [] (const int64_t a, const int64_t b)
+    { return (a << 32) ^ (b & 0xffffffffLL); };
+    for (size_t i = 0; i < n; ++i)
+    {
+        xs[i] = deg2rad(dets[i].lng) * cos_ref * WM_EARTH_R_M;
+        ys[i] = deg2rad(dets[i].lat) * WM_EARTH_R_M;
+        cx[i] = (int64_t) std::floor(xs[i] / cell);
+        cy[i] = (int64_t) std::floor(ys[i] / cell);
+        grid[key(cx[i], cy[i])].push_back(i);
+    }
+
+    const auto test = [&] (const size_t i, const size_t j)
+    {
+        // each pair from its larger-unc side (ties: both sides look)
+        if (dets[j].unc_m > dets[i].unc_m) return;
+        if (u.find(i) == u.find(j)) return;
+        if (wmDistM(dets[i].lat, dets[i].lng, dets[j].lat, dets[j].lng) <=
+            wmReach(dets[i], dets[j], cfg))
+            u.join(i, j);
+    };
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double r = std::max(cfg.merge_min_m, 2.0 * dets[i].unc_m);
+        // floor + 1: a span of exactly r can straddle one extra boundary
+        const int64_t span = (int64_t) std::floor(r / cell) + 1;
+        const int64_t cells = (2 * span + 1) * (2 * span + 1);
+        if (cells > (int64_t) grid.size())
+        {
+            // a huge reach: walking the occupied cells is cheaper
+            for (const auto& kv : grid)
+                for (const size_t j : kv.second)
+                    if (j != i) test(i, j);
+            continue;
+        }
+        for (int64_t gx = cx[i] - span; gx <= cx[i] + span; ++gx)
+            for (int64_t gy = cy[i] - span; gy <= cy[i] + span; ++gy)
+            {
+                const auto it = grid.find(key(gx, gy));
+                if (it == grid.end()) continue;
+                for (const size_t j : it->second)
+                    if (j != i) test(i, j);
+            }
+    }
+}
+
+
+struct WmCluster
+{
+    std::string cls;
+    std::vector<WmDetection> members;   // sorted by (t, id)
+    double lat = 0, lng = 0;
+    double unc_m = 0, conf = 0;
+};
+
+// fuse one cluster: ENU around the id member, weights 1/unc^2
+static WmCluster fuseCluster (const std::string& cls,
+                              std::vector<WmDetection> members,
+                              const WmConfig& cfg)
+{
+    std::sort(members.begin(), members.end(), detLess);
+    const WmDetection& idDet = members.front();
+    const double lat0 = idDet.lat, lng0 = idDet.lng;
+    const double cos0 = std::cos(deg2rad(lat0));
+    double sw = 0, sx = 0, sy = 0, prod = 1;
+    for (const auto& d : members)
+    {
+        const double w = 1.0 / (d.unc_m * d.unc_m);
+        const double dx = deg2rad(d.lng - lng0) * cos0 * WM_EARTH_R_M;
+        const double dy = deg2rad(d.lat - lat0) * WM_EARTH_R_M;
+        sw += w; sx += w * dx; sy += w * dy;
+        prod *= (1.0 - d.conf);
+    }
+    const double fx = sx / sw, fy = sy / sw;
+    WmCluster c;
+    c.cls = cls;
+    c.members = std::move(members);
+    c.lat = wmRound(lat0 + (fy / WM_EARTH_R_M) * 180.0 / M_PI, 1e7);
+    c.lng = wmRound(lng0 + (fx / (WM_EARTH_R_M * cos0)) * 180.0 / M_PI, 1e7);
+    c.unc_m = wmRound(std::max(cfg.min_unc_m, std::sqrt(1.0 / sw)), 1e2);
+    c.conf  = wmRound(std::min(WM_CONF_MAX, 1.0 - prod), 1e6);
+    return c;
+}
+
+
+std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
+        const std::vector<WmDetection>& detections,
+        const std::vector<WmDecision>& decisions,
+        const WmConfig& cfg,
+        const std::map<std::string, WmDetection>* tombstones)
+{
+    // 1. per-class connected components of the merge graph
+    std::map<std::string, std::vector<WmDetection>> byClass;
+    for (const auto& d : detections) byClass[d.cls].push_back(d);
+
+    std::vector<WmCluster> clusters;
+    for (auto& [cls, dets] : byClass)
+    {
+        WmUnion u (dets.size());
+        linkClass(dets, cfg, u);
+        std::map<size_t, std::vector<WmDetection>> comp;
+        for (size_t i = 0; i < dets.size(); ++i) comp[u.find(i)].push_back(dets[i]);
+        for (auto& [root, members] : comp)
+            clusters.push_back(fuseCluster(cls, std::move(members), cfg));
+    }
+
+    // member id -> cluster index (decision anchoring)
+    std::unordered_map<std::string, size_t> clusterOf;
+    for (size_t ci = 0; ci < clusters.size(); ++ci)
+        for (const auto& m : clusters[ci].members) clusterOf[m.id] = ci;
+
+    // a capped-away tid_ref: the cluster its tombstone would join - the
+    // nearest member of its class in reach, ties by the cluster's tid
+    const auto anchorTombstone = [&] (const WmDetection& tomb) -> long
+    {
+        long best = -1;
+        double best_d = 0;
+        for (size_t ci = 0; ci < clusters.size(); ++ci)
+        {
+            const WmCluster& c = clusters[ci];
+            if (c.cls != tomb.cls) continue;
+            for (const auto& m : c.members)
+            {
+                const double dist = wmDistM(tomb.lat, tomb.lng, m.lat, m.lng);
+                if (dist > wmReach(tomb, m, cfg)) continue;
+                if (best < 0 || dist < best_d ||
+                    (dist == best_d &&
+                     c.members.front().id < clusters[best].members.front().id))
+                {
+                    best = (long) ci;
+                    best_d = dist;
+                }
+            }
+        }
+        return best;
+    };
+
+    // 2. decisions attach to the cluster holding tid_ref as a member;
+    //    the latest (t, tid_ref, by) wins
+    std::vector<WmDecision> sortedDec = decisions;
+    std::stable_sort(sortedDec.begin(), sortedDec.end(),
+        [] (const WmDecision& a, const WmDecision& b)
+        {
+            if (a.t != b.t) return a.t < b.t;
+            if (a.tid_ref != b.tid_ref) return a.tid_ref < b.tid_ref;
+            if (a.by != b.by) return a.by < b.by;
+            // st in the key: two same-(t,ref,by) decisions resolve the
+            // same way on every node regardless of their arrival order
+            return wmStateName(a.st) < std::string(wmStateName(b.st));
+        });
+    std::map<size_t, WmDecision> decisionOf;
+    for (const auto& dec : sortedDec)
+    {
+        long ci = -1;
+        const auto it = clusterOf.find(dec.tid_ref);
+        if (it != clusterOf.end()) ci = (long) it->second;
+        else if (tombstones)
+        {
+            const auto tb = tombstones->find(dec.tid_ref);
+            if (tb != tombstones->end()) ci = anchorTombstone(tb->second);
+        }
+        if (ci >= 0) decisionOf[(size_t) ci] = dec;      // sorted -> last wins
+    }
+
+    // 3. the table, sorted by tid
+    std::vector<WmTarget> out;
+    out.reserve(clusters.size());
+    for (size_t ci = 0; ci < clusters.size(); ++ci)
+    {
+        const WmCluster& c = clusters[ci];
+        WmTarget t;
+        t.tid = c.members.front().id;
+        t.cls = c.cls;
+        t.lat = c.lat; t.lng = c.lng;
+        t.unc_m = c.unc_m; t.conf = c.conf;
+        const auto decIt = decisionOf.find(ci);
+        if (decIt != decisionOf.end()) t.st = decIt->second.st;
+        t.members.reserve(c.members.size());
+        std::set<std::string> srcs;
+        for (const auto& m : c.members) { t.members.push_back(m.id); srcs.insert(m.src); }
+        t.srcs.assign(srcs.begin(), srcs.end());
+        out.push_back(std::move(t));
+    }
+    std::sort(out.begin(), out.end(),
+              [] (const WmTarget& a, const WmTarget& b) { return a.tid < b.tid; });
+    return out;
+}
+
+
+WmDiff de::mission_supervisor::world::wmDiff (
+        const std::vector<WmTarget>& prev,
+        const std::vector<WmTarget>& next)
+{
+    std::map<std::string, const WmTarget*> prevByTid;
+    std::unordered_map<std::string, const WmTarget*> prevOfMember;
+    for (const auto& t : prev)
+    {
+        prevByTid[t.tid] = &t;
+        for (const auto& m : t.members) prevOfMember[m] = &t;
+    }
+    std::set<std::string> nextTids;
+    for (const auto& t : next) nextTids.insert(t.tid);
+
+    WmDiff diff;
+    for (const auto& t : next)
+    {
+        // the previous clusters this one continues = those sharing a member
+        std::set<std::string> overlap;
+        for (const auto& m : t.members)
+        {
+            const auto it = prevOfMember.find(m);
+            if (it != prevOfMember.end()) overlap.insert(it->second->tid);
+        }
+        if (overlap.empty()) { diff.added.push_back(t); continue; }
+
+        // the reference: the same tid if it survived, else the largest
+        // continued cluster (ties: smallest tid)
+        const WmTarget* p = nullptr;
+        const auto same = prevByTid.find(t.tid);
+        if (same != prevByTid.end() && overlap.count(t.tid)) p = same->second;
+        else
+            for (const std::string& tid : overlap)
+            {
+                const WmTarget* c = prevByTid[tid];
+                if (!p || c->members.size() > p->members.size()) p = c;
+            }
+
+        std::vector<std::string> prevTids;
+        for (const std::string& tid : overlap)
+            if (tid != t.tid) prevTids.push_back(tid);
+
+        const bool moved = wmDistM(p->lat, p->lng, t.lat, t.lng) >
+                           t.unc_m * WM_UPDATE_FACTOR;
+        const bool membersChanged = p->members != t.members;
+        if (moved || membersChanged || !prevTids.empty())
+            diff.updated.push_back(t);
+        if (!prevTids.empty()) diff.prev_tids[t.tid] = prevTids;
+        if (p->st != t.st)
+            diff.stateChanged.push_back({t, p->st, t.st});
+    }
+    for (const auto& t : prev)
+        if (!nextTids.count(t.tid))
+            diff.removed.push_back(t.tid);
+    return diff;
+}
+
+
+std::string de::mission_supervisor::world::wmDigestInput (
+        const std::vector<WmTarget>& targets)
+{
+    std::vector<std::string> lines;
+    lines.reserve(targets.size());
+    for (const auto& t : targets)
+        lines.push_back(t.tid + ":" + wmStateName(t.st) + ":" +
+                        std::to_string(t.members.size()));
+    std::sort(lines.begin(), lines.end());
+    std::string out;
+    for (const auto& l : lines) { if (!out.empty()) out += ';'; out += l; }
+    return out;
+}
+
+
+std::vector<std::string> de::mission_supervisor::world::wmCapDropIds (
+        const std::vector<WmDetection>& detections,
+        const size_t max)
+{
+    if (detections.size() <= max) return {};
+    const size_t excess = detections.size() - max;
+    std::vector<const WmDetection*> byAge;
+    byAge.reserve(detections.size());
+    for (const auto& d : detections) byAge.push_back(&d);
+    // only the `excess` oldest are needed
+    std::partial_sort(byAge.begin(), byAge.begin() + excess, byAge.end(),
+                      [] (const WmDetection* a, const WmDetection* b)
+                      { return detLess(*a, *b); });
+    std::vector<std::string> drop;
+    drop.reserve(excess);
+    for (size_t i = 0; i < excess; ++i) drop.push_back(byAge[i]->id);
+    return drop;
+}

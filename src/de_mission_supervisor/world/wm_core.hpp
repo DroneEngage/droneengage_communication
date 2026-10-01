@@ -1,0 +1,171 @@
+#ifndef WM_CORE_H_
+#define WM_CORE_H_
+
+/**
+ * @file wm_core.hpp
+ * @brief P4A-08 — world model core: targets from detections (pure,
+ * deterministic).
+ *
+ * Every vehicle (and the GCS) builds the same target table from the same
+ * sets: D = detection events (a fleet event whose declaration carries
+ * "target": "<class>", payload pos + optional unc_m/radius_m/conf) and
+ * O = operator decisions (1093 DE_WORLD ops). A target is a cluster of
+ * detections of one class; its id, fused position, uncertainty and
+ * confidence are a pure, order-independent function of those sets — so
+ * every copy converges without replicating the table itself.
+ *
+ * TS twin: droneengage_webclient_react src/js/core/mission/worldModel.ts
+ * Both are pinned by the shared conformance vectors
+ *   src/js/core/mission/__fixtures__/wm_vectors.json
+ * (synced here to src/test/fixtures/ by sync_fixtures.sh).
+ *
+ * Pure helpers - no sockets, no globals, no supervisor types.
+ */
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "../../de_common/helpers/json_nlohmann.hpp"
+using Json_de = nlohmann::json;
+
+namespace de
+{
+namespace mission_supervisor
+{
+namespace world
+{
+
+/// Earth radius for the local ENU projection (WGS84 equatorial).
+constexpr double WM_EARTH_R_M = 6378137.0;
+/// defaults / floors (config keys wm_merge_min_m / wm_min_unc_m)
+constexpr double WM_MERGE_MIN_M = 25.0;
+constexpr double WM_MIN_UNC_M = 3.0;
+/// detection cap per run. Clustering runs on a spatial grid (near
+/// linear), so the spec's 2000 is raised; past the cap the OLDEST by
+/// (t, id) go - a total order, so every node keeps the same set whatever
+/// the arrival order (the spec's "dismissed first" depends on each
+/// node's current table and would split the fleet - owner decision
+/// 2026-10-01)
+constexpr size_t WM_MAX_DETECTIONS = 20000;
+/// dropped ids kept as tombstones (resend rejection + decision anchors)
+constexpr size_t WM_MAX_TOMBSTONES = 50000;
+constexpr double WM_CONF_MAX = 0.999;
+/// target_update fires when the fused position moved > unc_m * this
+constexpr double WM_UPDATE_FACTOR = 0.5;
+/// detection defaults (review A12: unc_m, else radius_m, else 50)
+constexpr double WM_DEFAULT_UNC_M = 50.0;
+constexpr double WM_DEFAULT_CONF = 0.5;
+
+enum class WmState { Candidate, Confirmed, Dismissed };
+
+const char* wmStateName (WmState st);          // "candidate"|"confirmed"|"dismissed"
+bool        wmStateParse (const std::string& s, WmState& out);
+
+/// one detection = one accepted target-declared fleet event
+struct WmDetection
+{
+    std::string id;         // envelope id - the dedupe key; the target id
+                            // is one of these
+    std::string cls;        // target class from the declaration
+    double      t = 0;      // event fleet ms - data only, never expiry;
+                            // 0 (sender had no fleet time) orders LAST so
+                            // an unsynced unit never takes over a tid
+    double      lat = 0;    // degrees
+    double      lng = 0;
+    double      unc_m = WM_DEFAULT_UNC_M;
+    double      conf = WM_DEFAULT_CONF;
+    std::string src;        // envelope src (detecting unit's party id)
+};
+
+/// one operator decision (1093 op "state"; 'candidate' un-confirms)
+struct WmDecision
+{
+    std::string tid_ref;    // target id OR a member detection id
+    WmState     st = WmState::Candidate;
+    double      t = 0;      // decision fleet ms; the latest t wins
+    std::string by;         // the GCS party that sent it
+};
+
+/// one fused cluster in the world-model table
+struct WmTarget
+{
+    std::string tid;        // the earliest member's (t, id)
+    std::string cls;
+    double      lat = 0;    // fused position (inverse-variance weighted)
+    double      lng = 0;
+    double      unc_m = 0;  // >= WM_MIN_UNC_M
+    double      conf = 0;   // <= WM_CONF_MAX
+    WmState     st = WmState::Candidate;
+    std::vector<std::string> members;   // detection ids sorted by (t, id)
+    std::vector<std::string> srcs;      // distinct member sources, sorted
+};
+
+struct WmConfig
+{
+    double merge_min_m = WM_MERGE_MIN_M;
+    double min_unc_m   = WM_MIN_UNC_M;
+};
+
+/// the diff two consecutive tables produce (P4A-08 outputs)
+/// Clusters are matched old -> new by shared MEMBERS, not by tid: a
+/// late detection with an earlier (t, id) re-keys a target and a merge
+/// absorbs one - both are updates of an existing target (prev_tids names
+/// the old ids), never a second sys.target_new.
+struct WmDiff
+{
+    struct StateChange { WmTarget target; WmState from; WmState to; };
+    std::vector<WmTarget>    added;         // -> sys.target_new
+    std::vector<WmTarget>    updated;       // -> sys.target_update
+    std::vector<StateChange> stateChanged;  // -> sys.target_state
+    std::vector<std::string> removed;       // tids gone from the table
+                                            // (merged / re-keyed / capped)
+    /// updated tid -> the previous tids it continues (re-key or merge);
+    /// absent when the tid is unchanged
+    std::map<std::string, std::vector<std::string>> prev_tids;
+};
+
+/// equirectangular distance, metres - symmetric, identical op order to
+/// the TS twin
+double wmDistM (double lat1, double lng1, double lat2, double lng2);
+
+/// build a detection from a delivered envelope's payload + declaration
+/// class; false when the payload is not a usable detection
+bool wmDetectionFromEvent (const Json_de& p, const std::string& id,
+                           const std::string& src, double t,
+                           const std::string& cls, WmDetection& out);
+
+/// cluster + fuse + apply decisions; the table is sorted by tid.
+/// `tombstones` (capped-away detections by id): a decision whose tid_ref
+/// is no longer a member attaches to the cluster its tombstone would
+/// join (nearest member in reach, ties by tid) - a decision outlives the
+/// detection it named.
+std::vector<WmTarget> wmCompute (const std::vector<WmDetection>& detections,
+                                 const std::vector<WmDecision>& decisions,
+                                 const WmConfig& cfg = WmConfig{},
+                                 const std::map<std::string, WmDetection>*
+                                     tombstones = nullptr);
+
+/// diff two tables (old -> new); see WmDiff for the event mapping
+WmDiff wmDiff (const std::vector<WmTarget>& prev,
+               const std::vector<WmTarget>& next);
+
+/// the roster "wm" digest input: sorted tid:state:member_count lines
+/// joined by ';' - both sides hash this exact string (SHA-256, first
+/// 16 hex chars)
+std::string wmDigestInput (const std::vector<WmTarget>& targets);
+
+/// the detection-cap policy: beyond max, drop the oldest by (t, id) (t 0
+/// last). A function of the set alone, so the kept set is the same on
+/// every node; returns the ids to drop
+std::vector<std::string> wmCapDropIds (const std::vector<WmDetection>& detections,
+                                       size_t max);
+
+/// the (t, id) order: t 0 (no fleet time) sorts after every real time
+bool wmDetLess (const WmDetection& a, const WmDetection& b);
+
+}
+}
+}
+#endif

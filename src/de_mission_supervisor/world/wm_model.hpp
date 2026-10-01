@@ -1,0 +1,94 @@
+#ifndef WM_MODEL_H_
+#define WM_MODEL_H_
+
+/**
+ * @file wm_model.hpp
+ * @brief P4A-08 — the supervisor's world-model store: the detection and
+ * decision sets for the live run plus the diff bookkeeping.
+ *
+ * wm_core stays pure; this class owns the mutable state: dedupe by
+ * envelope id / decision tuple, the 2000-detection cap, the previous
+ * table (for wmDiff), the per-target sys.target_update rate limit and
+ * the run-file (de_run.json "wm") serialization.
+ *
+ * The supervisor holds the lock; this class is not thread-safe itself.
+ */
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../../de_common/helpers/json_nlohmann.hpp"
+#include "wm_core.hpp"
+using Json_de = nlohmann::json;
+
+namespace de
+{
+namespace mission_supervisor
+{
+namespace world
+{
+
+class CWorldModel
+{
+public:
+    void reset ();
+
+    void configure (const WmConfig& cfg) { m_cfg = cfg; }
+    const WmConfig& config () const { return m_cfg; }
+
+    /// store a detection (dedupe key: envelope id); false = duplicate
+    /// or a capped-away id (its tombstone rejects a late resend)
+    bool noteDetection (const WmDetection& d);
+    /// store a decision (dedupe key: tid_ref|st|t|by); false = duplicate
+    bool noteDecision (const WmDecision& d);
+
+    /// recompute the table against the stored sets; enforces the
+    /// detection cap first - oldest (t, id) out, kept as tombstones
+    /// (dropped ids land in *dropped_ids so the caller can journal
+    /// WM_CAP). The diff is against the previous table, which is then
+    /// replaced.
+    WmDiff recompute (std::vector<std::string>* dropped_ids = nullptr);
+
+    const std::vector<WmTarget>& targets () const { return m_targets; }
+    size_t detectionCount () const { return m_detections.size(); }
+    size_t tombstoneCount () const { return m_tombstones.size(); }
+    /// test hook: the cap in force (default WM_MAX_DETECTIONS)
+    void setCap (const size_t max) { m_cap = max; }
+
+    /// roster "wm" digest input (hash with svSha256Hex, first 16 hex)
+    std::string digestInput () const { return wmDigestInput(m_targets); }
+
+    /// sys.target_update rate limit: true (and stamped) at most once
+    /// per second per tid
+    bool updateEmitDue (const std::string& tid, const int64_t now_mono);
+
+    /// run-file state: {"v":1,"d":[{id,cls,t,pos,u,c,s}],"o":[{r,st,t,b}],
+    /// "x":[tombstones, same shape as "d"]}
+    Json_de toJson () const;
+    /// restore detections/decisions; recomputes the table so a reboot
+    /// converges to the same digest without event replays
+    void restoreJson (const Json_de& j);
+
+private:
+    WmConfig m_cfg;
+    std::map<std::string, WmDetection> m_detections;    // by envelope id
+    /// capped-away detections: reject resends, anchor decisions
+    std::map<std::string, WmDetection> m_tombstones;
+    std::deque<std::string>            m_tomb_order;    // bound (FIFO)
+    size_t                             m_cap = WM_MAX_DETECTIONS;
+    std::vector<WmDecision>          m_decisions;
+    std::set<std::string>            m_decision_keys;   // tuple dedupe
+    std::vector<WmTarget>            m_targets;
+    std::map<std::string, int64_t>   m_update_emit_ms;  // tid -> last emit
+
+    void addTombstone (const WmDetection& d);
+};
+
+}
+}
+}
+#endif

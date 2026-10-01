@@ -340,6 +340,14 @@ void de::andruav_servers::CAndruavParser::parseCommand(
         msg_cmd, sender_party_id);
   } break;
 
+  case TYPE_AndruavMessage_DE_WORLD: {
+    // P4A-08: operator decisions {v,run,ops:[{o:"state",tid,st,t,by}]} -
+    // the permission gate (GCS + WP_CONTROL) ran upstream; the
+    // supervisor feeds the world model and recomputes the target table
+    mission_supervisor::CSupervisor::getInstance().onWorldDecision(
+        msg_cmd, sender_party_id);
+  } break;
+
   case TYPE_AndruavMessage_Sync_EventFire: {
     // Events received from another units.
 

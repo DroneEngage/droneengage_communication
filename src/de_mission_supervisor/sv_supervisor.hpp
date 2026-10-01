@@ -42,6 +42,7 @@
 #include "bus/ev_clock.hpp"
 #include "bus/ev_roster.hpp"
 #include "bus/ev_routing.hpp"
+#include "world/wm_model.hpp"
 
 namespace de
 {
@@ -102,6 +103,10 @@ class CSupervisor
         /// learned recipients and, P4A-07, the roster table (peer
         /// stale/lost/back, sys.peer_* events)
         void onFleetRoster (const Json_de& ms, const std::string& sd);
+        /// P4A-08: a 1093 DE_WORLD operator-decision batch
+        /// {v,run,ops:[{o:"state",tid,st,t,by}]} - the permission gate
+        /// (WP_CONTROL, GCS only) already ran in the parser
+        void onWorldDecision (const Json_de& ms, const std::string& sd);
         /// P4A-07 / CLOCK.md T2: the 9007 connected message's server ts
         /// (ms) - coarse fleet sync + the immediate 3-ping burst
         void onServerTimePush (const int64_t ts_ms);
@@ -214,6 +219,19 @@ class CSupervisor
         /// build + queue this unit's 1092 roster entry
         void rosterSendLocked (const int64_t now,
                                const bus::EvBusContext& ctx);
+        // -------- P4A-08: world model (lock held by callers)
+        /// a delivered envelope whose declaration carries "target" is a
+        /// detection: store + recompute + emit the diff events
+        void wmIngestLocked (const bus::SvEvEnvelope& e,
+                             const int64_t now,
+                             std::vector<SvCommand>& cmds);
+        /// recompute the target table, journal the diff lines
+        /// (WM_CAP/WM_NEW/WM_UPDATE/WM_STATE) and queue sys.target_*
+        void wmRecomputeLocked (const int64_t now,
+                                std::vector<SvCommand>& cmds);
+        /// WM_DIVERGE bookkeeping: a peer roster "wm" differing for
+        /// more than 10 s journals once per episode
+        void wmDivergenceLocked (const int64_t now);
         /// CLOCK journal line on tq change / every 60 s while running
         void clockTickLocked (const int64_t now);
         /// journal the CLOCK line (helper for the two call sites)
@@ -290,6 +308,13 @@ class CSupervisor
         // the roster table (peer states + IEvRecipients for the bus)
         bus::CEvClock    m_clock;
         bus::CEvRoster   m_roster;
+        // P4A-08: the world model - detections + operator decisions of
+        // the live run; its digest rides the roster "wm" field
+        world::CWorldModel m_wm;
+        // WM_DIVERGE: peer -> first-differing ms; journaled once per
+        // episode, cleared on match
+        std::map<std::string, int64_t> m_wm_diverge_since;
+        std::set<std::string>          m_wm_diverged;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
         // P4A-05: the bus sender thread - every bus wire message (1090
         // events, 1091 acks) queues here instead of writing on the

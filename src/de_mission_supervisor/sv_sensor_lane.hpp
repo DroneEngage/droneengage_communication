@@ -66,6 +66,9 @@ struct SvSensorSlot
     int64_t         deadline_ms = -1;           // do/gate/branch timeout
     int64_t         step_entered_ms = -1;       // edge window for the step
     Json_de         trigger_payload;            // payload of the pass trigger
+    // P4A-04: the triggering event's envelope meta (src/role/t/tgt) -
+    // kept for P4A-10/P4B-04 world-model consumers
+    SvEventMeta     trigger_meta;
     // payloads released by gate/branch steps this pass, keyed by step id
     std::map<std::string, Json_de> released;
     std::string     pending_action_id;          // in-flight do action id
@@ -99,18 +102,21 @@ class CSensorLane
 
         /// an event edge: releases waiting gates/branches (nav lane
         /// ordering - triggers first, then the waiting steps) and
-        /// activates event-triggered sensor missions.
+        /// activates event-triggered sensor missions. `meta` is the
+        /// P4A-04 envelope meta (kept on the slot for world-model use).
         std::vector<SvCommand> onEvent (const std::string& name,
                                         const Json_de& payload,
                                         const std::string& src,
-                                        const int64_t now_ms);
+                                        const int64_t now_ms,
+                                        const SvEventMeta& meta = SvEventMeta());
 
         /// a trigger match, a branch target, or an operator activation of
         /// a sensor mission. Full slots / claim conflicts refuse.
         std::vector<SvCommand> onActivate (const SvMission& mission,
                                            const std::string& trigger_event,
                                            const Json_de& trigger_payload,
-                                           const int64_t now_ms);
+                                           const int64_t now_ms,
+                                           const SvEventMeta& meta = SvEventMeta());
 
         /// a capability-invoke result (6544 or the timeout path) for a
         /// pending do step.
@@ -164,6 +170,7 @@ class CSensorLane
                                    const std::string& trigger_event,
                                    const Json_de& trigger_payload,
                                    const int64_t now_ms,
+                                   const SvEventMeta& meta,
                                    std::vector<SvCommand>& cmds);
         /// a step deadline expired: do -> on_error, gate -> on_timeout,
         /// branch -> else/standby. Returns true when the slot was freed.

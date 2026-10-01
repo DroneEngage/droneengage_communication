@@ -60,6 +60,7 @@ std::string optString (const Json_de& j, const char* key, const std::string& dfl
 
 SvPackage::SvPackage (const SvPackage& o)
     : hash(o.hash), op(o.op), role(o.role), vehicle_type(o.vehicle_type),
+      op_hash(o.op_hash), has_fleet(o.has_fleet), fleet(o.fleet),
       required_caps(o.required_caps), fc_items(o.fc_items),
       missions(o.missions), rows(o.rows), events(o.events),
       handlers(o.handlers)
@@ -71,6 +72,7 @@ SvPackage& SvPackage::operator= (const SvPackage& o)
 {
     if (this == &o) return *this;
     hash = o.hash; op = o.op; role = o.role; vehicle_type = o.vehicle_type;
+    op_hash = o.op_hash; has_fleet = o.has_fleet; fleet = o.fleet;
     required_caps = o.required_caps; fc_items = o.fc_items;
     missions = o.missions; rows = o.rows; events = o.events;
     handlers = o.handlers;
@@ -397,15 +399,29 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
 
     const std::string schema = reqString(j, "$", "schema");
     // SU-02: 2.1 is the 2.0 format plus sensor missions
-    if (schema != "de.package/2" && schema != "de.package/2.1")
-        fail("$.schema", "expected 'de.package/2' or 'de.package/2.1', got '" +
-             schema + "'");
+    // P4A-01/04: 2.2 is 2.1 plus fleet metadata (op_hash + fleet{roles,
+    // phases, event_ttl}) - the 1090 event envelope activates on it
+    if (schema != "de.package/2" && schema != "de.package/2.1" &&
+        schema != "de.package/2.2")
+        fail("$.schema", "expected 'de.package/2', 'de.package/2.1' or "
+             "'de.package/2.2', got '" + schema + "'");
 
     SvPackage pkg;
     pkg.op   = reqString(j, "$", "op");
     pkg.role = reqString(j, "$", "role");
     if (j.contains("hash") && j["hash"].is_string())
         pkg.hash = j["hash"].get<std::string>();
+
+    // P4A-01: 2.2 fleet metadata. op_hash is required on a fleet package
+    // (the 1090 envelope's "oh" must match it); the fleet object holds
+    // roles/phases/event_ttl verbatim.
+    if (schema == "de.package/2.2")
+    {
+        pkg.has_fleet = true;
+        pkg.op_hash = reqString(j, "$", "op_hash");
+        pkg.fleet = (j.contains("fleet") && j["fleet"].is_object())
+                  ? j["fleet"] : Json_de::object();
+    }
 
     if (!j.contains("vehicle") || !j["vehicle"].is_object())
         fail("$.vehicle", "missing object 'vehicle'");

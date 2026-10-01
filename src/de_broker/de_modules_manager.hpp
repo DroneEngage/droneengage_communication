@@ -310,9 +310,14 @@ namespace comm
              * @brief shared Sync_EventFire handling used by both
              * parseIntermoduleMessage variants and fireUnitEvent():
              * dedupe/scope via acceptExternalEvent, then v2 supervisor or
-             * the v1 fireWaitingCommands path.
+             * the v1 fireWaitingCommands path. Returns true when the
+             * P4A-04 fleet bus republished the event as a 1090 envelope -
+             * the caller must not broadcast the legacy message too.
+             * allow_fleet=false (an intermodule-only message) keeps the
+             * event on this unit.
              */
-            void dispatchDroneEvent (const Json& cmd, const std::string& sender);
+            bool dispatchDroneEvent (const Json& cmd, const std::string& sender,
+                                     const bool allow_fleet = true);
 
         private:
 

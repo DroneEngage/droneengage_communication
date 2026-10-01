@@ -1288,11 +1288,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             {
                 sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
-            dispatchDroneEvent(cmd, sender);
-            
-            if (!intermodule_msg)
+            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg);
+
+            if (!intermodule_msg && !fleet_republished)
             {
-                // broadcast to other units on the system.
+                // broadcast to other units on the system. Skipped when
+                // the P4A-04 bus republished the event as a 1090
+                // envelope - fleet peers must see it exactly once.
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
             }
         }
@@ -1687,11 +1689,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             {
                 sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
-            dispatchDroneEvent(cmd, sender);
-            
-            if (!intermodule_msg)
+            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg);
+
+            if (!intermodule_msg && !fleet_republished)
             {
-                // broadcast to other units on the system.
+                // broadcast to other units on the system. Skipped when
+                // the P4A-04 bus republished the event as a 1090
+                // envelope - fleet peers must see it exactly once.
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
             }
         }
@@ -2539,14 +2543,15 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
  * and locally-generated unit events (TASK-SU-04). sender is the
  * envelope's sender for bus traffic and "de_comm" for local ones.
  */
-void de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender)
+bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender,
+                                                        const bool allow_fleet)
 {
-    if (!validateField(cmd, "d", Json_de::value_t::string)) return;
+    if (!validateField(cmd, "d", Json_de::value_t::string)) return false;
 
     // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
     if (!mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
     {
-        return;
+        return false;
     }
 
     // string droneengage event format.
@@ -2562,7 +2567,13 @@ void de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
             (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
           : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
                                                           : Json_de::object();
-        mission_supervisor::CSupervisor::getInstance().onExternalEvent(d, payload, sender);
+        // P4A-04: module-bus events take the republish path - a
+        // package-declared event on a fleet package goes back out as a
+        // 1090 envelope sourced to this unit; anything else stays local.
+        // true = the fleet bus owns the inter-unit leg (suppress the
+        // caller's Sync_EventFire broadcast or peers deliver twice)
+        return mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
+                                                                           allow_fleet);
     }
     else
     {
@@ -2586,6 +2597,7 @@ void de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
             mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
         }
     }
+    return false;
 }
 
 

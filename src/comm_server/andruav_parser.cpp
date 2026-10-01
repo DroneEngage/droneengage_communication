@@ -316,10 +316,22 @@ void de::andruav_servers::CAndruavParser::parseCommand(
     }
   } break;
 
+  case TYPE_AndruavMessage_DE_EVENT: {
+    // P4A-04: a fleet event envelope (de.package/2.2). The supervisor's
+    // bus validates v/oh/run/sd/ttl, dedupes, orders per source and
+    // delivers through the shared event path; non-fleet packages drop it.
+    mission_supervisor::CSupervisor::getInstance().onFleetEvent(
+        msg_cmd, sender_party_id);
+  } break;
+
   case TYPE_AndruavMessage_Sync_EventFire: {
     // Events received from another units.
 
     const Json_de cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
+
+    // P4A-04: the legacy twin of a 1090 envelope ("eid") is skipped on a
+    // fleet package - the envelope itself delivers the event once.
+    if (mission_supervisor::CSupervisor::getInstance().isFleetTwin(cmd)) break;
 
     if (validateField(cmd, "d", Json_de::value_t::string)) {
       // string droneengage event format.

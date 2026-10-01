@@ -38,6 +38,8 @@
 #include "sv_sensor_lane.hpp"
 #include "sv_action_bridge.hpp"
 #include "sv_action_dispatch.hpp"
+#include "bus/ev_bus.hpp"
+#include "bus/ev_routing.hpp"
 
 namespace de
 {
@@ -87,6 +89,25 @@ class CSupervisor
         /// Sync_EventFire while v2 active (name already mapped to latch form)
         void onExternalEvent (const std::string& d, const Json_de& payload,
                               const std::string& src);
+        /// P4A-04: a 1090 DE_EVENT off the comm server. ms is the wire
+        /// "ms" envelope, sd the server-stamped sender party id - the
+        /// bus validates/hash/run/sd/ttl/dedupe/order, then delivers.
+        void onFleetEvent (const Json_de& ms, const std::string& sd);
+        /// P4A-04: a module-bus Sync_EventFire (local modules + the
+        /// in-process unit events). Feeds the lanes; a package-declared
+        /// event on a fleet package is republished as a 1090 envelope
+        /// with this unit as the source. Returns true when the fleet
+        /// bus took over the inter-unit leg (the caller must NOT also
+        /// broadcast the legacy message or peers would see it twice).
+        /// allow_fleet=false (an intermodule-only message) never leaves
+        /// the unit.
+        bool onModuleEvent (const std::string& d, const Json_de& payload,
+                            const std::string& sender,
+                            const bool allow_fleet = true);
+        /// P4A-04: a peer's Sync_EventFire tagged "eid" is the legacy
+        /// twin of a 1090 envelope - a fleet unit drops it (the envelope
+        /// delivers the event once)
+        bool isFleetTwin (const Json_de& cmd) const;
         /// P2-10: a DE geofence hit (1025) passed through the module bus
         void onGeofenceHit ();
 
@@ -104,7 +125,8 @@ class CSupervisor
         /// the v1 module plan
         void onFcMissionChanged (const Json_de& ms);
         /// P2-05 start after the pre-start FC mission check passed
-        void startRunNow (const std::string& sender, const std::string& mission);
+        void startRunNow (const std::string& sender, const std::string& mission,
+                          const std::string& run_id);
 
     public:
 
@@ -145,6 +167,22 @@ class CSupervisor
         void dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
                                    const std::string& action_id);
         void emitEvent (const SvCommand& c);
+        /// Sync_EventFire to _AGN_; `eid` (the 1090 twin's id) is added
+        /// when non-empty so fleet receivers skip it
+        void sendLegacyEventTwin (const std::string& wire_name,
+                                  const std::string& nonce,
+                                  const std::string& op,
+                                  const Json_de& payload,
+                                  const std::string& eid);
+        /// P4A-04: the bus context the publish/validate paths consult
+        /// (called with the lock held - reads core + package + party id)
+        bus::EvBusContext busContextLocked () const;
+        /// P4A-04: deliver an accepted envelope into the core + sensor
+        /// lane (the shared event path; meta rides along)
+        void deliverBusEvent (const bus::SvEvEnvelope& e);
+        /// P4A-04: pop every envelope the bus queued for delivery and
+        /// feed them (calls out of the core - runs WITHOUT the lock)
+        void drainBus ();
         void sendStatus ();
         void sendJournalPage (const std::string& target, const int64_t from);
         /// {a:"plan", mission}: one mission's FC items (+ manifest kind/step)
@@ -205,6 +243,13 @@ class CSupervisor
 
         mutable std::recursive_mutex m_lock;
 
+        // P4A-04: the 1090 fleet event bus - envelopes, dedupe, per-src
+        // ordering, pre-START buffering. deliver() pushes into
+        // m_bus_pending (single drainer, without m_lock); context()/journal()/
+        // send_msg() are bound in init().
+        bus::CEventBus   m_bus;
+        bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
+
         CSupervisorCore  m_core;
         // SU-02: the sensor lane (de.package/2.1) - up to 4 sensor
         // missions next to the nav lane; its mission pointers index
@@ -257,6 +302,8 @@ class CSupervisor
             int64_t     deadline_ms = 0;
             std::string sender;
             std::string mission;   // run starts with this mission ("" = op.start)
+            std::string run;       // P4A-04/09: GCS-supplied run id (""
+                                   // = generate locally)
         } m_start_check;
 
         // a 1085 upload whose NavLoad is awaiting the adapter result

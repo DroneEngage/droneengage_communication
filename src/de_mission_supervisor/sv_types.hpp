@@ -248,6 +248,35 @@ constexpr int64_t SV_MODE_TRANSITION_MS = 2000;
 // battery_low handler fires
 constexpr int64_t SV_BATTERY_LOW_MS = 5000;
 
+// P4A-04: latched events kept with their envelope meta (world-model seed)
+constexpr size_t SV_EVENT_SEEN_MAX = 128;
+
+
+/// P4A-04: fleet metadata that travels with a delivered event on the
+/// supervisor event path (shared by the nav core and the sensor lane).
+/// src is the originating party id (the wire "sd"), t the fleet ms
+/// (0 before P4A-07), tgt the world-model target link (P4A-08).
+struct SvEventMeta
+{
+    std::string src;
+    std::string role;
+    int64_t     t   = 0;
+    std::string tgt;
+};
+
+/// one latched occurrence of an event - the fleet world-model seed the
+/// run file persists (P4A-04; consumed by P4A-10/P4B-04)
+struct SvEventSeen
+{
+    std::string name;
+    std::string src;
+    std::string role;
+    int64_t     at_ms = 0;      // receive mono ms
+    int64_t     t     = 0;      // event fleet ms
+    std::string tgt;
+    Json_de     payload;
+};
+
 
 /**
  * @brief the compiled per-vehicle package (de.package/2), already hash
@@ -259,6 +288,12 @@ struct SvPackage
     std::string op;
     std::string role;
     std::string vehicle_type;       // "copter" | "plane" | "rover"
+    // P4A-01/04: de.package/2.2 fleet fields - op_hash is the operation
+    // content hash the 1090 envelope carries as "oh"; fleet holds
+    // roles/phases/event_ttl verbatim
+    std::string op_hash;
+    bool        has_fleet = false;  // schema 2.2 -> the 1090 bus is up
+    Json_de     fleet;
     std::vector<std::string> required_caps;     // package "requires" list
     std::vector<SvFcItem> fc_items;
     std::map<std::string, SvMission> missions;
@@ -291,6 +326,37 @@ struct SvPackage
     bool hasSensorMissions () const;
     // SU-02: at least one mission with an FC segment / non-sensor mission
     bool hasFlightMissions () const;
+
+    /// P4A-04: TTL (s) for a fleet event: fleet.event_ttl[name], else `def`
+    int64_t eventTtlS (const std::string& name, const int64_t def) const
+    {
+        if (fleet.is_object() && fleet.contains("event_ttl") &&
+            fleet["event_ttl"].is_object() &&
+            fleet["event_ttl"].contains(name) &&
+            fleet["event_ttl"][name].is_number())
+            return fleet["event_ttl"][name].get<int64_t>();
+        return def;
+    }
+
+    /// P4A-04: `name` is a package-declared event (the "events" map, a
+    /// mission trigger, or a sensor emit step) - a local module event
+    /// matching one is republished as a fleet event; anything else
+    /// stays local
+    bool declaresEvent (const std::string& name) const
+    {
+        if (events.is_object() && events.contains(name)) return true;
+        for (const auto& kv : missions)
+        {
+            const SvMission& m = kv.second;
+            if (m.trigger.type == SvTriggerType::EVENT &&
+                m.trigger.event == name)
+                return true;
+            for (const SvSensorStep& s : m.steps)
+                if (s.k == SvSensorStepKind::EMIT && s.event == name)
+                    return true;
+        }
+        return false;
+    }
 
     private:
         // seq -> row indices (seq rows only)

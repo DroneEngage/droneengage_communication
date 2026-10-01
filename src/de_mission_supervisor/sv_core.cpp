@@ -242,6 +242,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     // gates/branches waiting on it release immediately
     m_latched.clear();
     m_latched.insert("op.start");
+    m_event_seen.clear();               // P4A-04: fresh run, fresh log
     m_stack.clear();
 
     cmds.push_back(SvCommand::journal("run " + run_id + " started" +
@@ -479,7 +480,8 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
 
 
 std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const Json_de& payload,
-                                                 const std::string& src, const int64_t now_ms)
+                                                 const std::string& src, const int64_t now_ms,
+                                                 const SvEventMeta& meta)
 {
     std::vector<SvCommand> cmds;
 
@@ -490,8 +492,22 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
     }
 
     // D5: latched for the rest of the run
-    (void) payload;    // payload rides along to emitted rows in P2-05
     m_latched.insert(name);
+    // P4A-04: keep the envelope meta with the latch - the world-model
+    // seed (P4A-10 conditions, P4B-04 world state read it back)
+    {
+        SvEventSeen seen;
+        seen.name   = name;
+        seen.src    = !meta.src.empty() ? meta.src : src;
+        seen.role   = meta.role;
+        seen.at_ms  = now_ms;
+        seen.t      = meta.t;
+        seen.tgt    = meta.tgt;
+        seen.payload = payload;
+        m_event_seen.push_back(std::move(seen));
+        while (m_event_seen.size() > SV_EVENT_SEEN_MAX)
+            m_event_seen.pop_front();
+    }
     cmds.push_back(SvCommand::journal("event " + name + " latched" +
                                       (src.empty() ? "" : " (from " + src + ")")));
 
@@ -2385,6 +2401,23 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
     {
         m_run_id = saved.value("run", "");
         m_latched = svJsonStrSet(saved, "latched");
+        // P4A-04: the persisted event log restores verbatim
+        m_event_seen.clear();
+        if (saved.contains("seen") && saved["seen"].is_array())
+            for (const Json_de& se : saved["seen"])
+            {
+                if (!se.is_object()) continue;
+                SvEventSeen e;
+                e.name    = se.value("n", "");
+                e.src     = se.value("src", "");
+                e.role    = se.value("role", "");
+                e.at_ms   = svJsonInt(se, "at", 0);
+                e.t       = svJsonInt(se, "t", 0);
+                e.tgt     = se.value("tgt", "");
+                e.payload = (se.contains("p") && se["p"].is_object())
+                          ? se["p"] : Json_de::object();
+                if (!e.name.empty()) m_event_seen.push_back(std::move(e));
+            }
         m_handlers_fired = svJsonStrSet(saved, "handlers_fired");
         m_emit_counter = svJsonInt(saved, "emit_counter", 0);
         m_activation_serial = std::max(svJsonInt(saved, "act_serial", 0),
@@ -2611,6 +2644,17 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     j["guided"] = m_guided_active ? Json_de{{"k", m_guided_kind}}
                                   : Json_de(nullptr);
     j["handlers_fired"] = m_handlers_fired;
+    // P4A-04: the event log rides the run file so a restored run's
+    // world model starts with what the run actually saw
+    {
+        Json_de seen = Json_de::array();
+        for (const SvEventSeen& e : m_event_seen)
+            seen.push_back({{"n", e.name}, {"src", e.src},
+                            {"role", e.role}, {"at", e.at_ms},
+                            {"t", e.t}, {"tgt", e.tgt},
+                            {"p", e.payload}});
+        j["seen"] = seen;
+    }
     if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;
     if (m_pause_seq >= 0)        j["pause_seq"] = m_pause_seq;
     if (!m_fc_mode.empty())      j["fcmode"] = m_fc_mode;

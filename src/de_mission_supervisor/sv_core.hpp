@@ -208,9 +208,11 @@ class CSupervisorCore
         std::vector<SvCommand> onResume (const int64_t now_ms);
 
         /// latch the event for the rest of the run (D5); evaluate triggers
-        /// and gates while RUNNING
+        /// and gates while RUNNING. `meta` carries the P4A-04 envelope
+        /// fields (role/t/tgt); src doubles for meta.src on legacy paths.
         std::vector<SvCommand> onEvent (const std::string& name, const Json_de& payload,
-                                        const std::string& src, const int64_t now_ms);
+                                        const std::string& src, const int64_t now_ms,
+                                        const SvEventMeta& meta = SvEventMeta());
 
         std::vector<SvCommand> onFcCurrent (const int seq, const int64_t now_ms);
         std::vector<SvCommand> onFcReached (const int seq, const int64_t now_ms);
@@ -303,6 +305,9 @@ class CSupervisorCore
         inline bool hasPackage() const            { return m_pkg_loaded; }
         inline const SvPackage& package() const   { return m_pkg; }
         inline const std::set<std::string>& latched() const { return m_latched; }
+        /// P4A-04: latched events with their envelope meta (newest last,
+        /// capped) - the world-model seed persisted in the run file
+        inline const std::deque<SvEventSeen>& eventSeen() const { return m_event_seen; }
         inline const std::vector<SvFrame>& stack() const    { return m_stack; }
         /// P2-09: a lease-guarded guided behaviour is in flight
         inline bool guidedActive() const            { return m_guided_active; }
@@ -484,6 +489,9 @@ class CSupervisorCore
         bool            m_paged_uploads = false;
 
         std::set<std::string> m_latched;        // D5: latched for the run
+        // P4A-04: latched events with their envelope meta (world-model
+        // seed for P4A-10/P4B-04); capped so a run cannot grow it forever
+        std::deque<SvEventSeen> m_event_seen;
         std::vector<SvFrame>  m_stack;          // preemption stack
 
         // P2-07: one-slot pending trigger while a mission is ACTIVATING

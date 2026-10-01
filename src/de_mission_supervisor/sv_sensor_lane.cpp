@@ -120,7 +120,8 @@ std::vector<SvCommand> CSensorLane::onRunStop (const std::string& reason)
 std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
                                              const Json_de& payload,
                                              const std::string& src,
-                                             const int64_t now_ms)
+                                             const int64_t now_ms,
+                                             const SvEventMeta& meta)
 {
     std::vector<SvCommand> cmds;
     (void) src;
@@ -135,7 +136,8 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
             if (!m.is_sensor || m.trigger.type != SvTriggerType::EVENT ||
                 m.trigger.event != name)
                 continue;
-            std::vector<SvCommand> ac = onActivate(m, name, payload, now_ms);
+            std::vector<SvCommand> ac = onActivate(m, name, payload, now_ms,
+                                                   meta);
             cmds.insert(cmds.end(), ac.begin(), ac.end());
         }
 
@@ -180,7 +182,7 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
             // end this pass first so a conflicting target sees
             // the claims it needs released
             endPass(i, now_ms, cmds);
-            activateBranchTarget(target, name, payload, now_ms, cmds);
+            activateBranchTarget(target, name, payload, now_ms, meta, cmds);
         }
     }
     return cmds;
@@ -190,7 +192,8 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
 std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
                                                 const std::string& trigger_event,
                                                 const Json_de& trigger_payload,
-                                                const int64_t now_ms)
+                                                const int64_t now_ms,
+                                                const SvEventMeta& meta)
 {
     std::vector<SvCommand> cmds;
 
@@ -263,6 +266,7 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
     s.state = SvSensorSlotState::RUNNING;
     s.trigger_payload = trigger_payload.is_object() ? trigger_payload
                                                     : Json_de::object();
+    s.trigger_meta = meta;              // P4A-04: envelope src/role/t/tgt
     s.pass_started_ms = now_ms;
     const int si = pushSlot(s);
 
@@ -638,6 +642,7 @@ void CSensorLane::activateBranchTarget (const std::string& target,
                                         const std::string& trigger_event,
                                         const Json_de& trigger_payload,
                                         const int64_t now_ms,
+                                        const SvEventMeta& meta,
                                         std::vector<SvCommand>& cmds)
 {
     if (target.empty() || target == "standby") return;
@@ -653,7 +658,7 @@ void CSensorLane::activateBranchTarget (const std::string& target,
     if (it->second.is_sensor)
     {
         std::vector<SvCommand> ac = onActivate(it->second, trigger_event,
-                                               trigger_payload, now_ms);
+                                               trigger_payload, now_ms, meta);
         cmds.insert(cmds.end(), ac.begin(), ac.end());
         return;
     }
@@ -719,7 +724,8 @@ bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
                     (st.else_mission.empty() ? "standby" : st.else_mission)));
             const std::string target = st.else_mission;
             const bool freed = endPass(slot_index, now_ms, cmds);
-            activateBranchTarget(target, "", Json_de::object(), now_ms, cmds);
+            activateBranchTarget(target, "", Json_de::object(), now_ms,
+                                 SvEventMeta(), cmds);
             return freed;
         }
 

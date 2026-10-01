@@ -43,8 +43,12 @@ public:
     /// store a detection (dedupe key: envelope id); false = duplicate
     /// or a capped-away id (its tombstone rejects a late resend)
     bool noteDetection (const WmDetection& d);
-    /// store a decision (dedupe key: tid_ref|st|t|by); false = duplicate
+    /// store a decision (dedupe key: tid_ref|st|t|by|q); false = duplicate
     bool noteDecision (const WmDecision& d);
+    /// replay a cap drop (log restore): the detection becomes a tombstone
+    void noteTombstone (const std::string& id);
+    /// replay a full tombstone record (a compacted log)
+    void restoreTombstone (const WmDetection& d) { addTombstone(d); }
 
     /// recompute the table against the stored sets; enforces the
     /// detection cap first - oldest (t, id) out, kept as tombstones
@@ -61,6 +65,17 @@ public:
 
     /// roster "wm" digest input (hash with svSha256Hex, first 16 hex)
     std::string digestInput () const { return wmDigestInput(m_targets); }
+    /// bumps whenever the table may have changed (digest cache key)
+    uint64_t generation () const { return m_generation; }
+    size_t decisionCount () const { return m_decisions.size(); }
+
+    /// one record <-> json (run-file snapshot and the append log)
+    static Json_de detectionJson (const WmDetection& d);
+    static bool    detectionFromJson (const Json_de& j, WmDetection& d);
+    static Json_de decisionJson (const WmDecision& d);
+    static bool    decisionFromJson (const Json_de& j, WmDecision& d);
+    /// the snapshot as log records: d/x/o lines (compaction)
+    std::vector<Json_de> logRecords () const;
 
     /// sys.target_update rate limit: true (and stamped) at most once
     /// per second per tid
@@ -80,6 +95,7 @@ private:
     std::map<std::string, WmDetection> m_tombstones;
     std::deque<std::string>            m_tomb_order;    // bound (FIFO)
     size_t                             m_cap = WM_MAX_DETECTIONS;
+    uint64_t                           m_generation = 0;
     std::vector<WmDecision>          m_decisions;
     std::set<std::string>            m_decision_keys;   // tuple dedupe
     std::vector<WmTarget>            m_targets;

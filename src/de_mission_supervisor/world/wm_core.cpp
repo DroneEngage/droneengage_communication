@@ -54,6 +54,9 @@ bool de::mission_supervisor::world::wmDetectionFromEvent (
         const double t, const std::string& cls, WmDetection& out)
 {
     if (!p.is_object()) return false;
+    if (p.contains("class") && p["class"].is_string() &&
+        p["class"].get<std::string>() != cls)
+        return false;                       // another detector class
     const auto& pos = p.contains("pos") ? p["pos"] : Json_de{};
     if (!pos.is_array() || pos.size() < 2 ||
         !pos[0].is_number() || !pos[1].is_number()) return false;
@@ -299,14 +302,16 @@ std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
     };
 
     // 2. decisions attach to the cluster holding tid_ref as a member;
-    //    the latest (t, tid_ref, by) wins
+    //    the latest (t, by, q, tid_ref) wins - q orders one author's
+    //    decisions when t ties (e.g. t 0: that GCS had no fleet time)
     std::vector<WmDecision> sortedDec = decisions;
     std::stable_sort(sortedDec.begin(), sortedDec.end(),
         [] (const WmDecision& a, const WmDecision& b)
         {
             if (a.t != b.t) return a.t < b.t;
-            if (a.tid_ref != b.tid_ref) return a.tid_ref < b.tid_ref;
             if (a.by != b.by) return a.by < b.by;
+            if (a.q != b.q) return a.q < b.q;
+            if (a.tid_ref != b.tid_ref) return a.tid_ref < b.tid_ref;
             // st in the key: two same-(t,ref,by) decisions resolve the
             // same way on every node regardless of their arrival order
             return wmStateName(a.st) < std::string(wmStateName(b.st));

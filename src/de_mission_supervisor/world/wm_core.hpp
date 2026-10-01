@@ -79,13 +79,19 @@ struct WmDetection
     std::string src;        // envelope src (detecting unit's party id)
 };
 
-/// one operator decision (1093 op "state"; 'candidate' un-confirms)
+/// one operator decision (1093 op "state"; 'candidate' un-confirms).
+/// Order: latest t wins; equal t (incl. 0 = the GCS had no fleet time)
+/// falls back to the author's own sequence q, so one GCS's decisions
+/// always apply in the order it made them.
 struct WmDecision
 {
     std::string tid_ref;    // target id OR a member detection id
     WmState     st = WmState::Candidate;
-    double      t = 0;      // decision fleet ms; the latest t wins
-    std::string by;         // the GCS party that sent it
+    double      t = 0;      // decision fleet ms (0 = none); latest wins
+    std::string by;         // the authoring GCS party (kept on resends by
+                            // other GCSs - the permission gate is the
+                            // trust boundary, owner decision 2026-10-01)
+    int64_t     q = 0;      // per-author sequence (tie-break)
 };
 
 /// one fused cluster in the world-model table
@@ -131,7 +137,10 @@ struct WmDiff
 double wmDistM (double lat1, double lng1, double lat2, double lng2);
 
 /// build a detection from a delivered envelope's payload + declaration
-/// class; false when the payload is not a usable detection
+/// class; false when the payload is not a usable detection - or when it
+/// names its own string "class" (e.g. detect.detected) that differs from
+/// the declared one: a "person" target never fuses a car (owner decision
+/// 2026-10-01). A payload without "class" (sdr.signal) counts as before.
 bool wmDetectionFromEvent (const Json_de& p, const std::string& id,
                            const std::string& src, double t,
                            const std::string& cls, WmDetection& out);

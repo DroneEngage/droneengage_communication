@@ -74,6 +74,9 @@ constexpr int         SV_PING_BURST_N      = 3;
 // at sv_roster_hz); the CLOCK line is journaled every 60 s while running
 constexpr int64_t     SV_ROSTER_CHANGE_MS  = 200;
 constexpr int64_t     SV_CLOCK_LOG_MS      = 60000;
+// P4A-08 W8: the world-model append log is compacted once it holds more
+// than twice the live records (and at least this many lines)
+constexpr size_t      SV_WM_LOG_COMPACT_MIN = 4096;
 
 // P4A-04: format bus journal fields as "k=v k=v" (compact single line)
 static std::string svBusFieldsLine (const Json_de& f)
@@ -297,6 +300,12 @@ void CSupervisor::init ()
         m_cfg_peer_lost_ms =
             (int64_t) (jsonConfig["sv_peer_lost_s"].get<double>() * 1000);
     m_roster.setRates(m_cfg_roster_hz, m_cfg_peer_lost_ms);
+    // the bus's "heard again after silence" fallback must outlast a
+    // roster period with margin (4 periods), never below its 12 s default
+    if (m_cfg_roster_hz > 0.0)
+        m_bus.setBackSilenceMs(std::max<int64_t>(
+            bus::CEvDelivery::EV_BACK_SILENCE_MS,
+            (int64_t) (4000.0 / m_cfg_roster_hz)));
     // first sync burst right away (a 9007 ts push also kicks one);
     // when the server is offline the pings simply never leave
     m_ping_next_burst = nowMs();
@@ -414,7 +423,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             // bus_seq survives so a reboot never reuses sequence numbers
             m_bus.resetAll();
             m_roster.clear();           // P4A-07: peers die with it
-            m_wm.reset();               // P4A-08: the model too
+            wmResetLocked();            // P4A-08: the model (+ its log) too
             if (have_run && saved_run.is_object())
             {
                 m_bus.setBusSeq(saved_run.value("bus_seq", (int64_t) 0));
@@ -422,9 +431,12 @@ void CSupervisor::loadPackageFileAtBoot ()
                 if (saved_run.contains("bus"))
                     m_bus.restoreState(saved_run["bus"]);
                 // P4A-08: the detection/decision sets survive a reboot -
-                // the recomputed table converges to the same digest
+                // the recomputed table converges to the same digest. A
+                // finalized/older run file may carry a "wm" snapshot; the
+                // live sets ride the append log next to the run file.
                 if (saved_run.contains("wm"))
                     m_wm.restoreJson(saved_run["wm"]);
+                wmReplayLogLocked(saved_run.value("run", std::string()));
             }
         }
         journalAppend(std::string("boot: v2 package restored - READY (no FC upload)") +
@@ -615,7 +627,7 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
             bindSensorLane();
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
             m_roster.clear();           // P4A-07: peers die with it
-            m_wm.reset();               // P4A-08: the model too
+            wmResetLocked();            // P4A-08: the model (+ its log) too
         }
         // engine switched to v2: v1 event/servo commands can never fire
         de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -895,7 +907,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             resetSensorLane();
             m_bus.resetAll();           // P4A-04: fleet state dies with it
             m_roster.clear();           // P4A-07: peers die with it
-            m_wm.reset();               // P4A-08: the model too
+            wmResetLocked();            // P4A-08: the model (+ its log) too
         }
         // don't drop the persisted package if the unload was rejected -
         // a RUNNING engine still owns it and expects it back after reboot.
@@ -1010,7 +1022,7 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
                 m_bus.onStart();
                 // P4A-08: a new run id is a new world - the buffered
                 // pre-START events re-enter below and seed it fresh
-                m_wm.reset();
+                wmResetLocked();
                 m_wm_diverge_since.clear();
                 m_wm_diverged.clear();
                 m_persist_dirty = true; // bus_seq in the next run write
@@ -1046,7 +1058,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 resetSensorLane();
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
                 m_roster.clear();           // P4A-07: peers die with it
-                m_wm.reset();               // P4A-08: the model too
+                wmResetLocked();            // P4A-08: the model (+ its log) too
                 m_resync.active = false;
                 unloaded = true;
             }
@@ -1192,7 +1204,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     bindSensorLane();
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
                     m_roster.clear();           // P4A-07: peers die with it
-                    m_wm.reset();               // P4A-08: the model too
+                    wmResetLocked();            // P4A-08: the model (+ its log) too
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -1761,8 +1773,14 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
                                    cls, d))
         return;
     if (!m_wm.noteDetection(d)) return;         // dedupe by envelope id
-    m_persist_dirty = true;                     // the set rides de_run.json
-    wmRecomputeLocked(now, cmds);
+    (void) now; (void) cmds;
+    // W8: one append-log line (not a full run-file rewrite), and the
+    // recompute is batched to the next tick (a catch-up burst of
+    // detections costs one recompute, not hundreds)
+    Json_de rec = world::CWorldModel::detectionJson(d);
+    rec["k"] = "d";
+    wmLogLocked(rec);
+    m_wm_dirty = true;
 }
 
 
@@ -1772,7 +1790,10 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
     std::vector<std::string> dropped;
     const world::WmDiff diff = m_wm.recompute(&dropped);
     for (const std::string& id : dropped)
+    {
         journalAppend("WM_CAP " + id + " dropped");
+        wmLogLocked(Json_de{{"k", "x"}, {"id", id}});
+    }
 
     const auto tpayload = [] (const world::WmTarget& t)
     {
@@ -1860,14 +1881,18 @@ void CSupervisor::onWorldDecision (const Json_de& ms, const std::string& sd)
             d.tid_ref = tid;
             d.st  = st;
             d.t   = op.value("t", 0.0);
+            // "by" = the author, kept when another GCS resends it (the
+            // permission gate is the trust boundary); q its sequence
             d.by  = op.value("by", sd);
-            changed |= m_wm.noteDecision(d);    // dedupes identical retries
+            d.q   = (op.contains("q") && op["q"].is_number())
+                  ? op["q"].get<int64_t>() : 0;
+            if (!m_wm.noteDecision(d)) continue;    // dedupes resends
+            Json_de rec = world::CWorldModel::decisionJson(d);
+            rec["k"] = "o";
+            wmLogLocked(rec);
+            changed = true;
         }
-        if (changed)
-        {
-            m_persist_dirty = true;
-            wmRecomputeLocked(nowMs(), cmds);
-        }
+        if (changed) m_wm_dirty = true;         // recompute on the tick
     }
     execCommands(cmds);
 }
@@ -1875,8 +1900,7 @@ void CSupervisor::onWorldDecision (const Json_de& ms, const std::string& sd)
 
 void CSupervisor::wmDivergenceLocked (const int64_t now)
 {
-    const std::string own =
-        svSha256Hex(m_wm.digestInput()).substr(7, 16);
+    const std::string own = wmDigestLocked();
     const std::vector<std::string> peers = m_roster.alive();
     std::set<std::string> seen;
     for (const std::string& party : peers)
@@ -1910,6 +1934,158 @@ void CSupervisor::wmDivergenceLocked (const int64_t now)
         if (!seen.count(*it)) it = m_wm_diverged.erase(it);
         else ++it;
     }
+}
+
+
+// -------------------------------------------- P4A-08 W8: digest + log
+
+std::string CSupervisor::wmLogPath () const
+{
+    return m_run_file_path + ".wm";
+}
+
+
+const std::string& CSupervisor::wmDigestLocked ()
+{
+    // the table changes far less often than the roster/status read it
+    if (m_wm_digest_gen != m_wm.generation() || m_wm_digest.empty())
+    {
+        m_wm_digest     = svSha256Hex(m_wm.digestInput()).substr(7, 16);
+        m_wm_digest_gen = m_wm.generation();
+    }
+    return m_wm_digest;
+}
+
+
+void CSupervisor::wmResetLocked ()
+{
+    m_wm.reset();
+    m_wm_dirty = false;
+    m_wm_log_pending.clear();
+    m_wm_log_reset = true;          // next flush starts a fresh log
+    m_wm_log_lines = 0;
+}
+
+
+void CSupervisor::wmLogLocked (const Json_de& rec)
+{
+    m_wm_log_pending.push_back(rec.dump());
+}
+
+
+CSupervisor::WmLogFlush CSupervisor::wmTakeLogLocked ()
+{
+    WmLogFlush f;
+    const std::string run = m_core.hasPackage() ? m_core.runId() : "";
+    if (m_wm_log_reset)
+    {
+        // a new world: truncate to the header (or drop the file when
+        // there is no run to log)
+        m_wm_log_reset = false;
+        f.mode  = run.empty() ? WmLogFlush::REMOVE : WmLogFlush::REWRITE;
+        f.lines.push_back(Json_de{{"k", "h"}, {"v", 1}, {"run", run}}.dump());
+        m_wm_log_lines = 1;
+    }
+    else if (m_wm_log_lines > SV_WM_LOG_COMPACT_MIN &&
+             m_wm_log_lines + m_wm_log_pending.size() >
+                 2 * (m_wm.detectionCount() + m_wm.tombstoneCount() +
+                      m_wm.decisionCount()) + 1)
+    {
+        // compaction: the log grew past twice the live state - rewrite
+        // it as one snapshot (atomic tmp + rename)
+        f.mode = WmLogFlush::REWRITE;
+        f.lines.push_back(Json_de{{"k", "h"}, {"v", 1}, {"run", run}}.dump());
+        for (const Json_de& r : m_wm.logRecords()) f.lines.push_back(r.dump());
+        m_wm_log_pending.clear();
+        m_wm_log_lines = f.lines.size();
+        return f;
+    }
+    if (f.mode == WmLogFlush::REMOVE) { m_wm_log_pending.clear(); return f; }
+    if (m_wm_log_pending.empty()) return f;
+    if (f.mode == WmLogFlush::NONE) f.mode = WmLogFlush::APPEND;
+    m_wm_log_lines += m_wm_log_pending.size();
+    for (std::string& l : m_wm_log_pending) f.lines.push_back(std::move(l));
+    m_wm_log_pending.clear();
+    return f;
+}
+
+
+void CSupervisor::wmWriteLog (const WmLogFlush& f)
+{
+    // tick thread only (the single writer) - runs WITHOUT m_lock
+    const std::string path = wmLogPath();
+    std::error_code ec;
+    switch (f.mode)
+    {
+        case WmLogFlush::NONE:
+            return;
+        case WmLogFlush::REMOVE:
+            std::filesystem::remove(path, ec);
+            return;
+        case WmLogFlush::REWRITE:
+        {
+            std::string body;
+            for (const std::string& l : f.lines) { body += l; body += '\n'; }
+            if (!svAtomicWriteFile(path, body))
+                PLOG(plog::error) << "CSupervisor: cannot write " << path;
+            return;
+        }
+        case WmLogFlush::APPEND:
+        {
+            std::ofstream out(path, std::ios::app);
+            for (const std::string& l : f.lines) out << l << '\n';
+            if (!out)
+                PLOG(plog::error) << "CSupervisor: cannot append " << path;
+            return;
+        }
+    }
+}
+
+
+void CSupervisor::wmReplayLogLocked (const std::string& run)
+{
+    // boot: the log belongs to the restored run when its header says so;
+    // anything else (no file, another run, junk) starts a fresh log
+    std::ifstream in(wmLogPath());
+    std::string line;
+    size_t lines = 0;
+    bool ok = !run.empty() && in && std::getline(in, line);
+    if (ok)
+    {
+        const Json_de h = Json_de::parse(line, nullptr, false);
+        ok = h.is_object() && h.value("k", "") == "h" &&
+             h.value("run", "") == run;
+        lines = 1;
+    }
+    if (!ok)
+    {
+        m_wm_log_reset = true;
+        m_wm_log_lines = 0;
+        // a snapshot restored from the run file (older format) must land
+        // in the fresh log, or the next reboot would lose it
+        for (const Json_de& r : m_wm.logRecords()) wmLogLocked(r);
+        return;
+    }
+    while (std::getline(in, line))
+    {
+        ++lines;
+        const Json_de r = Json_de::parse(line, nullptr, false);
+        if (!r.is_object()) continue;          // a torn last line
+        const std::string k = r.value("k", "");
+        world::WmDetection d;
+        world::WmDecision o;
+        if (k == "d" && world::CWorldModel::detectionFromJson(r, d))
+            m_wm.noteDetection(d);
+        else if (k == "t" && world::CWorldModel::detectionFromJson(r, d))
+            m_wm.restoreTombstone(d);
+        else if (k == "x")
+            m_wm.noteTombstone(r.value("id", ""));
+        else if (k == "o" && world::CWorldModel::decisionFromJson(r, o))
+            m_wm.noteDecision(o);
+    }
+    m_wm.recompute();               // the restored table: no events
+    m_wm_log_reset = false;
+    m_wm_log_lines = lines;
 }
 
 
@@ -1987,7 +2163,14 @@ void CSupervisor::rosterNoteLocked (const Json_de& ms,
                       m_core.engineState() == SvEngineState::READY);
     for (const bus::EvRosterTransition& tr : m_roster.note(ms, sd, now))
     {
-        // note() can only emit LOST -> ALIVE (a peer came back)
+        // note() emits -> ALIVE only: from STALE a plain recovery (journal
+        // line, no event), from LOST a "back" (catch-up + sys.peer_back)
+        if (tr.from != bus::EvPeerState::LOST)
+        {
+            journalAppend("ROSTER " + tr.party + " alive" +
+                          (tr.role.empty() ? "" : " role=" + tr.role));
+            continue;
+        }
         journalAppend("ROSTER " + tr.party + " back" +
                       (tr.role.empty() ? "" : " role=" + tr.role));
         m_bus.onPartyBack(tr.party);        // P4A-05 catch-up resends
@@ -2048,7 +2231,15 @@ void CSupervisor::rosterTickLocked (const int64_t now,
         m_wm_diverged.clear();
         return;
     }
-    wmDivergenceLocked(now);        // P4A-08: digest mismatch watch
+    // P4A-08: digest mismatch watch - only in a live run (READY carries
+    // the previous run's table and accepts peers of any run)
+    if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
+        wmDivergenceLocked(now);
+    else
+    {
+        m_wm_diverge_since.clear();
+        m_wm_diverged.clear();
+    }
     const std::string sig = std::string(svEngineStateName(st)) + "|" +
                             m_core.activeMissionId() + "|" +
                             svMissionStateName(m_core.missionState());
@@ -2060,6 +2251,13 @@ void CSupervisor::rosterTickLocked (const int64_t now,
         m_roster_burst_ms = now;
         m_roster_next_ms  = now + period;
         rosterSendLocked(now, ctx);
+    }
+    else if (changed)
+    {
+        // throttled (5/s): the change still goes out at the end of the
+        // window instead of waiting a whole roster period
+        m_roster_next_ms = std::min(m_roster_next_ms,
+                                    m_roster_burst_ms + SV_ROSTER_CHANGE_MS);
     }
     else if (now >= m_roster_next_ms)
     {
@@ -2109,7 +2307,7 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     // P4A-08: the world-model digest - 16-hex of sha256 over the sorted
     // tid:state:member_count lines; peers journal WM_DIVERGE on a
     // sustained mismatch
-    ms["wm"] = svSha256Hex(m_wm.digestInput()).substr(7, 16);
+    ms["wm"] = wmDigestLocked();
     // SU: the active sensor-lane missions ride the roster as "sensors"
     {
         const Json_de sensors = m_sensor_lane.statusSensors(now);
@@ -2357,7 +2555,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         resetSensorLane();
         m_bus.resetAll();           // P4A-04: fleet state dies with it
         m_roster.clear();           // P4A-07: peers die with it
-        m_wm.reset();               // P4A-08: the model too
+        wmResetLocked();            // P4A-08: the model (+ its log) too
         m_resync.active = false;    // P2-11
     }
     deletePackageFile();
@@ -2380,6 +2578,7 @@ void CSupervisor::onTick ()
     bool probe_hello = false;
     bool status_now = false;
     bool ping_now = false;          // P4A-07: a burst ping is due
+    WmLogFlush wm_flush;            // P4A-08: log lines to write
     int64_t ping_bid = 0;
     std::string journal_target;
     int64_t journal_from = 0;
@@ -2509,6 +2708,14 @@ void CSupervisor::onTick ()
         m_bus.onTick();
         if (m_bus.consumeDirty()) m_persist_dirty = true;
 
+        // P4A-08 W8: one recompute per tick for whatever arrived since
+        if (m_wm_dirty)
+        {
+            m_wm_dirty = false;
+            wmRecomputeLocked(now, cmds);
+        }
+        wm_flush = wmTakeLogLocked();
+
         // P4A-07: the roster (peer stale/lost sweep + the sv_roster_hz
         // send), the fleet clock journal, and the ping-burst schedule
         // all ride the same heartbeat
@@ -2568,6 +2775,7 @@ void CSupervisor::onTick ()
     if (!journal_target.empty())
         sendJournalPage(journal_target, journal_from);
     if (persist_now) persistRunFileNow();
+    wmWriteLog(wm_flush);               // P4A-08: append-log I/O, no lock
     drainBus();                         // P4A-04: due events deliver here
     if (probe_hello) sendNavAction({{"a", "hello"}});
     if (load_timed_out)
@@ -3092,6 +3300,14 @@ void CSupervisor::sendStatus ()
                             {"sq", "bus"},
                             {"sq_len", (int64_t) m_bus_sendq.size()},
                             {"sq_drop", m_bus_sendq.dropped()}};
+                // P4A-08 W9: the world model as this vehicle sees it -
+                // the GCS warns on a vehicle-vs-vehicle divergence
+                Json_de div = Json_de::array();
+                for (const std::string& p : m_wm_diverged) div.push_back(p);
+                j["wm"] = {{"n", (int64_t) m_wm.targets().size()},
+                           {"det", (int64_t) m_wm.detectionCount()},
+                           {"dg", wmDigestLocked()},
+                           {"div", div}};
             }
         }
         // P2-08: paged mode - the FC holds only one mission segment
@@ -3635,9 +3851,9 @@ void CSupervisor::persistRunFileNow ()
         {
             j["bus_seq"] = m_bus.busSeq();
             j["bus"] = m_bus.stateJson();   // receiver ordering + ids
-            // P4A-08: the world-model sets - a reboot converges to the
-            // same digest without the fleet replaying events
-            j["wm"] = m_wm.toJson();
+            // P4A-08: the live world-model sets ride the append log
+            // (de_run.json.wm); only the terminal snapshot embeds them
+            if (m_persist_wm_snapshot) j["wm"] = m_wm.toJson();
         }
     }
     if (!svAtomicWriteFile(m_run_file_path, j.dump()))
@@ -3658,6 +3874,8 @@ void CSupervisor::deleteRunFile ()
     std::error_code ec;
     std::filesystem::remove(m_run_file_path, ec);
     std::filesystem::remove(m_run_file_path + ".tmp", ec);
+    std::filesystem::remove(wmLogPath(), ec);
+    std::filesystem::remove(wmLogPath() + ".tmp", ec);
 }
 
 
@@ -3669,9 +3887,14 @@ void CSupervisor::finalizeRunFile ()
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (m_run_finalized) return;      // terminal rotate already done
     }
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_wm_snapshot = true;     // de_run.last.json keeps the table
+    }
     persistRunFileNow();
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_wm_snapshot = false;
         m_run_finalized = true;
     }
     std::string last = m_run_file_path;
@@ -3683,6 +3906,7 @@ void CSupervisor::finalizeRunFile ()
     if (ec)
         PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
                           << ": " << ec.message();
+    std::filesystem::remove(wmLogPath(), ec);   // the snapshot superseded it
 }
 
 

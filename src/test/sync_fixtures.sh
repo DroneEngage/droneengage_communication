@@ -7,13 +7,16 @@
 # synced copy so both languages are pinned by the identical fixture.
 #
 # Usage:  ./sync_fixtures.sh [path-to-webclient-repo]
-# Default webclient repo: ../../droneengage_webclient_react
+# Default webclient repo: the sibling checkout next to this repo
+# (<workspace>/droneengage_webclient_react) - resolved from this script's
+# own folder, so it works from any working directory.
 
 set -e
 
-WEBCLIENT="${1:-../../droneengage_webclient_react}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+WEBCLIENT="${1:-$HERE/../../../droneengage_webclient_react}"
 SRC="$WEBCLIENT/src/js/core/mission/__fixtures__"
-DST="$(dirname "$0")/fixtures"
+DST="$HERE/fixtures"
 
 if [ ! -d "$SRC" ]; then
     echo "webclient fixtures not found at $SRC" >&2

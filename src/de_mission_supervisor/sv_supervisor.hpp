@@ -232,6 +232,27 @@ class CSupervisor
         /// WM_DIVERGE bookkeeping: a peer roster "wm" differing for
         /// more than 10 s journals once per episode
         void wmDivergenceLocked (const int64_t now);
+        // -------- P4A-08 W8: cached digest + the append log
+        /// the world-model log: one JSON record per line, next to the run
+        /// file ({k:h,run} header, then d/o/x/t records)
+        struct WmLogFlush
+        {
+            enum Mode { NONE, APPEND, REWRITE, REMOVE } mode = NONE;
+            std::vector<std::string> lines;
+        };
+        std::string wmLogPath () const;
+        /// 16-hex roster digest, recomputed only when the table changed
+        const std::string& wmDigestLocked ();
+        /// reset the model and start a fresh log on the next flush
+        void wmResetLocked ();
+        /// queue one log record (written by the tick, outside the lock)
+        void wmLogLocked (const Json_de& rec);
+        /// take the queued lines (+ reset / compaction decisions)
+        WmLogFlush wmTakeLogLocked ();
+        /// the file I/O - tick thread, no lock
+        void wmWriteLog (const WmLogFlush& f);
+        /// boot: replay the log of `run` into the model
+        void wmReplayLogLocked (const std::string& run);
         /// CLOCK journal line on tq change / every 60 s while running
         void clockTickLocked (const int64_t now);
         /// journal the CLOCK line (helper for the two call sites)
@@ -315,6 +336,15 @@ class CSupervisor
         // episode, cleared on match
         std::map<std::string, int64_t> m_wm_diverge_since;
         std::set<std::string>          m_wm_diverged;
+        // W8: recompute batched per tick, digest cached by generation,
+        // the sets persisted as an append log (not in every run write)
+        bool                     m_wm_dirty = false;
+        std::string              m_wm_digest;
+        uint64_t                 m_wm_digest_gen = 0;
+        std::vector<std::string> m_wm_log_pending;
+        bool                     m_wm_log_reset = true;
+        size_t                   m_wm_log_lines = 0;
+        bool                     m_persist_wm_snapshot = false;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
         // P4A-05: the bus sender thread - every bus wire message (1090
         // events, 1091 acks) queues here instead of writing on the

@@ -148,6 +148,40 @@ static bool test_clock_sanity ()
 }
 
 
+// R3: a path that got slower for a whole burst is the new normal - the
+// next burst adopts it (no 10 min reject window, no tq flapping)
+static bool test_clock_path_slows ()
+{
+    CEvClock c;
+    c.onConnectPush(1000000, 0);
+    ASSERT_TRUE (c.onPong(1000, 1020, 1001010, 1));   // burst 1: rtt 20
+    ASSERT_FALSE(c.onPong(2000, 2400, 1002200, 2));   // burst 2: rtt 400 x3
+    ASSERT_FALSE(c.onPong(2500, 2900, 1002700, 2));   //   all spikes vs 20
+    ASSERT_FALSE(c.onPong(3000, 3410, 1003205, 2));
+    ASSERT_TRUE (c.onPong(9000, 9400, 1009200, 3));   // burst 3: ref = 400
+    ASSERT_EQ(c.errMs(9400), 200);
+    ASSERT_EQ(c.tq(9400), 2);
+    return true;
+}
+
+// R7: a reconnect's coarse push does not override a fresh precise sync
+static bool test_clock_push_keeps_fresh ()
+{
+    CEvClock c;
+    c.onConnectPush(1000000, 0);
+    ASSERT_TRUE(c.onPong(1000, 1020, 1001010, 1));    // err 10
+    const int64_t off = c.offset();
+    c.onConnectPush(5000000, 2000);                   // reconnect, coarse
+    ASSERT_EQ(c.offset(), off);
+    ASSERT_EQ(c.errMs(2000), 10);
+    // in holdover the push is welcome again
+    c.onConnectPush(5000000, 1020 + CEvClock::EV_CLOCK_FRESH_MS + 1);
+    ASSERT_EQ(c.errMs(1020 + CEvClock::EV_CLOCK_FRESH_MS + 1),
+              CEvClock::EV_CLOCK_COARSE_ERR_MS);
+    return true;
+}
+
+
 // ------------------------------------------------------------- roster
 
 static Json_de rosterMs (const std::string& src,
@@ -256,6 +290,35 @@ static bool test_roster_ready_any_run ()
     exp.clear();
     r.expected("run-1", exp);
     ASSERT_EQ(exp.count("u2"), 1u);
+    return true;
+}
+
+// R4: lost is clamped past stale at slow roster rates
+static bool test_roster_rate_clamp ()
+{
+    CEvRoster r;
+    r.setRates(0.2, 15000);               // stale = 15 s
+    ASSERT_EQ(r.lostMs(), 30000);
+    CEvRoster q;
+    q.setRates(1.0, 15000);               // stale = 3 s: 15 s stands
+    ASSERT_EQ(q.lostMs(), 15000);
+    return true;
+}
+
+// R6: a stale peer's next full roster reports the recovery
+static bool test_roster_stale_recovery ()
+{
+    CEvRoster r;
+    r.setRates(1.0, 15000);
+    r.setScope("oh-1", "run-1", "me", false);
+    r.note(rosterMs("u2"), "u2", 0);
+    std::vector<EvRosterTransition> t = r.tick(3000);
+    ASSERT_EQ(t.size(), 1u);
+    ASSERT_TRUE(t[0].to == EvPeerState::STALE);
+    t = r.note(rosterMs("u2"), "u2", 3500);
+    ASSERT_EQ(t.size(), 1u);
+    ASSERT_TRUE(t[0].from == EvPeerState::STALE);
+    ASSERT_TRUE(t[0].to == EvPeerState::ALIVE);
     return true;
 }
 
@@ -394,11 +457,15 @@ int main ()
         {"clock never synced",        test_clock_never_synced},
         {"clock burst interleave",    test_clock_burst_interleave},
         {"clock sanity",              test_clock_sanity},
+        {"clock path slows",          test_clock_path_slows},
+        {"clock push keeps fresh",    test_clock_push_keeps_fresh},
         {"roster basic",              test_roster_basic},
         {"roster stale/lost/back",    test_roster_stale_lost_back},
         {"roster filtering",          test_roster_filtering},
         {"roster ready any run",      test_roster_ready_any_run},
         {"roster lost across start",  test_roster_lost_across_start},
+        {"roster rate clamp",         test_roster_rate_clamp},
+        {"roster stale recovery",     test_roster_stale_recovery},
         {"roster binding",            test_roster_binding},
         {"roster recipients iface",   test_roster_recipients_iface},
         {"roster stale still expected", test_roster_stale_still_expected},

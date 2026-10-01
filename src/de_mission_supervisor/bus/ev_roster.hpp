@@ -68,15 +68,17 @@ class CEvRoster : public IEvRecipients
         /// is READY) relaxes the run filter to any run.
         void setScope (const std::string& oh, const std::string& run,
                        const std::string& self, const bool ready);
+        /// lost is clamped to at least 2x the stale threshold
         void setRates (const double roster_hz, const int64_t lost_ms);
+        int64_t lostMs () const { return m_lost_ms; }
         /// P4A-09 binding: once known, peers outside it are ignored;
         /// an empty set means "no binding yet" (everyone counts)
         void setBinding (const std::set<std::string>& parties);
         void clear ();
 
         /// feed a wire "ms" payload + the stamped sender; returns the
-        /// transitions it caused (LOST -> ALIVE on a "back"). A rejected
-        /// roster returns empty.
+        /// transitions it caused (LOST -> ALIVE "back", STALE -> ALIVE
+        /// recovery). A rejected roster returns empty.
         std::vector<EvRosterTransition> note (const Json_de& ms,
                                               const std::string& sd,
                                               const int64_t rx_mono);

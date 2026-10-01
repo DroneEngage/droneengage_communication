@@ -19,9 +19,11 @@
  *      candidate ("keeps the one with the smallest round trip").
  *
  * While freshly synced (tq 2) a sample whose round trip is far worse
- * than the best adopted one is a queueing spike, not a clock shift -
- * it is rejected and the clock just keeps running (50 ppm drift is 6 ms
- * per 2 min, negligible). In holdover (tq 1) every sample is welcome.
+ * than the reference (the previous burst's best, so a path that got
+ * slower is accepted from the next burst on) is a queueing spike, not a
+ * clock shift - it is rejected and the clock just keeps running (50 ppm
+ * drift is 6 ms per 2 min, negligible). In holdover (tq 1) every sample
+ * is welcome. A connect push does not override a fresh precise sync.
  *
  * nowFleet() = mono + offset; tq(): 2 = synced in the last 10 min,
  * 1 = older (holdover), 0 = never synced since boot. Callers gate on
@@ -82,7 +84,8 @@ class CEvClock
         int64_t m_offset_ms     = 0;    // fleet = mono + offset
         int64_t m_err_ms        = 0;    // last adopted sample's rtt/2
         int64_t m_last_sync_ms  = -1;   // mono of the last adopted sample
-        int64_t m_ref_rtt_ms    = -1;   // best adopted rtt (spike gate)
+        int64_t m_ref_rtt_ms    = -1;   // spike-gate reference: the last
+                                        // burst's best rtt (or lower)
         bool    m_synced        = false;
         /// the burst being collected: id + its best rtt so far
         int64_t m_burst_id      = -1;

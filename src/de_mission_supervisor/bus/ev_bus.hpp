@@ -124,6 +124,11 @@ class CEventBus
         /// was lost (those skipped it at publish)
         void onPartyBack (const std::string& party);
 
+        /// P4A-07: the "heard again after silence" threshold follows the
+        /// roster rate (default CEvDelivery::EV_BACK_SILENCE_MS)
+        void setBackSilenceMs (const int64_t ms)
+        { if (ms > 0) m_back_silence_ms = ms; }
+
         /// START committed: deliver still-valid buffered events for
         /// this run, drop the rest.
         void onStart ();
@@ -231,6 +236,7 @@ class CEventBus
         std::vector<IEvRecipients*> m_recipients;
         /// P4A-05: last authenticated traffic per party (back detection)
         std::map<std::string, int64_t> m_last_heard;
+        int64_t m_back_silence_ms = CEvDelivery::EV_BACK_SILENCE_MS;
         int64_t m_last_beacon = 0;
         bool    m_beacon_sent = false;
 

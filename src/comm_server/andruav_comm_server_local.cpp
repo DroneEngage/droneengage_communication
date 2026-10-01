@@ -1,5 +1,6 @@
 
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <iostream>
@@ -588,7 +589,10 @@ void CAndruavCommServerLocal::API_pingServer(const int64_t burst_id)
     // comm server) only, per CLOCK.md T2.
     Json_de message =  {
         {"t", get_time_usec()},
-        {"tm", (int64_t) (get_time_usec_monotonic() / 1000)}
+        // steady_clock: the same clock the supervisor's pong side reads
+        // (and thread-safe - get_time_usec_monotonic shares a static)
+        {"tm", (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count()}
     };
     if (burst_id != 0) message["b"] = burst_id;
 

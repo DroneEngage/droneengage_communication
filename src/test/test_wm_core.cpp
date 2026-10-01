@@ -88,6 +88,7 @@ static WmDecision parseDec (const Json& j)
     wmStateParse(j.value("st", "candidate"), d.st);
     d.t  = j.value("t", 0.0);
     d.by = j.value("by", "");
+    d.q  = j.value("q", (int64_t) 0);
     return d;
 }
 
@@ -320,6 +321,67 @@ static int runReviewCases (const WmConfig& cfg)
         CHECK_EQ(r.digestInput(), m.digestInput());
         CHECK_TRUE(!r.noteDetection(mkDet("old", 1000, 31, 35)));
         done(before, "decision survives the cap");
+    }
+    // W5: a payload "class" that differs from the declared one is not a
+    // detection of this target; no "class" counts as before
+    {
+        const int before = g_failures;
+        WmDetection d;
+        CHECK_TRUE(!wmDetectionFromEvent(Json{{"pos", {31, 35}}, {"class", "car"}},
+                                         "e1", "u1", 1, "person", d));
+        CHECK_TRUE(wmDetectionFromEvent(Json{{"pos", {31, 35}}, {"class", "person"}},
+                                        "e2", "u1", 1, "person", d));
+        CHECK_TRUE(wmDetectionFromEvent(Json{{"pos", {31, 35}}, {"radius_m", 400}},
+                                        "e3", "u1", 1, "sdr", d));
+        CHECK_TRUE(nearEq(d.unc_m, 400, 1e-9));
+        done(before, "payload class filter");
+    }
+
+    // W6: equal t (a GCS without fleet time stamps 0) - that author's
+    // own sequence q orders its decisions: confirm, then dismiss, then
+    // re-confirm ends confirmed, in any arrival order
+    {
+        const int before = g_failures;
+        const std::vector<WmDetection> dets = {mkDet("a", 1000, 31, 35)};
+        std::vector<WmDecision> decs = {
+            {"a", WmState::Confirmed, 0, "g", 1},
+            {"a", WmState::Dismissed, 0, "g", 2},
+            {"a", WmState::Confirmed, 0, "g", 3},
+        };
+        for (unsigned seed = 1; seed <= 6; ++seed)
+        {
+            const auto t = wmCompute(dets, shuffled(decs, seed), cfg);
+            CHECK_TRUE(!t.empty() && t[0].st == WmState::Confirmed);
+        }
+        done(before, "decision sequence q");
+    }
+
+    // W8: the log records rebuild the exact state (compaction/replay)
+    {
+        const int before = g_failures;
+        CWorldModel m;
+        m.setCap(2);
+        m.noteDetection(mkDet("a", 1000, 31, 35));
+        m.noteDetection(mkDet("b", 2000, 31, 35.00002));
+        m.noteDetection(mkDet("c", 3000, 31, 35.00004));
+        m.noteDecision({"a", WmState::Dismissed, 5, "g", 1});
+        m.recompute();
+        CWorldModel r;
+        r.setCap(2);
+        for (const Json& rec : m.logRecords())
+        {
+            const std::string k = rec.value("k", "");
+            WmDetection d;
+            WmDecision o;
+            if (k == "d" && CWorldModel::detectionFromJson(rec, d)) r.noteDetection(d);
+            else if (k == "t" && CWorldModel::detectionFromJson(rec, d)) r.restoreTombstone(d);
+            else if (k == "o" && CWorldModel::decisionFromJson(rec, o)) r.noteDecision(o);
+        }
+        r.recompute();
+        CHECK_EQ(r.digestInput(), m.digestInput());
+        CHECK_EQ(r.tombstoneCount(), (size_t) 1);
+        CHECK_TRUE(!r.targets().empty() && r.targets()[0].st == WmState::Dismissed);
+        done(before, "log records replay");
     }
     return passed;
 }

@@ -387,7 +387,7 @@ void CEventBus::heard (const std::string& party, const int64_t now_mono)
 {
     auto it = m_last_heard.find(party);
     const bool back = it != m_last_heard.end() &&
-                      now_mono - it->second >= CEvDelivery::EV_BACK_SILENCE_MS;
+                      now_mono - it->second >= m_back_silence_ms;
     m_last_heard[party] = now_mono;
     // "back" = heard again after a silence; ordinary traffic from a
     // party whose ack is still in its 200 ms batch is not a link loss

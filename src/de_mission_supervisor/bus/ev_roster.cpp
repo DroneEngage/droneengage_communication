@@ -3,6 +3,8 @@
  * @brief P4A-07: CEvRoster - the fleet roster table + peer state machine.
  */
 
+#include <algorithm>
+
 #include "ev_roster.hpp"
 
 using namespace de::mission_supervisor::bus;
@@ -29,6 +31,10 @@ void CEvRoster::setRates (const double roster_hz, const int64_t lost_ms)
 {
     if (roster_hz > 0.0) m_hz = roster_hz;
     if (lost_ms > 0) m_lost_ms = lost_ms;
+    // lost must sit well past stale (3 periods): at a slow roster rate
+    // (0.2 Hz -> stale 15 s) a fixed 15 s lost would swallow the stale
+    // state entirely
+    m_lost_ms = std::max(m_lost_ms, 2 * staleMs());
 }
 
 
@@ -83,7 +89,9 @@ CEvRoster::note (const Json_de& ms, const std::string& sd,
     p.rx_mono = rx_mono;
     p.state   = (beacon && (was == EvPeerState::STALE || !known))
               ? EvPeerState::STALE : EvPeerState::ALIVE;
-    if (known && was == EvPeerState::LOST)
+    // LOST -> ALIVE is "back"; STALE -> ALIVE is reported too so the
+    // journal shows the recovery of every "stale" it showed
+    if (known && was != EvPeerState::ALIVE && p.state == EvPeerState::ALIVE)
         out.push_back({src, p.entry.value("role", std::string()),
                        was, EvPeerState::ALIVE});
     return out;

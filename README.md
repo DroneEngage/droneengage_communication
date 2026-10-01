@@ -143,3 +143,30 @@ Dependency Files: /path/to/build/src/CMakeFiles/OUTPUT_BINARY.dir/*.d
 ```
 
 The binary will be available at `bin/de_comm` and Debian packages in the `build/` directory.
+
+## Unit Tests
+
+The standalone logic tests live in `src/test/` (no de_comm objects, no
+server needed):
+
+```bash
+make -C src/test test
+```
+
+### Shared conformance vectors
+
+Some C++ cores have a TypeScript twin in the webclient
+(`droneengage_webclient_react`), e.g. the P4A-08 world model
+(`wm_core` ↔ `src/js/core/mission/worldModel.ts`). Both are pinned by
+the same vector files, authored in the webclient under
+`src/js/core/mission/__fixtures__/` and copied here to
+`src/test/fixtures/`. After the vectors change in the webclient, sync
+and re-run:
+
+```bash
+src/test/sync_fixtures.sh            # default: the sibling webclient checkout
+src/test/sync_fixtures.sh /path/to/droneengage_webclient_react
+make -C src/test test
+```
+
+Commit the synced files together with the change that needs them.

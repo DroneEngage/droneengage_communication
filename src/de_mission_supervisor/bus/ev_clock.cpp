@@ -10,6 +10,13 @@ using namespace de::mission_supervisor::bus;
 
 void CEvClock::onConnectPush (const int64_t ts_ms, const int64_t rx_mono_ms)
 {
+    // a reconnect while a precise sync is still fresh keeps it: the push
+    // is coarse (one-way delay unknown) and the burst that follows the
+    // connect refines anyway - a flapping link must not keep degrading a
+    // ms-accurate offset to the 2 s coarse bound
+    if (m_synced && rx_mono_ms - m_last_sync_ms <= EV_CLOCK_FRESH_MS &&
+        m_err_ms < EV_CLOCK_COARSE_ERR_MS)
+        return;
     // CLOCK.md T2.1: coarse sync - offset = ts - rx_mono, the one-way
     // transit is unknown so the error bound is EV_CLOCK_COARSE_ERR_MS.
     // The first ping burst refines it right away.
@@ -29,15 +36,29 @@ bool CEvClock::onPong (const int64_t tx_mono_ms, const int64_t rx_mono_ms,
     const int64_t rtt = rx_mono_ms - tx_mono_ms;
     if (rtt < 0 || rtt > EV_CLOCK_RTT_SANE_MS) return false;
 
-    if (bid != 0 && bid == m_burst_id && m_burst_best >= 0 &&
-        rtt >= m_burst_best)
-        return false;               // not the burst's best so far
-    m_burst_id   = bid;             // bid 0 = a lone ping: its own burst
-    m_burst_best = rtt;
+    if (bid != 0)
+    {
+        if (bid != m_burst_id)
+        {
+            // a new burst: the spike reference becomes the previous
+            // burst's best round trip, adopted or not - a path that got
+            // slower for a whole burst is the new normal, not a spike
+            // (an all-time minimum would reject every sample for 10 min
+            // after a LAN -> 4G switch and flap tq 2 -> 1 -> 2)
+            if (m_burst_id > 0 && m_burst_best >= 0)
+                m_ref_rtt_ms = m_burst_best;
+            m_burst_id   = bid;
+            m_burst_best = -1;
+        }
+        if (m_burst_best >= 0 && rtt >= m_burst_best)
+            return false;           // not the burst's best so far
+        m_burst_best = rtt;
+    }
+    // bid 0 = a lone (watchdog) ping: its own sample, no burst bookkeeping
 
     // spike gate: while the last sync is still fresh a sample far worse
-    // than the best we ever saw is queueing delay - the old offset stays
-    // (in holdover every sample is welcome: it beats drifting)
+    // than the reference (the last burst's best) is queueing delay - the
+    // old offset stays (in holdover every sample is welcome)
     if (m_synced && m_ref_rtt_ms >= 0 &&
         rx_mono_ms - m_last_sync_ms <= EV_CLOCK_FRESH_MS &&
         rtt > std::max(m_ref_rtt_ms * EV_CLOCK_SPIKE_MULT,

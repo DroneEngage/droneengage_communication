@@ -44,6 +44,12 @@ struct SvEvEnvelope
     Json_de     p;              // payload object
     std::string tgt;            // world-model target link (P4A-08)
     bool        ack = false;    // sender wants acks (P4A-05)
+    // P4F-03 sticky facts: st==1 marks a fact (never TTL-expires, deduped
+    // by the fact store, fq = per-(src,run) fact sequence). rl names the
+    // relaying party on a fact replay - present only on replays.
+    int         st = 0;
+    int64_t     fq = 0;
+    std::string rl;
 
     /// the wire "ms" object (PROTOCOL.md section 1090)
     Json_de toJson () const;

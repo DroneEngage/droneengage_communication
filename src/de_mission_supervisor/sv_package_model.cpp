@@ -248,6 +248,8 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
         if (s.on_timeout != "continue" && s.on_timeout != "end")
             fail(path, "unknown on_timeout '" + s.on_timeout + "'");
         if (j.contains("when")) s.when = j["when"];   // P4A-02, copied as-is
+        // P4F-01: the fact-age bound (sticky events only; -1 = none)
+        s.max_age_s = optInt(j, "max_age_s", -1);
     }
     else if (k == "branch")
     {
@@ -257,6 +259,8 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
         if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
         s.then_mission = reqString(j, path.c_str(), "then");
         s.else_mission = optString(j, "else", "standby");
+        // P4F-01: the fact-age bound on if_event
+        s.max_age_s = optInt(j, "max_age_s", -1);
     }
     else if (k == "emit")
     {

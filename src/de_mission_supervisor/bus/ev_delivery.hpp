@@ -43,6 +43,16 @@
  * as age + (mono_now - mono_saved) and restaggers resends at 1/s; a new
  * boot means the elapsed time is unknown - every event is reported
  * UNDELIVERED (why "reboot") and dropped.
+ *
+ * P4F-03 sticky facts (env.st == 1): a fact never TTL-expires and never
+ * reports UNDELIVERED "ttl"/"reboot" - it is retried on the same
+ * 1/2/4/8/10 s cadence until every expected party acked; after
+ * EV_FACT_SLOW_MS without a new ack the interval grows to
+ * EV_FACT_TAIL_MS. A fact stops only at run end (reset) or when the
+ * party leaves the binding (removeParty). Parties the roster marks lost
+ * are skipped at send time (is_lost); "back" catch-up covers them.
+ * Restored across a new boot a fact keeps its pending set and restarts
+ * the retry schedule (its persisted fq survives on the envelope).
  */
 
 #include <cstdint>
@@ -89,6 +99,13 @@ class CEvLearnedRecipients : public IEvRecipients
         /// to the live events of that run
         bool note (const std::string& src, const std::string& oh,
                    const std::string& run);
+        /// P4F-03: `party` was authenticated on this run (relay check
+        /// when no binding exists)
+        bool has (const std::string& party, const std::string& run) const
+        {
+            const auto it = m_peers.find(party);
+            return it != m_peers.end() && it->second.run == run;
+        }
         void clear () { m_peers.clear(); }
         void expected (const std::string& run,
                        std::set<std::string>& out) const override;
@@ -140,10 +157,17 @@ class CEvDelivery
         /// silence after which a party heard again counts as "back":
         /// more than two missed 5 s presence beacons (CEventBus)
         static constexpr int64_t EV_BACK_SILENCE_MS  = 12000;
+        /// P4F-03: after 5 min without a new ack a sticky event's retry
+        /// interval grows to EV_FACT_TAIL_MS
+        static constexpr int64_t EV_FACT_SLOW_MS   = 300000;
+        static constexpr int64_t EV_FACT_TAIL_MS   = 30000;
 
         std::function<void (const EvDeliveryReport&)> on_report;
         /// the table is full of still-live undelivered events - journal
         std::function<void ()>                        on_table_full;
+        /// P4F-03: roster-lost check - sticky retries skip lost parties
+        /// (set by the bus from its recipients sources)
+        std::function<bool (const std::string&)>      is_lost;
 
         /// a published event starts tracking; an empty `expected` keeps
         /// it open for late joiners until its TTL. now_mono = sender
@@ -171,6 +195,10 @@ class CEvDelivery
         /// retry is rescheduled EV_ACK_GRACE_MS out. Returns the count.
         size_t join (const std::string& party, const std::string& run,
                      const int64_t now_mono);
+
+        /// P4F-03: the party left the binding - it owes nothing any more;
+        /// an event whose pending set drains this way reports DELIVERED
+        void removeParty (const std::string& party, const int64_t now_mono);
 
         /// the party set currently missing for `id` (status/tests)
         std::set<std::string> pendingOf (const std::string& id) const;
@@ -215,9 +243,16 @@ class CEvDelivery
             bool                   delivered_reported = false;
             /// ever had a party to wait for (NO_RECIPIENTS otherwise)
             bool                   had_recipients = false;
+            /// P4F-03: a sticky fact - no TTL expiry, survives reboot,
+            /// 30 s retry tail after EV_FACT_SLOW_MS without a new ack
+            bool                   sticky = false;
+            /// the last ack that shrank pending (drives the fact tail)
+            int64_t                last_ack_mono = 0;
         };
 
         int64_t retryGap (const int idx) const;
+        /// the due gap for this entry now (facts slow to the 30 s tail)
+        int64_t retryGapFor (const Tracked& t, const int64_t now_mono) const;
         void report (Tracked& t, const bool delivered, const char* why,
                      const int64_t now_mono);
         /// pending just emptied: DELIVERED (late on a re-opened event)

@@ -104,7 +104,11 @@ static std::string svBootId ()
 {
     static const std::string cached = [] ()
     {
-        std::ifstream f("/proc/sys/kernel/random/boot_id");
+        // P4F-03 harness hook: a test points DE_BOOT_ID_FILE at a file it
+        // rewrites to simulate a reboot without rebooting the machine
+        const char* path = ::getenv("DE_BOOT_ID_FILE");
+        std::ifstream f((path != nullptr && path[0] != '\0')
+                        ? path : "/proc/sys/kernel/random/boot_id");
         std::string id;
         std::getline(f, id);
         return id;
@@ -244,6 +248,9 @@ void CSupervisor::init ()
         errorToGcs(text, NOTIFICATION_TYPE_WARNING);
     };
     m_bus.boot_id = [] () { return svBootId(); };
+    // P4F-02: the fact store stamps the same id - a restored evidence
+    // block with a different boot marks its facts age_unknown
+    m_core.setBootId(svBootId());
     m_bus.deliver = [this] (const bus::SvEvEnvelope& e)
     {
         m_bus_pending.push(e);
@@ -269,6 +276,14 @@ void CSupervisor::init ()
     {
         const int64_t n = nowMs();
         return m_clock.tq(n) >= 1 ? m_clock.nowFleet(n) : 0;
+    };
+    // P4F-03: sticky dedupe consults the held-fact index (and the
+    // world-model detection store - a capped-away id stays a duplicate
+    // through its tombstone) instead of only the 30-min id cache
+    m_bus.fact_known = [this] (const std::string& id)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        return m_facts.known(id) || m_wm.hasDetection(id);
     };
     // P4A-07: the roster is a recipients source - it contributes the
     // non-lost peers it knows and keeps LOST parties out of pending
@@ -426,6 +441,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             m_bus.resetAll();
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
+            factsResetLocked();         // P4F-03: coverage + sync too
             // P4A-09: a PREPARE binding persisted with the package file
             // restores too - the unit is READY-for-run again and a GCS
             // restart's STATUS sees it
@@ -460,6 +476,12 @@ void CSupervisor::loadPackageFileAtBoot ()
                 if (saved_run.contains("wm"))
                     m_wm.restoreJson(saved_run["wm"]);
                 wmReplayLogLocked(saved_run.value("run", std::string()));
+                // P4F-03: the fact coverage + non-detection replay copies
+                // survive; detection envelopes rebuild from the restored
+                // world-model records after onRestoreRun (below)
+                if (saved_run.contains("facts") &&
+                    saved_run["facts"].is_object())
+                    m_facts.restoreState(saved_run["facts"]);
             }
         }
         journalAppend(std::string("boot: v2 package restored - READY (no FC upload)") +
@@ -691,6 +713,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
+            factsResetLocked();         // P4F-03: coverage + sync too
         }
         // engine switched to v2: v1 event/servo commands can never fire
         de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -983,6 +1006,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             m_bus.resetAll();           // P4A-04: fleet state dies with it
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
+            factsResetLocked();         // P4F-03: coverage + sync too
             opResetLocked();            // P4A-09: the binding/sched too
         }
         // don't drop the persisted package if the unload was rejected -
@@ -1099,6 +1123,7 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
                 // P4A-08: a new run id is a new world - the buffered
                 // pre-START events re-enter below and seed it fresh
                 wmResetLocked();
+                factsResetLocked();         // P4F-03 too
                 m_wm_diverge_since.clear();
                 m_wm_diverged.clear();
                 m_persist_dirty = true; // bus_seq in the next run write
@@ -1158,6 +1183,10 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
         run    = m_op_prepare.run;
         if (ok)
         {
+            // P4F-03: parties dropped by the new binding owe their
+            // pending events no more (captured before m_op_bind moves)
+            const std::set<std::string> prev_bound =
+                busContextLocked().bound;
             m_op_bound = true;
             m_op_run   = run;
             m_op_bind  = m_op_prepare.bind;
@@ -1168,6 +1197,12 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
             parties.insert(
                 de::CAndruavUnitMe::getInstance().getUnitInfo().party_id);
             m_roster.setBinding(parties);
+            for (const std::string& p : prev_bound)
+                if (!parties.count(p))
+                {
+                    m_bus.onPartyRemoved(p);
+                    m_fsync.dropPeer(p);
+                }
             hash = m_core.hasPackage() ? m_core.package().hash : "";
             m_status_dirty = true;
             journalAppend("PREPARE " + run + " - bound as " +
@@ -1480,6 +1515,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
                 m_roster.clear();           // P4A-07: peers die with it
                 wmResetLocked();            // P4A-08: the model (+ its log) too
+            factsResetLocked();         // P4F-03: coverage + sync too
                 opResetLocked();            // P4A-09: binding/sched too
                 m_resync.active = false;
                 unloaded = true;
@@ -1657,6 +1693,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
                     m_roster.clear();           // P4A-07: peers die with it
                     wmResetLocked();            // P4A-08: the model (+ its log) too
+            factsResetLocked();         // P4F-03: coverage + sync too
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -2089,24 +2126,69 @@ bus::EvBusContext CSupervisor::busContextLocked () const
              it != pkg.fleet["event_ttl"].end(); ++it)
             if (it.value().is_number())
                 ctx.event_ttl[it.key()] = it.value().get<int64_t>();
+    // P4F-03: the sticky list the RECEIVER trusts - the declared set
+    // plus every target event (a detection is implicitly a fact, X1)
+    if (pkg.fleet.is_object())
+    {
+        if (pkg.fleet.contains("event_sticky") &&
+            pkg.fleet["event_sticky"].is_array())
+            for (const Json_de& n : pkg.fleet["event_sticky"])
+                if (n.is_string())
+                    ctx.event_sticky.insert(n.get<std::string>());
+        if (pkg.fleet.contains("event_targets") &&
+            pkg.fleet["event_targets"].is_object())
+            for (auto it = pkg.fleet["event_targets"].begin();
+                 it != pkg.fleet["event_targets"].end(); ++it)
+                ctx.event_sticky.insert(it.key());
+    }
+    // P4A-09: the bound parties (incl. self) - the relay rule's "src is
+    // a bound party of this run"
+    if (m_op_bound)
+    {
+        for (const auto& kv : m_op_bind) ctx.bound.insert(kv.first);
+        ctx.bound.insert(ctx.src);
+    }
     return ctx;
 }
 
 
 void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
 {
+    // P4F-03: the fact-sync messages are never latched, never facts and
+    // never enter the lanes - the sync engine handles them here
+    if (e.n == "sys.facts.req" || e.n == "sys.facts.done")
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const int64_t now = nowMs();
+        if (e.n == "sys.facts.req")
+            factServeRequestLocked(e, now);
+        else
+            m_fsync.noteDone(e.src,
+                             (e.p.is_object() ? e.p.value("sent", (int64_t) 0)
+                                              : (int64_t) 0), now);
+        return;
+    }
+
     // an accepted 1090 event enters the same event path a legacy
     // Sync_EventFire takes - both lanes, one lock
     const std::string name = svEventLatchName(e.n);
     SvEventMeta meta;
-    meta.src  = e.src;
-    meta.role = e.role;
-    meta.t    = e.t;
-    meta.tgt  = e.tgt;
+    meta.src    = e.src;
+    meta.role   = e.role;
+    meta.t      = e.t;
+    meta.tgt    = e.tgt;
+    meta.id     = e.id;      // P4F-02: fact ordering key
+    meta.age_ms = e.age;     // P4F-02: freshness at receipt
+    meta.fq     = e.fq;      // P4F-03: the author's fact sequence
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const int64_t now = nowMs();
+        // P4F-03: every held fact (own publishes ride this path too)
+        // joins the replay index + coverage BEFORE the lanes see it -
+        // a fact the core later drops stays covered deliberately
+        if (e.st == 1 && m_facts.note(e))
+            m_persist_dirty = true;      // the fact index rides the run file
         cmds = m_core.onEvent(name, e.p, e.src, now, meta);
         std::vector<SvCommand> sc =
             m_sensor_lane.onEvent(name, e.p, e.src, now, meta);
@@ -2227,6 +2309,8 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
     if (!world::wmDetectionFromEvent(e.p, e.id, e.src, (double) e.t,
                                    cls, d))
         return;
+    d.fq = e.fq;                            // P4F-03: replay metadata
+    d.n  = e.n;
     if (!m_wm.noteDetection(d)) return;         // dedupe by envelope id
     (void) now; (void) cmds;
     // W8: one append-log line (not a full run-file rewrite), and the
@@ -2421,6 +2505,268 @@ void CSupervisor::wmDivergenceLocked (const int64_t now)
         if (!seen.count(it->first)) it = m_wm_diverge_since.erase(it);
         else ++it;
     }
+}
+
+
+// -------------------------------------------- P4F-03: fact sync + serve
+
+const std::string& CSupervisor::factDigestLocked ()
+{
+    // same convention as the "wm" digest: 16 hex of the SHA-256 over
+    // the canonical coverage text (svSha256Hex returns "sha256:..." -
+    // substr(7) drops the prefix)
+    if (m_fx_gen != m_facts.cover().generation() || m_fx_digest.empty())
+    {
+        m_fx_digest = svSha256Hex(m_facts.cover().encode()).substr(7, 16);
+        m_fx_gen    = m_facts.cover().generation();
+    }
+    return m_fx_digest;
+}
+
+
+void CSupervisor::factDivergenceLocked (const int64_t now)
+{
+    const std::string own = factDigestLocked();
+    const std::vector<std::string> peers = m_roster.alive();
+    std::set<std::string> seen;
+    for (const std::string& party : peers)
+    {
+        const Json_de* e = m_roster.entry(party);
+        const std::string peer_fx =
+            (e && e->is_object() && e->contains("fx") &&
+             (*e)["fx"].is_string()) ? (*e)["fx"].get<std::string>() : "";
+        if (peer_fx.empty()) continue;          // a pre-P4F peer
+        seen.insert(party);
+        if (peer_fx == own)
+        {
+            if (m_fact_diverged.erase(party))
+                journalAppend("FACT_DIVERGE " + party + " cleared");
+            m_fact_diverge_since.erase(party);
+            continue;
+        }
+        const int64_t since =
+            m_fact_diverge_since.emplace(party, now).first->second;
+        if (now - since >= 10000 && m_fact_diverged.insert(party).second)
+            journalAppend("FACT_DIVERGE " + party);
+    }
+    for (auto it = m_fact_diverge_since.begin();
+         it != m_fact_diverge_since.end(); )
+    {
+        if (!seen.count(it->first)) it = m_fact_diverge_since.erase(it);
+        else ++it;
+    }
+}
+
+
+std::vector<bus::EvFactPeer> CSupervisor::factPeersLocked (
+    const bus::EvBusContext& ctx) const
+{
+    std::vector<bus::EvFactPeer> out;
+    std::set<std::string> listed;
+    for (const std::string& party : m_roster.alive())
+    {
+        const Json_de* e = m_roster.entry(party);
+        bus::EvFactPeer p;
+        p.party = party;
+        if (e && e->is_object())
+        {
+            if (e->contains("fx") && (*e)["fx"].is_string())
+                p.fx = (*e)["fx"].get<std::string>();
+            if (e->contains("fn") && (*e)["fn"].is_number())
+                p.fn = (*e)["fn"].get<int64_t>();
+        }
+        listed.insert(party);
+        out.push_back(std::move(p));
+    }
+    // known GCS parties: bound to the run but never roster-live (the GCS
+    // does not send rosters) - asked after every vehicle
+    for (const std::string& party : ctx.bound)
+        if (!listed.count(party) && party != ctx.src)
+        {
+            bus::EvFactPeer p;
+            p.party = party;
+            p.gcs   = true;
+            out.push_back(std::move(p));
+        }
+    return out;
+}
+
+
+void CSupervisor::factSyncTickLocked (const int64_t now,
+                                      const bus::EvBusContext& ctx)
+{
+    if (!ctx.active || ctx.src.empty()) return;
+
+    // responder side first: the paced replay queue (10/s per requester)
+    // drains here; a queue that empties ends with sys.facts.done
+    {
+        std::string party;
+        bus::SvEvEnvelope env;
+        while (m_fsync.pollServe(now, party, env))
+            m_bus.sendFactReplay(env, party);
+    }
+    for (const std::string& party : m_fsync.serveParties())
+    {
+        const int64_t sent = m_fsync.serveDone(party);
+        if (sent >= 0)
+        {
+            m_bus.sendSys("sys.facts.done",
+                          Json_de{{"sent", sent}}, party);
+            journalAppend("FACT_SERVE " + party + " sent=" +
+                          std::to_string(sent));
+        }
+    }
+
+    // requester side: only while the run is up (READY/RUNNING/PAUSED);
+    // FAULT/STOPPED neither asks nor serves
+    const SvEngineState st = m_core.engineState();
+    if (st != SvEngineState::READY && st != SvEngineState::RUNNING &&
+        st != SvEngineState::PAUSED)
+        return;
+    const std::string my_fx = m_facts.cover().count() > 0
+                              ? factDigestLocked() : "";
+    const std::vector<bus::EvFactPeer> peers = factPeersLocked(ctx);
+    const std::string resp = m_fsync.nextResponder(peers, my_fx, now);
+    if (resp.empty()) return;
+    std::string resp_fx;
+    for (const bus::EvFactPeer& p : peers)
+        if (p.party == resp) { resp_fx = p.fx; break; }
+    m_bus.sendSys("sys.facts.req",
+                  Json_de{{"have", m_facts.haveJson()}}, resp);
+    m_fsync.noteRequested(resp, resp_fx, now);
+    journalAppend("FACT_REQ " + resp);
+}
+
+
+void CSupervisor::factServeRequestLocked (const bus::SvEvEnvelope& e,
+                                          const int64_t now)
+{
+    // a unit never serves while its own run is FAULT/STOPPED
+    const SvEngineState st = m_core.engineState();
+    if (st == SvEngineState::FAULT || st == SvEngineState::STOPPED)
+        return;
+    // at most one request per requester per 3 s
+    if (m_fsync.requestSpam(e.src, now))
+    {
+        journalAppend("BUS_DROP rate sys.facts.req from " + e.src);
+        return;
+    }
+    bus::EvCoverMap have;
+    const Json_de hv = (e.p.is_object() && e.p.contains("have"))
+                       ? e.p["have"] : Json_de{};
+    if (!hv.is_object() || !bus::CEvCover::parseHave(hv, have))
+    {
+        journalAppend("BUS_DROP parse sys.facts.req from " + e.src);
+        return;
+    }
+    // resolve each missing key: non-detection replays live in the fact
+    // index; detection payloads belong to the world-model store (live
+    // detections + tombstones both serve)
+    std::vector<bus::SvEvEnvelope> envs;
+    const bus::EvBusContext ctx = busContextLocked();
+    for (const auto& key : m_facts.missingFor(have))
+    {
+        const bus::SvEvEnvelope* env = m_facts.envOf(key.first, key.second);
+        if (env != nullptr)
+        {
+            envs.push_back(*env);
+            continue;
+        }
+        const std::string* did = m_facts.detIdOf(key.first, key.second);
+        if (did == nullptr) continue;         // deliberately forgotten
+        const world::WmDetection* d = wmDetection(*did);
+        if (d != nullptr) envs.push_back(factEnvelopeFor(*d, ctx));
+    }
+    m_fsync.queueServe(e.src, std::move(envs));
+}
+
+
+const world::WmDetection* CSupervisor::wmDetection (const std::string& id) const
+{
+    const auto it = m_wm.detections().find(id);
+    if (it != m_wm.detections().end()) return &it->second;
+    const auto tt = m_wm.tombstones().find(id);
+    return tt == m_wm.tombstones().end() ? nullptr : &tt->second;
+}
+
+
+bus::SvEvEnvelope CSupervisor::factEnvelopeFor (const world::WmDetection& d,
+    const bus::EvBusContext& ctx) const
+{
+    bus::SvEvEnvelope e;
+    e.v     = 1;
+    e.op    = ctx.op;
+    e.oh    = ctx.op_hash;
+    e.run   = ctx.run;
+    e.id    = d.id;
+    e.src   = d.src;
+    e.seq   = d.fq > 0 ? d.fq : 1;    // replayed seq is not consumed
+    e.t     = (int64_t) d.t;
+    e.age   = 0;
+    e.ttl_s = 86400;
+    e.n     = d.n;
+    e.p     = d.p.is_object() ? d.p : Json_de::object();
+    e.tgt   = d.cls;
+    e.st    = 1;
+    e.fq    = d.fq;
+    e.ack   = true;
+    return e;
+}
+
+
+bus::SvEvEnvelope CSupervisor::factEnvelopeFor (const SvFact& f,
+    const bus::EvBusContext& ctx) const
+{
+    bus::SvEvEnvelope e;
+    e.v     = 1;
+    e.op    = ctx.op;
+    e.oh    = ctx.op_hash;
+    e.run   = ctx.run;
+    e.id    = f.id.empty() ? bus::evMakeUuid4() : f.id;
+    e.src   = f.src;
+    e.role  = f.role;
+    e.seq   = f.fq > 0 ? f.fq : 1;
+    e.t     = f.t;
+    e.age   = 0;
+    e.ttl_s = 86400;
+    e.n     = f.name;
+    if (!f.payload_json.empty())
+    {
+        const Json_de p = Json_de::parse(f.payload_json, nullptr, false);
+        e.p = p.is_object() ? p : Json_de::object();
+    }
+    else
+        e.p = Json_de::object();
+    e.st    = 1;
+    e.fq    = f.fq;
+    e.ack   = true;
+    return e;
+}
+
+
+void CSupervisor::factsRebuildLocked ()
+{
+    // after a run-state restore: coverage came back from the persisted
+    // "have"; rebuild the replay copies - non-detection facts from the
+    // evidence store, detections from the world model (its store owns
+    // detection payloads)
+    const bus::EvBusContext ctx = busContextLocked();
+    for (const SvFact& f : m_core.evidence().stickyFacts())
+        m_facts.note(factEnvelopeFor(f, ctx));
+    for (const auto& kv : m_wm.detections())
+        m_facts.note(factEnvelopeFor(kv.second, ctx));
+    m_fx_digest.clear();                // the cover may have grown
+}
+
+
+void CSupervisor::factsResetLocked ()
+{
+    m_facts.clear();
+    m_fsync.clear();
+    m_fact_diverge_since.clear();
+    m_fact_diverged.clear();
+    m_fx_digest.clear();
+    m_fx_gen = 0;
 }
 
 
@@ -2717,6 +3063,8 @@ void CSupervisor::rosterTickLocked (const int64_t now,
         m_roster_sig.clear();
         m_wm_diverge_since.clear();
         m_wm_diverged.clear();
+        m_fact_diverge_since.clear();
+        m_fact_diverged.clear();
         return;
     }
     // P4A-08: digest mismatch watch - only in a live run (READY carries
@@ -2728,6 +3076,10 @@ void CSupervisor::rosterTickLocked (const int64_t now,
         m_wm_diverge_since.clear();
         m_wm_diverged.clear();
     }
+    // P4F-03: the fact watch runs in READY too - a late unit starts
+    // catching up on peer facts before START commits
+    factDivergenceLocked(now);
+    factSyncTickLocked(now, ctx);
     const std::string sig = std::string(svEngineStateName(st)) + "|" +
                             m_core.activeMissionId() + "|" +
                             svMissionStateName(m_core.missionState());
@@ -2811,6 +3163,17 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     // tid:state:member_count lines; peers journal WM_DIVERGE on a
     // sustained mismatch
     ms["wm"] = wmDigestLocked();
+    // P4F-03: fact coverage - fx = 16-hex sha256 over the canonical
+    // "src:lo-hi,..." text, fn = facts held. Both omitted when fn == 0
+    // (compact form; + <= 40 B otherwise)
+    {
+        const int64_t fn = m_facts.cover().count();
+        if (fn > 0)
+        {
+            ms["fx"] = factDigestLocked();
+            ms["fn"] = fn;
+        }
+    }
     // SU: the active sensor-lane missions ride the roster as "sensors"
     {
         const Json_de sensors = m_sensor_lane.statusSensors(now);
@@ -3059,6 +3422,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         m_bus.resetAll();           // P4A-04: fleet state dies with it
         m_roster.clear();           // P4A-07: peers die with it
         wmResetLocked();            // P4A-08: the model (+ its log) too
+        factsResetLocked();         // P4F-03: coverage + sync too
         opResetLocked();            // P4A-09: binding/sched die with it
         m_resync.active = false;    // P2-11
     }
@@ -3850,6 +4214,9 @@ void CSupervisor::sendStatus ()
                            {"det", (int64_t) m_wm.detectionCount()},
                            {"dg", wmDigestLocked()},
                            {"div", div}};
+                // P4F-02: the sticky evidence this unit holds
+                j["facts"] = {{"n", (int64_t) m_core.evidence().stickyCount()},
+                              {"bytes", (int64_t) m_core.evidence().stickyBytes()}};
             }
         }
         // P2-08: paged mode - the FC holds only one mission segment
@@ -4400,7 +4767,8 @@ void CSupervisor::persistRunFileNow ()
         if (m_run_finalized) return;
         const SvLoadedSegment* pg =
             (m_paged && m_loaded.valid) ? &m_loaded : nullptr;
-        j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr));
+        j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr),
+                                     nowMs());
         // SU-02: the "sensor" object persists the lane's slots - restored
         // next boot without any FC contact (deadline >= 5 s, pending do
         // re-dispatched with the same action id)
@@ -4412,6 +4780,9 @@ void CSupervisor::persistRunFileNow ()
         {
             j["bus_seq"] = m_bus.busSeq();
             j["bus"] = m_bus.stateJson();   // receiver ordering + ids
+            // P4F-03: fact coverage + non-detection replay copies
+            // (detection envelopes rebuild from the wm sets)
+            j["facts"] = m_facts.stateJson();
             // P4A-08: the live world-model sets ride the append log
             // (de_run.json.wm); only the terminal snapshot embeds them
             if (m_persist_wm_snapshot) j["wm"] = m_wm.toJson();
@@ -4479,6 +4850,7 @@ void CSupervisor::bindSensorLane ()
     // lane's slot mission pointers index into it for the package's life
     m_sensor_lane = CSensorLane();
     m_sensor_lane.bindPackage(&m_core.package());
+    m_sensor_lane.bindEvidence(&m_core.evidence());
     m_pkg_needs_fcb = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;
@@ -4490,6 +4862,7 @@ void CSupervisor::resetSensorLane ()
     // caller holds the lock; the package just went away and the lane's
     // mission pointers index into it - drop everything, unbound
     m_sensor_lane = CSensorLane();
+    m_sensor_lane.bindEvidence(&m_core.evidence());
     m_sensor_stopped = true;
     m_sensor_restored = false;
     m_pkg_needs_fcb = true;
@@ -4522,6 +4895,10 @@ void CSupervisor::restoreSensorLane (const Json_de& saved)
     std::vector<SvCommand> sc;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // P4F-03: every restore path funnels here right after the core's
+        // onRestoreRun - rebuild the replay index from the restored
+        // evidence store + world model (idempotent)
+        factsRebuildLocked();
         if (m_sensor_restored) return;
         m_sensor_restored = true;
         const Json_de sensor = saved.value("sensor", Json_de());

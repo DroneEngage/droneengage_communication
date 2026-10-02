@@ -34,6 +34,8 @@
 #include <vector>
 
 #include "../../de_common/helpers/json_nlohmann.hpp"
+#include <set>
+
 #include "ev_ack.hpp"
 #include "ev_dedupe.hpp"
 #include "ev_delivery.hpp"
@@ -60,6 +62,14 @@ struct EvBusContext
     /// presence - the minimal 5 s beacon stays silent while it is on
     bool        presence_covered = false;
     std::map<std::string, int64_t> event_ttl;
+    /// P4F-03: the package's sticky event names (fleet.event_sticky,
+    /// target-declared included) - the receiver trusts ITS OWN list, not
+    /// the sender's "st" flag; names absent here are normal events even
+    /// when the wire says st:1
+    std::set<std::string> event_sticky;
+    /// P4A-09: the PREPARE binding's parties (incl. self); empty = no
+    /// binding. A relayed fact is accepted only for a bound `src`.
+    std::set<std::string> bound;
 };
 
 class CEventBus
@@ -83,6 +93,10 @@ class CEventBus
         /// P4A-07: fleet ms for the envelope "t" (0 = no fleet time -
         /// the supervisor returns 0 while the clock's tq is 0)
         std::function<int64_t ()>                    now_fleet_ms;
+        /// P4F-03: the fact-store dedupe check (the supervisor's held
+        /// facts; sticky ids outlive the 30-min id cache). Without it
+        /// sticky dedupe falls back to the id cache.
+        std::function<bool (const std::string& id)>  fact_known;
 
         CEventBus ();
 
@@ -144,12 +158,29 @@ class CEventBus
         /// CLEAR / new package / fleet-less package: flush state
         void reset ();
 
+        /// P4F-03: a bound party was removed - it owes no pending event
+        void onPartyRemoved (const std::string& party);
+
+        /// P4F-03: send a sys.* envelope to one party (sys.facts.req /
+        /// sys.facts.done): not a fact, never acked, untracked, and not
+        /// delivered locally. Returns the wire message.
+        Json_de sendSys (const std::string& name, const Json_de& payload,
+                         const std::string& to);
+
+        /// P4F-03: replay a held fact to `to`: the original id/src/fq/p/t
+        /// with "rl" = self and st:1. Untracked - the requester re-asks
+        /// when its coverage still differs.
+        Json_de sendFactReplay (const SvEvEnvelope& fact,
+                                const std::string& to);
         /// CLEAR: drop the per-run sequence too (a fresh package starts
         /// seq at 1 again)
         void resetAll ();
 
         // persisted per-run sequence (sv run_state "bus_seq")
         void            setBusSeq (const int64_t s);
+        /// P4F-03: per-(src,run) fact sequence (bus block "fq")
+        void            setFactSeq (const int64_t s) { m_fact_seq = s; }
+        int64_t         factSeq () const { return m_fact_seq; }
         /// receiver state for the run file: per-source ordering + recent
         /// ids, so a restarted unit neither holds every peer's next event
         /// as a false gap nor re-delivers what it already delivered
@@ -244,6 +275,7 @@ class CEventBus
         std::deque<PreStart> m_pre_start;
 
         int64_t     m_bus_seq   = 0;    // per-run seq, persisted
+        int64_t     m_fact_seq  = 0;    // P4F-03: per-run fact seq (fq)
         bool        m_dirty     = false;
 
         EvBusContext m_ctx;             // last synced context

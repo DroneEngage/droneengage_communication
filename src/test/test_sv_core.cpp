@@ -3335,6 +3335,221 @@ bool test_p211_atomic_writer ()
 }
 
 
+// ------------------------------------------------------------------
+// TASK-P4F-02: the fact store drives gates and the run file
+
+// TEST_PACKAGE upgraded to schema 2.2: drop.ready is a sticky fact and
+// the seq-3 gate.hold bounds its freshness (max_age_s >= 0 only)
+static SvPackage loadFactsPackage (const int64_t max_age_s)
+{
+    Json_de j = Json_de::parse(TEST_PACKAGE);
+    j["schema"] = "de.package/2.2";
+    j["op_hash"] = "sha256:op";
+    j["fleet"] = {{"event_sticky", Json_de::array({"drop.ready"})},
+                  {"event_ttl", Json_de::object({{"ev.alert", 30}})}};
+    if (max_age_s >= 0)
+        for (Json_de& row : j["manifest"])
+            if (row.value("kind", "") == "gate.hold")
+                row["max_age_s"] = max_age_s;
+    return svPackageFromJson(j);
+}
+
+static int startRunWith (CSupervisorCore& sv, const SvPackage& pkg)
+{
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) return c.nav_id;
+    return -1;
+}
+
+
+bool test_p4f02_sticky_fact_journal ()
+{
+    std::cout << "Testing: P4F-02 sticky fact journal + payload kept..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunWith(sv, loadFactsPackage(-1));
+    sv.onNavResult(nav_id, true, "", 0);
+
+    SvEventMeta meta;
+    meta.src = "u2"; meta.id = "abcdef01-0000-4000-8000-000000000000";
+    meta.age_ms = 500;
+    std::vector<SvCommand> cmds =
+        sv.onEvent("drop.ready", Json::object({{"x", 7}}), "u2", 2000, meta);
+    ASSERT_TRUE(hasJournalContaining(cmds, "FACT_NEW drop.ready src=u2 id=abcdef01"));
+    ASSERT_TRUE(sv.evidence().hasFact("drop.ready"));
+    ASSERT_EQ(sv.evidence().fact("drop.ready")->payload_json, "{\"x\":7}");
+
+    // a TTL event latches the same as always - no FACT_NEW, no payload
+    cmds = sv.onEvent("ev.alert", Json::object(), "u2", 2100, meta);
+    ASSERT_FALSE(hasJournalContaining(cmds, "FACT_NEW ev.alert"));
+    ASSERT_TRUE(sv.isLatched("ev.alert"));
+    ASSERT_FALSE(sv.evidence().hasFact("ev.alert"));
+    ASSERT_EQ(sv.evidence().stickyCount(), 1u);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p4f02_gate_max_age ()
+{
+    std::cout << "Testing: P4F-02 age-bounded gate (fresh/stale fact)..." << std::endl;
+
+    // a stale fact (age > max_age_s) leaves the gate blocked + FACT_STALE
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunWith(sv, loadFactsPackage(60));
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);                       // holding at the gate
+
+        SvEventMeta meta;
+        meta.src = "u2"; meta.id = "i1"; meta.age_ms = 90000;   // 90 s old
+        std::vector<SvCommand> cmds =
+            sv.onEvent("drop.ready", Json::object(), "u2", 400, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_STALE g drop.ready"));
+        ASSERT_TRUE(sv.waitStatus(400).is_object());  // still waiting
+
+        // a fresh-enough fact from another source releases it
+        meta.src = "u3"; meta.id = "i2"; meta.age_ms = 5000;
+        cmds = sv.onEvent("drop.ready", Json::object(), "u3", 500, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+    }
+
+    // a fact fresh at release stays released - it never re-blocks as it
+    // ages (m_hold_acted guards the row)
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunWith(sv, loadFactsPackage(60));
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);
+
+        SvEventMeta meta;
+        meta.src = "u2"; meta.id = "i1"; meta.age_ms = 30000;   // 30 s old
+        std::vector<SvCommand> cmds =
+            sv.onEvent("drop.ready", Json::object(), "u2", 400, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+
+        // far past the bound: a repeated current at the same seq must not
+        // re-block or re-release
+        cmds = sv.onFcCurrent(3, 400 + 120000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p4f02_gate_fact_before_arrival ()
+{
+    std::cout << "Testing: P4F-02 fact latched before the gate arms..." << std::endl;
+
+    // the fact arrives while the FC is still on the approach leg - when
+    // current reaches the hold row the store already has it
+    CSupervisorCore sv;
+    const int nav_id = startRunWith(sv, loadFactsPackage(60));
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+
+    SvEventMeta meta;
+    meta.src = "u2"; meta.id = "i1"; meta.age_ms = 5000;
+    std::vector<SvCommand> cmds =
+        sv.onEvent("drop.ready", Json::object(), "u2", 200, meta);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+
+    cmds = sv.onFcCurrent(3, 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p4f02_evidence_persist_restore ()
+{
+    std::cout << "Testing: P4F-02 fact persistence across a reboot..." << std::endl;
+
+    CSupervisorCore live;
+    live.setBootId("boot-A");
+    const int nav_id = startRunWith(live, loadFactsPackage(60));
+    live.onNavResult(nav_id, true, "", 0);
+    live.onFcCurrent(1, 100);
+
+    SvEventMeta meta;
+    meta.src = "u2"; meta.id = "i1"; meta.age_ms = 10000;
+    live.onEvent("drop.ready", Json::object({{"x", 1}}), "u2", 5000, meta);
+    live.onEvent("ev.quiet", Json::object(), "u2", 5200, meta);   // TTL latch
+
+    Json_de saved = live.serializeRunState(nullptr, 1700000000, 6000);
+    ASSERT_TRUE(saved.contains("evidence"));
+    ASSERT_EQ(saved["evidence"]["boot"], "boot-A");
+    ASSERT_EQ(saved["evidence"]["facts"].size(), 1u);  // sticky only
+
+    // same boot: receipt fields restore verbatim - at mono 7000 the fact
+    // is 10000 + (7000-5000) = 12 s old, inside the 60 s bound
+    {
+        CSupervisorCore sv;
+        sv.setBootId("boot-A");
+        sv.onPackageLoaded(loadFactsPackage(60));
+        std::vector<SvCommand> cmds =
+            sv.onRestoreRun(saved, "auto", true, true, 3, "", 7000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_RESTORED"));
+        ASSERT_TRUE(sv.evidence().isLatched("drop.ready", 60, 7000));
+        // the restored fact is fresh enough - the next event evaluation
+        // (any event re-runs the hold check) releases the armed gate
+        SvEventMeta n2; n2.src = "u9"; n2.id = "zz";
+        cmds = sv.onEvent("sys.ping", Json::object(), "u9", 7100, n2);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+    }
+
+    // a new boot: the age was frozen at the write (10000 + 6000-5000 =
+    // 11 s) and marked unknown - an unconstrained gate still sees the
+    // latch, an age-bounded one does not
+    {
+        CSupervisorCore sv;
+        sv.setBootId("boot-B");
+        sv.onPackageLoaded(loadFactsPackage(60));
+        std::vector<SvCommand> cmds =
+            sv.onRestoreRun(saved, "auto", true, true, 3, "", 7000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_RESTORED"));
+        ASSERT_TRUE(sv.isLatched("drop.ready"));
+        ASSERT_FALSE(sv.isLatched("drop.ready", 60, 7000));
+        // an age_unknown fact cannot release the bounded gate - the
+        // hold stays armed (FACT_STALE journaled, no goto)
+        SvEventMeta n2; n2.src = "u9"; n2.id = "zz";
+        cmds = sv.onEvent("sys.ping", Json::object(), "u9", 7100, n2);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_STALE g drop.ready"));
+    }
+
+    // a pre-P4F run file (no evidence block): the latched names rebuild
+    // the gate evidence - sticky names as age_unknown facts
+    {
+        Json_de old = saved;
+        old.erase("evidence");
+        CSupervisorCore sv;
+        sv.setBootId("boot-B");
+        sv.onPackageLoaded(loadFactsPackage(60));
+        std::vector<SvCommand> cmds =
+            sv.onRestoreRun(old, "auto", true, true, 3, "", 7000);
+        ASSERT_TRUE(sv.isLatched("drop.ready"));       // rebuilt
+        ASSERT_TRUE(sv.isLatched("ev.quiet"));
+        ASSERT_FALSE(sv.isLatched("drop.ready", 60, 7000));  // age unknown
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -3413,6 +3628,11 @@ int main ()
     if (!test_p211_restore_stack_and_latches())   return 1;
     if (!test_p211_restore_guided_pops_frame())   return 1;
     if (!test_p211_atomic_writer())               return 1;
+
+    if (!test_p4f02_sticky_fact_journal())        return 1;
+    if (!test_p4f02_gate_max_age())               return 1;
+    if (!test_p4f02_gate_fact_before_arrival())   return 1;
+    if (!test_p4f02_evidence_persist_restore())   return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

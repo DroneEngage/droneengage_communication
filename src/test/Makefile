@@ -12,6 +12,7 @@ TESTDIR = .
 
 # Source files
 SV_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp \
+             $(SRCDIR)/de_mission_supervisor/sv_evidence.cpp \
              $(SRCDIR)/de_mission_supervisor/sv_core.cpp
 SV_PKG_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp \
                  $(SRCDIR)/de_mission_supervisor/sv_package_io.cpp \
@@ -21,11 +22,15 @@ CAP_SOURCES = $(SRCDIR)/de_broker/de_capability_registry.cpp \
 SV_DISPATCH_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_action_dispatch.cpp \
                       $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
 SV_SENSOR_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp \
+                    $(SRCDIR)/de_mission_supervisor/sv_evidence.cpp \
                     $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
+EVIDENCE_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_evidence.cpp
 EV_BUS_SOURCES = $(SRCDIR)/de_mission_supervisor/bus/ev_envelope.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_dedupe.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_delivery.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_ack.cpp \
+                 $(SRCDIR)/de_mission_supervisor/bus/ev_cover.cpp \
+                 $(SRCDIR)/de_mission_supervisor/bus/ev_facts.cpp \
                  $(SRCDIR)/de_mission_supervisor/bus/ev_bus.cpp
 EV_FLEET_SOURCES = $(SRCDIR)/de_mission_supervisor/bus/ev_clock.cpp \
                    $(SRCDIR)/de_mission_supervisor/bus/ev_roster.cpp
@@ -42,18 +47,21 @@ CAP_TEST_SOURCES = test_cap_registry.cpp
 SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
 SV_SENSOR_TEST_SOURCES = test_sv_sensor_lane.cpp
 EV_BUS_TEST_SOURCES = test_ev_bus.cpp
+EV_FACTS_TEST_SOURCES = test_ev_facts.cpp
 EV_FLEET_TEST_SOURCES = test_ev_fleet.cpp
 GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
 PERM_TEST_SOURCES = test_permission_map.cpp
 WM_CORE_TEST_SOURCES = test_wm_core.cpp
+EVIDENCE_TEST_SOURCES = test_sv_evidence.cpp
 
 # Object files
-SV_OBJECTS = sv_package_model.o sv_core.o
+SV_OBJECTS = sv_package_model.o sv_evidence_core.o sv_core.o
 SV_PKG_OBJECTS = sv_package_model_io.o sv_package_io.o sv_action_bridge.o
 CAP_OBJECTS = de_capability_registry.o cap_schema.o
 SV_DISPATCH_OBJECTS = sv_action_dispatch.o sv_action_bridge_dsp.o
-SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_package_model_sl.o
-EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_delivery.o ev_ack.o ev_bus.o
+SV_SENSOR_OBJECTS = sv_sensor_lane.o sv_evidence_sl.o sv_package_model_sl.o
+EVIDENCE_OBJECTS = sv_evidence_pure.o
+EV_BUS_OBJECTS = ev_envelope.o ev_dedupe.o ev_delivery.o ev_ack.o ev_cover.o ev_facts.o ev_bus.o
 EV_FLEET_OBJECTS = ev_clock.o ev_roster.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
@@ -64,10 +72,12 @@ CAP_TEST_OBJECTS = test_cap_registry.o
 SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
 SV_SENSOR_TEST_OBJECTS = test_sv_sensor_lane.o
 EV_BUS_TEST_OBJECTS = test_ev_bus.o
+EV_FACTS_TEST_OBJECTS = test_ev_facts.o
 EV_FLEET_TEST_OBJECTS = test_ev_fleet.o
 GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
 PERM_TEST_OBJECTS = test_permission_map.o
 WM_CORE_TEST_OBJECTS = test_wm_core.o
+EVIDENCE_TEST_OBJECTS = test_sv_evidence.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -77,15 +87,17 @@ SV_DISPATCH_TARGET = test_sv_dispatch
 SV_PKG_FILE_TARGET = test_sv_package_file
 SV_SENSOR_TARGET = test_sv_sensor_lane
 EV_BUS_TARGET = test_ev_bus
+EV_FACTS_TARGET = test_ev_facts
 EV_FLEET_TARGET = test_ev_fleet
 GEO_PROJ_TARGET = test_static_geo_projection
 PERM_TARGET = test_permission_map
 WM_CORE_TARGET = test_wm_core
 SV_OPC_TARGET = test_sv_op_control
+SV_EVIDENCE_TARGET = test_sv_evidence
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-geo-projection run-permission-map run-wm-core run-sv-op-control clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-evidence run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-evidence clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-evidence
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -101,6 +113,8 @@ sv-sensor-lane: $(SV_SENSOR_TARGET)
 
 ev-bus: $(EV_BUS_TARGET)
 
+ev-facts: $(EV_FACTS_TARGET)
+
 ev-fleet: $(EV_FLEET_TARGET)
 
 geo-projection: $(GEO_PROJ_TARGET)
@@ -110,6 +124,8 @@ permission-map: $(PERM_TARGET)
 wm-core: $(WM_CORE_TARGET)
 
 sv-op-control: $(SV_OPC_TARGET)
+
+sv-evidence: $(SV_EVIDENCE_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -126,7 +142,8 @@ $(SV_PKG_TARGET): $(SV_PKG_OBJECTS) $(SV_PKG_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 $(SV_OBJECTS): $(SV_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SOURCES) && \
+	mv sv_evidence.o sv_evidence_core.o
 
 $(SV_PKG_OBJECTS): $(SV_PKG_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_PKG_SOURCES) && \
@@ -164,7 +181,8 @@ $(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(SV_SENSOR_TEST_OBJECTS)
 
 $(SV_SENSOR_OBJECTS): $(SV_SENSOR_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SENSOR_SOURCES) && \
-	mv sv_package_model.o sv_package_model_sl.o
+	mv sv_package_model.o sv_package_model_sl.o && \
+	mv sv_evidence.o sv_evidence_sl.o
 
 $(SV_SENSOR_TEST_OBJECTS): $(SV_SENSOR_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SENSOR_TEST_SOURCES)
@@ -178,6 +196,13 @@ $(EV_BUS_OBJECTS): $(EV_BUS_SOURCES)
 
 $(EV_BUS_TEST_OBJECTS): $(EV_BUS_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_BUS_TEST_SOURCES)
+
+# P4F-03: fact coverage + replay index + sticky delivery + relay rules
+$(EV_FACTS_TARGET): $(EV_BUS_OBJECTS) $(EV_FACTS_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -pthread -lcrypto
+
+$(EV_FACTS_TEST_OBJECTS): $(EV_FACTS_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_FACTS_TEST_SOURCES)
 
 # P4A-07: the fleet clock + roster (pure cores, fake-clock driven)
 $(EV_FLEET_TARGET): $(EV_FLEET_OBJECTS) $(EV_FLEET_TEST_OBJECTS)
@@ -232,6 +257,8 @@ run-sv-sensor-lane: $(SV_SENSOR_TARGET)
 	./$(SV_SENSOR_TARGET)
 
 run-ev-bus: $(EV_BUS_TARGET)
+
+ev-facts: $(EV_FACTS_TARGET)
 	./$(EV_BUS_TARGET)
 
 run-ev-fleet: $(EV_FLEET_TARGET)
@@ -260,7 +287,21 @@ run-wm-core: $(WM_CORE_TARGET)
 run-sv-op-control: $(SV_OPC_TARGET)
 	./$(SV_OPC_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet geo-projection permission-map wm-core sv-op-control
+# P4F-02: the fact store (pure - no supervisor types beyond sv_types)
+$(SV_EVIDENCE_TARGET): $(EVIDENCE_OBJECTS) $(EVIDENCE_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(EVIDENCE_OBJECTS): $(EVIDENCE_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EVIDENCE_SOURCES) && \
+	mv sv_evidence.o sv_evidence_pure.o
+
+$(EVIDENCE_TEST_OBJECTS): $(EVIDENCE_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EVIDENCE_TEST_SOURCES)
+
+run-sv-evidence: $(SV_EVIDENCE_TARGET)
+	./$(SV_EVIDENCE_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-evidence
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -268,16 +309,18 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_PKG_FILE_TARGET)
 	./$(SV_SENSOR_TARGET)
 	./$(EV_BUS_TARGET)
+	./$(EV_FACTS_TARGET)
 	./$(EV_FLEET_TARGET)
 	./$(GEO_PROJ_TARGET)
 	./$(PERM_TARGET)
 	./$(WM_CORE_TARGET)
 	./$(SV_OPC_TARGET)
+	./$(SV_EVIDENCE_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_EVIDENCE_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -293,9 +336,11 @@ help:
 	@echo "  run-sv-package-file - Build and run the package file restore test"
 	@echo "  run-permission-map - Build and run the permission-map test (P4A-01)"
 	@echo "  run-ev-bus     - Build and run the fleet event bus test (P4A-04)"
+	@echo "  run-ev-facts   - Build and run the fact-sync test (P4F-03)"
 	@echo "  run-ev-fleet   - Build and run the fleet clock + roster test (P4A-07)"
 	@echo "  run-wm-core    - Build and run the world-model conformance test (P4A-08)"
 	@echo "  run-sv-op-control - Build and run the 1094 op-control test (P4A-09)"
+	@echo "  run-sv-evidence - Build and run the fact-store test (P4F-02)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

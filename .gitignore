@@ -39,3 +39,5 @@ src/test/test_permission_map
 src/test/test_ev_fleet
 src/test/test_wm_core
 src/test/test_sv_op_control
+src/test/test_sv_evidence
+src/test/test_ev_facts

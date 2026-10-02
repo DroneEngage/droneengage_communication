@@ -28,6 +28,8 @@ Json_de SvEvEnvelope::toJson () const
     if (p.is_object())      j["p"] = p;
     if (!tgt.empty())       j["tgt"] = tgt;
     if (ack)                j["ack"] = true;
+    if (st == 1)            { j["st"] = 1; j["fq"] = fq; }
+    if (!rl.empty())        j["rl"] = rl;
     return j;
 }
 
@@ -118,6 +120,18 @@ bool de::mission_supervisor::bus::evEnvelopeParse (const Json_de& ms,
                                                     : Json_de::object();
     out.ack = ms.contains("ack") && ms["ack"].is_boolean() &&
               ms["ack"].get<bool>();
+    // P4F-03: st/fq/rl are optional and additive; an st:1 envelope must
+    // name its fact sequence, a relayed one its relaying party
+    int64_t st = 0;
+    if (!evInt(ms, "st", st, false, why)) return false;
+    out.st = st == 1 ? 1 : 0;
+    if (!evInt(ms, "fq", out.fq, false, why)) return false;
+    if (out.st == 1 && out.fq < 1)
+    {
+        why = "st:1 without fq";
+        return false;
+    }
+    if (!evStr(ms, "rl", out.rl, false, why))   return false;
     return true;
 }
 

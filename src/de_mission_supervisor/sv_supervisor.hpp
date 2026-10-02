@@ -40,6 +40,7 @@
 #include "sv_action_dispatch.hpp"
 #include "bus/ev_bus.hpp"
 #include "bus/ev_clock.hpp"
+#include "bus/ev_facts.hpp"
 #include "bus/ev_roster.hpp"
 #include "bus/ev_routing.hpp"
 #include "world/wm_model.hpp"
@@ -256,6 +257,36 @@ class CSupervisor
         void wmLogLocked (const Json_de& rec);
         /// take the queued lines (+ reset / compaction decisions)
         WmLogFlush wmTakeLogLocked ();
+        // -------- P4F-03: sticky facts - coverage, sync, serve
+        /// 16-hex roster "fx" digest over the coverage text (sha256)
+        const std::string& factDigestLocked ();
+        /// FACT_DIVERGE bookkeeping - like WM_DIVERGE but on roster "fx"
+        void factDivergenceLocked (const int64_t now);
+        /// the requester side: pick a responder, send sys.facts.req;
+        /// the responder side: drain the paced replay queue, then done
+        void factSyncTickLocked (const int64_t now,
+                                 const bus::EvBusContext& ctx);
+        /// an accepted sys.facts.req: queue the replays for its sender
+        void factServeRequestLocked (const bus::SvEvEnvelope& e,
+                                     const int64_t now);
+        /// rebuild the replay index from the evidence store + the world
+        /// model after a run-state restore
+        void factsRebuildLocked ();
+        /// run end / package unload: drop the index, the sync state and
+        /// the divergence bookkeeping
+        void factsResetLocked ();
+        /// a detection by id - live table first, then the tombstones
+        /// (a capped-out detection still serves its replay copy)
+        const world::WmDetection* wmDetection (const std::string& id) const;
+        /// the replay envelope for a held detection (WM owns payloads)
+        bus::SvEvEnvelope factEnvelopeFor (const world::WmDetection& d,
+                                     const bus::EvBusContext& ctx) const;
+        /// the replay envelope for a held non-detection fact
+        bus::SvEvEnvelope factEnvelopeFor (const SvFact& f,
+                                     const bus::EvBusContext& ctx) const;
+        /// the planner's peer view: live bound peers + bound GCS parties
+        std::vector<bus::EvFactPeer> factPeersLocked (
+                                     const bus::EvBusContext& ctx) const;
         /// the file I/O - tick thread, no lock
         void wmWriteLog (const WmLogFlush& f);
         /// boot: replay the log of `run` into the model
@@ -378,6 +409,14 @@ class CSupervisor
         bool                     m_wm_log_reset = true;
         size_t                   m_wm_log_lines = 0;
         bool                     m_persist_wm_snapshot = false;
+        // P4F-03: held sticky envelopes (the replay index) + the sync
+        // state machine; the roster "fx" digest caches by cover gen
+        bus::CEvFacts            m_facts;
+        bus::CEvFactSync         m_fsync;
+        std::map<std::string, int64_t> m_fact_diverge_since;
+        std::set<std::string>          m_fact_diverged;
+        std::string              m_fx_digest;
+        uint64_t                 m_fx_gen = 0;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
         // P4A-05: the bus sender thread - every bus wire message (1090
         // events, 1091 acks) queues here instead of writing on the

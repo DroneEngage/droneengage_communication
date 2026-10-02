@@ -58,6 +58,16 @@ public:
     WmDiff recompute (std::vector<std::string>* dropped_ids = nullptr);
 
     const std::vector<WmTarget>& targets () const { return m_targets; }
+    /// P4F-03: the held detections (incl. tombstones) - the replay
+    /// source for sys.facts.req serving
+    const std::map<std::string, WmDetection>& detections () const
+    { return m_detections; }
+    const std::map<std::string, WmDetection>& tombstones () const
+    { return m_tombstones; }
+    /// the id is held (live or tombstoned) - the bus's fact-store
+    /// dedupe check for replays
+    bool hasDetection (const std::string& id) const
+    { return m_detections.count(id) != 0 || m_tombstones.count(id) != 0; }
     size_t detectionCount () const { return m_detections.size(); }
     size_t tombstoneCount () const { return m_tombstones.size(); }
     /// test hook: the cap in force (default WM_MAX_DETECTIONS)

@@ -119,6 +119,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
     m_batt_low_since_ms = -1;
+    m_evidence.clear();                   // P4F-02: facts die with the run
     // m_comm_offline_since_ms / m_fc_* survive a reload - they are the
     // physical line/vehicle state, not run state
 
@@ -150,6 +151,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_latched.clear();
+    m_evidence.clear();
     m_stack.clear();
     m_last_error.clear();
     m_current_seq = -1;
@@ -242,6 +244,16 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     // gates/branches waiting on it release immediately
     m_latched.clear();
     m_latched.insert("op.start");
+    // P4F-02: op.start is evidence too (a locally-emitted signal entry)
+    m_evidence.clear();
+    {
+        SvFact f;
+        f.name = "op.start";
+        f.src  = "";                // locally emitted - no fleet src
+        f.sticky = m_pkg.isStickyEvent("op.start");
+        f.rx_mono_ms = now_ms;
+        m_evidence.add(f);
+    }
     m_event_seen.clear();               // P4A-04: fresh run, fresh log
     m_stack.clear();
 
@@ -493,6 +505,31 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
 
     // D5: latched for the rest of the run
     m_latched.insert(name);
+    // P4F-02: the same event enters the fact store. A sticky event keeps
+    // its payload (a detection keeps src presence only - the payload is
+    // the world model's); a TTL event keeps the bare latch.
+    {
+        SvFact f;
+        f.id   = meta.id;
+        f.name = name;
+        f.src  = !meta.src.empty() ? meta.src : src;
+        f.role = meta.role;
+        f.t    = meta.t;
+        f.detection = m_pkg.isTargetEvent(name);
+        f.sticky    = m_pkg.isStickyEvent(name);
+        f.fq        = meta.fq;
+        if (f.sticky && !f.detection && !payload.is_null())
+            f.payload_json = payload.dump();
+        f.age_at_rx_ms = meta.age_ms;
+        f.rx_mono_ms   = now_ms;
+        const CSvEvidence::AddResult ar = m_evidence.add(f);
+        for (const std::string& why : ar.drops)
+            cmds.push_back(SvCommand::journal("FACT_DROP " + why));
+        if (ar.stored && f.sticky)
+            cmds.push_back(SvCommand::journal("FACT_NEW " + name +
+                " src=" + f.src +
+                (f.id.empty() ? "" : " id=" + f.id.substr(0, 8))));
+    }
     // P4A-04: keep the envelope meta with the latch - the world-model
     // seed (P4A-10 conditions, P4B-04 world state read it back)
     {
@@ -2027,7 +2064,22 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
     const std::string ev = (row->kind == "gate.hold")
                          ? row->extraString("event")
                          : row->extraString("if_event");
-    const SvHoldDecision d = svDecideHold(*row, m_current_seq, isLatched(ev));
+    // P4F-01/02: max_age_s bounds how old the fact may be; absent (-1)
+    // keeps the Phase-2 latch. The compiler emits it for sticky events
+    // only - a hand-edited package degrades to the plain latch.
+    const int64_t max_age_s = row->extraInt("max_age_s", -1);
+    const bool released = (max_age_s > 0)
+                        ? m_evidence.isLatched(ev, max_age_s, now_ms)
+                        : isLatched(ev);
+    if (!released && max_age_s > 0 && m_evidence.hasFact(ev))
+    {
+        // a fact exists but is too old - the gate stays blocked and the
+        // journal records the freshness that failed
+        const int64_t age_ms = m_evidence.freshestAgeMs(ev, now_ms);
+        cmds.push_back(SvCommand::journal("FACT_STALE " + row->step + " " +
+            ev + " age=" + std::to_string(age_ms >= 0 ? age_ms / 1000 : -1)));
+    }
+    const SvHoldDecision d = svDecideHold(*row, m_current_seq, released);
     if (d.kind == SvHoldDecision::Kind::NONE) return;
 
     m_hold_acted.insert(row->seq);
@@ -2243,7 +2295,15 @@ std::string CSupervisorCore::makeActionId (const int row_index) const
 
 bool CSupervisorCore::isLatched (const std::string& name) const
 {
-    return m_latched.find(name) != m_latched.end();
+    return m_evidence.isLatched(name);
+}
+
+
+bool CSupervisorCore::isLatched (const std::string& name,
+                                 const int64_t max_age_s,
+                                 const int64_t now_ms) const
+{
+    return m_evidence.isLatched(name, max_age_s, now_ms);
 }
 
 
@@ -2401,6 +2461,41 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
     {
         m_run_id = saved.value("run", "");
         m_latched = svJsonStrSet(saved, "latched");
+        // P4F-02: sticky facts restore from the evidence block. A block
+        // whose boot id matches ours is a same-boot re-read; anything
+        // else marks the facts age_unknown. A pre-P4F file has no block:
+        // its "latched" list still rebuilds the gate evidence (payload-
+        // less, age_unknown facts for the package's sticky names).
+        {
+            m_evidence.clear();
+            CSvEvidence::RestoreResult rr;
+            const std::string saved_boot =
+                (saved.contains("evidence") && saved["evidence"].is_object())
+                  ? saved["evidence"].value("boot", "") : "";
+            rr = m_evidence.restoreFacts(
+                    saved.contains("evidence") ? saved["evidence"] : Json_de(),
+                    !m_boot_id.empty() && m_boot_id == saved_boot,
+                    now_ms);
+            // the "latched" list covers names the evidence block does not
+            // have (TTL events latched before the write, or a pre-P4F
+            // file): rebuild them payload-less so a restored run's gates
+            // see the same latch state. Sticky names already restored are
+            // skipped by the store.
+            int legacy = 0;
+            if (saved.contains("latched"))
+            {
+                std::vector<std::string> names(
+                    m_latched.begin(), m_latched.end());
+                legacy = m_evidence.restoreLegacyLatched(names, "",
+                    [this](const std::string& n) {
+                        return m_pkg.isStickyEvent(n);
+                    }, now_ms);
+            }
+            if (rr.n > 0 || legacy > 0)
+                cmds.push_back(SvCommand::journal(
+                    "FACT_RESTORED n=" + std::to_string(rr.n + legacy) +
+                    " unknown_age=" + std::to_string(rr.unknown_age + legacy)));
+        }
         // P4A-04: the persisted event log restores verbatim
         m_event_seen.clear();
         if (saved.contains("seen") && saved["seen"].is_array())
@@ -2608,7 +2703,8 @@ void CSupervisorCore::reconcileMissedRows (const int last_seq,
 
 
 Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
-                                              const int64_t unix_s) const
+                                              const int64_t unix_s,
+                                              const int64_t now_mono_ms) const
 {
     Json_de j;
     j["v"] = 1;
@@ -2616,6 +2712,11 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     j["run"] = m_run_id;
     j["st"] = svEngineStateName(m_engine);
     j["latched"] = m_latched;
+    // P4F-02: sticky facts survive a de_comm restart. The block carries
+    // the boot id + write-time mono so a NEW boot folds the downtime
+    // into each fact's age and marks it age_unknown; a same-boot
+    // restore (a same process re-read) keeps rx verbatim.
+    j["evidence"] = m_evidence.serializeFacts(m_boot_id, now_mono_ms);
 
     Json_de active;
     active["mis"] = m_active_mission;

@@ -177,6 +177,8 @@ struct SvSensorStep
     Json_de     payload;            // EMIT literal payload (overrides from)
     std::string payload_from;       // EMIT: "<step id>" | "trigger" (S9)
     Json_de     when;               // GATE optional condition (P4A-02, copied as-is)
+    int64_t     max_age_s = -1;     // GATE/BRANCH (P4F-01): ignore a fact
+                                    // older than this; -1 = unbounded
 };
 
 // one mission on_exit action (S7): best-effort {do, with} on mission end
@@ -262,6 +264,13 @@ struct SvEventMeta
     std::string role;
     int64_t     t   = 0;
     std::string tgt;
+    // P4F-02: envelope identity + freshness for the fact store. id is the
+    // 1090 uuid ("" on legacy/local paths), age_ms the envelope "age"
+    // (ms since the sender created the event, refreshed on resend).
+    std::string id;
+    int64_t     age_ms = 0;
+    // P4F-03: the author's fact sequence (0 = not a fact / unknown)
+    int64_t     fq = 0;
 };
 
 /// one latched occurrence of an event - the fleet world-model seed the
@@ -326,6 +335,34 @@ struct SvPackage
     bool hasSensorMissions () const;
     // SU-02: at least one mission with an FC segment / non-sensor mission
     bool hasFlightMissions () const;
+
+    /// P4F-01/02: `name` is a fact (never expires in the run): listed in
+    /// fleet.event_sticky, or a target detection (event_targets /
+    /// events[name].target) - implicit facts even for a package compiled
+    /// by a pre-P4F compiler.
+    bool isStickyEvent (const std::string& name) const
+    {
+        if (isTargetEvent(name)) return true;
+        if (fleet.is_object() && fleet.contains("event_sticky") &&
+            fleet["event_sticky"].is_array())
+            for (const Json_de& e : fleet["event_sticky"])
+                if (e.is_string() && e.get<std::string>() == name)
+                    return true;
+        return false;
+    }
+
+    /// P4A-08/P4F-01: `name` is a target detection event
+    bool isTargetEvent (const std::string& name) const
+    {
+        if (fleet.is_object() && fleet.contains("event_targets") &&
+            fleet["event_targets"].is_object() &&
+            fleet["event_targets"].contains(name))
+            return true;
+        if (events.is_object() && events.contains(name) &&
+            events[name].is_object() && events[name].contains("target"))
+            return true;
+        return false;
+    }
 
     /// P4A-04: TTL (s) for a fleet event: fleet.event_ttl[name], else `def`
     int64_t eventTtlS (const std::string& name, const int64_t def) const

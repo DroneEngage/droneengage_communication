@@ -105,9 +105,15 @@ bool CWorldModel::updateEmitDue (const std::string& tid, const int64_t now_mono)
 
 Json_de CWorldModel::detectionJson (const WmDetection& d)
 {
-    return Json_de{{"id", d.id}, {"cls", d.cls}, {"t", d.t},
-                   {"pos", {d.lat, d.lng}}, {"u", d.unc_m},
-                   {"c", d.conf}, {"s", d.src}};
+    Json_de j = {{"id", d.id}, {"cls", d.cls}, {"t", d.t},
+                 {"pos", {d.lat, d.lng}}, {"u", d.unc_m},
+                 {"c", d.conf}, {"s", d.src}};
+    // P4F-03: replay metadata (absent on pre-P4F run files / tombstones
+    // written by older builds)
+    if (d.fq > 0) j["fq"] = d.fq;
+    if (!d.n.empty()) j["n"] = d.n;
+    if (d.p.is_object()) j["p"] = d.p;
+    return j;
 }
 
 
@@ -125,6 +131,10 @@ bool CWorldModel::detectionFromJson (const Json_de& jd, WmDetection& d)
     d.unc_m = jd.value("u", WM_DEFAULT_UNC_M);
     d.conf  = jd.value("c", WM_DEFAULT_CONF);
     d.src = jd.value("s", "");
+    d.fq  = jd.value("fq", (int64_t) 0);
+    d.n   = jd.value("n", "");
+    d.p   = (jd.contains("p") && jd["p"].is_object()) ? jd["p"]
+                                                    : Json_de::object();
     return !d.id.empty();
 }
 

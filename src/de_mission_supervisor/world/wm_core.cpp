@@ -79,6 +79,7 @@ bool de::mission_supervisor::world::wmDetectionFromEvent (
     out.t = std::isfinite(t) ? t : 0.0;
     out.lat = lat; out.lng = lng;
     out.unc_m = unc; out.conf = conf; out.src = src;
+    out.p = p;                      // P4F-03: the replay payload copy
     return true;
 }
 

@@ -26,3 +26,5 @@ fi
 mkdir -p "$DST"
 cp "$SRC"/wm_vectors.json "$DST"/wm_vectors.json
 echo "synced wm_vectors.json -> $DST"
+cp "$SRC"/fact_cover_vectors.json "$DST"/fact_cover_vectors.json
+echo "synced fact_cover_vectors.json -> $DST"

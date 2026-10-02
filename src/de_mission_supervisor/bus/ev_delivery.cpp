@@ -44,6 +44,16 @@ int64_t CEvDelivery::retryGap (const int idx) const
 }
 
 
+int64_t CEvDelivery::retryGapFor (const Tracked& t,
+                                  const int64_t now_mono) const
+{
+    // P4F-03: a fact left unanswered for 5 min slows to a 30 s tail
+    if (t.sticky && now_mono - t.last_ack_mono >= EV_FACT_SLOW_MS)
+        return EV_FACT_TAIL_MS;
+    return retryGap(t.retry_idx);
+}
+
+
 int64_t CEvDelivery::ageOf (const Tracked& t, const int64_t now_mono) const
 {
     return now_mono - t.created_mono;
@@ -52,7 +62,8 @@ int64_t CEvDelivery::ageOf (const Tracked& t, const int64_t now_mono) const
 
 bool CEvDelivery::expired (const Tracked& t, const int64_t now_mono) const
 {
-    return ageOf(t, now_mono) >= t.env.ttl_s * 1000;
+    // P4F-03: a sticky fact has no TTL expiry and is never UNDELIVERED ttl
+    return !t.sticky && ageOf(t, now_mono) >= t.env.ttl_s * 1000;
 }
 
 
@@ -162,12 +173,14 @@ void CEvDelivery::track (const SvEvEnvelope& e,
 
     Tracked t;
     t.env            = e;
+    t.sticky         = e.st == 1;
     t.created_mono   = now_mono - e.age;   // age 0 is the publish instant
     t.pending        = expected;
     t.had_recipients = !expected.empty();
     t.next_retry     = now_mono + retryGap(0);
     t.retry_idx      = 1;
     t.last_send      = now_mono;
+    t.last_ack_mono  = now_mono;
     m_by_id[e.id]    = t;
     m_order.push_back(e.id);
 }
@@ -185,6 +198,7 @@ void CEvDelivery::ack (const std::string& from,
         t.acked.insert(from);                      // a late join skips it
         if (t.report_done) continue;               // final already
         if (t.pending.erase(from) == 0) continue;  // not awaited / dup ack
+        t.last_ack_mono = now_mono;                // resets the fact tail
         if (t.pending.empty())
             reportDrained(t, now_mono);
     }
@@ -219,6 +233,9 @@ std::vector<EvSend> CEvDelivery::poll (const int64_t now_mono)
         const int64_t age = ageOf(t, now_mono);
         for (const std::string& p : t.pending)
         {
+            // P4F-03: a lost party owes a fact still - the copy just
+            // waits for its back edge instead of burning a send
+            if (t.sticky && is_lost && is_lost(p)) continue;
             EvSend s;
             s.env = t.env;
             s.env.age = age;                       // CLOCK.md T1 refresh
@@ -227,7 +244,8 @@ std::vector<EvSend> CEvDelivery::poll (const int64_t now_mono)
             out.push_back(std::move(s));
         }
         t.last_send  = now_mono;
-        t.next_retry = now_mono + retryGap(t.retry_idx++);
+        t.next_retry = now_mono + retryGapFor(t, now_mono);
+        ++t.retry_idx;
     }
 
     // catch-up: one event per party per EV_CATCHUP_MS, oldest first
@@ -299,6 +317,26 @@ size_t CEvDelivery::join (const std::string& party, const std::string& run,
         ++n;
     }
     return n;
+}
+
+
+void CEvDelivery::removeParty (const std::string& party,
+                               const int64_t now_mono)
+{
+    // P4F-03: out of the binding - it owes nothing any more; a pending
+    // set that drains this way ends DELIVERED (the fact reached every
+    // remaining expected party)
+    auto cq = m_catchup.find(party);
+    if (cq != m_catchup.end()) cq->second.clear();
+    for (const std::string& id : m_order)
+    {
+        auto it = m_by_id.find(id);
+        if (it == m_by_id.end()) continue;
+        Tracked& t = it->second;
+        if (t.report_done || t.pending.erase(party) == 0) continue;
+        if (t.pending.empty())
+            reportDrained(t, now_mono);
+    }
 }
 
 
@@ -382,25 +420,29 @@ void CEvDelivery::restoreState (const Json_de& dlv, const int64_t now_mono,
         const int64_t saved_age = j.value("age", (int64_t) 0);
         Tracked t;
         t.env            = e;
+        t.sticky         = e.st == 1;
         t.pending        = svStrSet(j, "pend");
         t.acked          = svStrSet(j, "acked");
         t.had_recipients = !t.pending.empty();
         if (t.pending.empty()) continue;         // nothing owed
-        if (!same_boot)
+        if (!same_boot && !t.sticky)
         {
             // new boot: the elapsed time is unknown - never deliver an
-            // event of unknown age
+            // event of unknown age. A fact is ageless: it keeps its
+            // pending set and restarts the retry schedule (P4F-03).
             t.created_mono = now_mono;
             report(t, false, "reboot", now_mono);
             continue;
         }
-        const int64_t age_now = saved_age + (now_mono - saved_mono);
-        t.created_mono = now_mono - age_now;
+        const int64_t age_now = t.sticky ? 0
+                               : saved_age + (now_mono - saved_mono);
+        t.created_mono = t.sticky ? now_mono : now_mono - age_now;
         if (age_now >= e.ttl_s * 1000)
         {
             report(t, false, "ttl", now_mono);
             continue;
         }
+        t.last_ack_mono = now_mono;
         // restart-throttled resend: one event per second, 10 s tail after
         t.next_retry = now_mono + (++idx) * EV_RESTORE_DRIP_MS;
         t.retry_idx  = (int) (sizeof(EV_RETRY_SCHEDULE_MS) /

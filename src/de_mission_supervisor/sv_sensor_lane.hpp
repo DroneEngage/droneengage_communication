@@ -24,6 +24,7 @@
 
 #include "sv_types.hpp"
 #include "sv_commands.hpp"
+#include "sv_evidence.hpp"
 
 namespace de
 {
@@ -88,6 +89,12 @@ class CSensorLane
         /// when a package loads (nullptr on unload - the lane must be
         /// empty by then; onRunStop is the owner's reset).
         void bindPackage (const SvPackage* pkg);
+
+        /// P4F-02: the core's fact store. Bound by the owner right after
+        /// bindPackage; gates/branches consult it so a fact that arrived
+        /// before the step armed still releases it, and a step's
+        /// max_age_s bounds how old that fact may be.
+        void bindEvidence (const CSvEvidence* ev) { m_evidence = ev; }
 
         // ---------------- inputs (each returns commands for the IO layer)
 
@@ -209,7 +216,8 @@ class CSensorLane
 
     protected:
 
-        const SvPackage* m_pkg = nullptr;
+        const SvPackage*   m_pkg = nullptr;
+        const CSvEvidence* m_evidence = nullptr;   // P4F-02 fact store
         std::string      m_run_id;
         int              m_activation_serial = 0;  // lane-wide pass counter
         int              m_emit_counter = 0;

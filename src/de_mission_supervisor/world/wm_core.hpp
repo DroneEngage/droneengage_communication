@@ -77,6 +77,11 @@ struct WmDetection
     double      unc_m = WM_DEFAULT_UNC_M;
     double      conf = WM_DEFAULT_CONF;
     std::string src;        // envelope src (detecting unit's party id)
+    // P4F-03: the fields a fact replay needs to rebuild the original
+    // 1090 envelope - this store owns detection payloads for serving
+    int64_t     fq = 0;     // the author's fact sequence
+    std::string n;          // the event name
+    Json_de     p;          // the original payload (replay copy)
 };
 
 /// one operator decision (1093 op "state"; 'candidate' un-confirms).

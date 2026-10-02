@@ -28,6 +28,7 @@
 
 #include "sv_types.hpp"
 #include "sv_commands.hpp"
+#include "sv_evidence.hpp"
 
 namespace de
 {
@@ -342,6 +343,11 @@ class CSupervisorCore
         inline void setBatteryLowPct (const int p) { m_cfg_battery_low_pct = p; }
 
         bool isLatched (const std::string& name) const;
+        /// P4F-01/02: age-aware latch - a sticky fact counts only when
+        /// fresh enough (age_at_rx + elapsed <= max_age_s*1000); a TTL
+        /// event degrades to the plain latch
+        bool isLatched (const std::string& name, const int64_t max_age_s,
+                        const int64_t now_ms) const;
 
         /// P2-06: {"step","event","since"} while holding at a gate/branch,
         /// null otherwise (status 1087 "wait" field)
@@ -356,9 +362,19 @@ class CSupervisorCore
 
         /// P2-11: run-state snapshot in the de_run_file format. `paged`
         /// is the loaded segment when the IO layer pages missions
-        /// (nullptr otherwise), `unix_s` the wall time stamp.
+        /// (nullptr otherwise), `unix_s` the wall time stamp. P4F-02:
+        /// `now_mono_ms` stamps the "evidence" block so a restore can
+        /// fold elapsed-to-write into a fact's age.
         Json_de serializeRunState (const SvLoadedSegment* paged,
-                                   const int64_t unix_s) const;
+                                   const int64_t unix_s,
+                                   const int64_t now_mono_ms = -1) const;
+
+        // -------- P4F-02: the fact store --------------------------
+        /// the run's evidence. CSupervisor reads it for status + sync.
+        inline const CSvEvidence& evidence () const { return m_evidence; }
+        /// CSupervisor stamps its boot id so a restored run can tell
+        /// "same boot" (fresh facts) from "new boot" (age_unknown).
+        void setBootId (const std::string& boot_id) { m_boot_id = boot_id; }
 
     protected:
 
@@ -489,6 +505,16 @@ class CSupervisorCore
         bool            m_paged_uploads = false;
 
         std::set<std::string> m_latched;        // D5: latched for the run
+        // P4F-02: the fact store. Every accepted event lands here;
+        // sticky facts keep payloads + per-src recency while TTL events
+        // keep only (name, src) presence - the old m_latched semantic.
+        // isLatched() is answered by the store; m_latched stays for the
+        // run-file "latched" field and the status() that reads it.
+        CSvEvidence m_evidence;
+        /// the boot id CSupervisor stamped (persisted in the run file's
+        /// evidence block; "" = not yet stamped -> restores mark facts
+        /// age_unknown)
+        std::string m_boot_id;
         // P4A-04: latched events with their envelope meta (world-model
         // seed for P4A-10/P4B-04); capped so a run cannot grow it forever
         std::deque<SvEventSeen> m_event_seen;

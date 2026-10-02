@@ -78,6 +78,14 @@ CEventBus::CEventBus ()
         if (journal)
             journal("BUS_ERR", {{"why", "delivery table full"}});
     };
+    // P4F-03: sticky retries skip roster-lost parties (the back edge
+    // catch-up covers them); signals keep the P4A-05 behaviour
+    m_delivery.is_lost = [this] (const std::string& party)
+    {
+        for (const IEvRecipients* r : m_recipients)
+            if (r && r->lost(party)) return true;
+        return false;
+    };
 }
 
 
@@ -99,7 +107,8 @@ void CEventBus::reset ()
 void CEventBus::resetAll ()
 {
     reset();
-    m_bus_seq = 0;
+    m_bus_seq  = 0;
+    m_fact_seq = 0;
     m_dirty   = false;
     m_out = m_in = m_dup = m_drop = m_gap = 0;
     m_via.clear();
@@ -139,10 +148,12 @@ Json_de CEventBus::stateJson () const
     Json_de j = m_dedupe.stateJson(STATE_IDS_MAX);
     // P4A-05: the pending table + save-time mono + boot_id - a restart
     // on the same boot resumes the retries, a reboot drops them as
-    // UNDELIVERED (unknown elapsed, conservative)
+    // UNDELIVERED (unknown elapsed, conservative). P4F-03: the fact
+    // sequence rides the same block so a reboot never reuses an fq.
     Json_de dlv = m_delivery.stateJson(now());
     if (boot_id) dlv["boot"] = boot_id();
     j["dlv"] = dlv;
+    j["fq"] = m_fact_seq;
     return j;
 }
 
@@ -150,6 +161,7 @@ Json_de CEventBus::stateJson () const
 void CEventBus::restoreState (const Json_de& j)
 {
     m_dedupe.restoreState(j, now());
+    m_fact_seq = j.value("fq", m_fact_seq);
     if (j.is_object() && j.contains("dlv") && j["dlv"].is_object())
     {
         const Json_de& dlv = j["dlv"];
@@ -206,6 +218,18 @@ Json_de CEventBus::publish (const std::string& name,
     e.tgt     = target;
     e.ack     = true;   // P4A-05: receivers answer every copy with a 1091
 
+    // P4F-03: a declared sticky event (or an implicit one via a target)
+    // is a fact - its own fq sequence, a day-long ttl so a pre-P4F peer
+    // does not drop it at once, and the tracker never expires it
+    const bool sticky = ctx.event_sticky.count(name) != 0 &&
+                        name.rfind("sys.", 0) != 0;
+    if (sticky)
+    {
+        e.st    = 1;
+        e.fq    = ++m_fact_seq;
+        e.ttl_s = 86400;
+    }
+
     // own source consumes its seq so a replayed own event (same id) is a
     // plain dup, never a held gap; a server echo hits the same cache
     m_dedupe.markSeen(e.id, now(), e.ttl_s * 1000);
@@ -232,8 +256,13 @@ Json_de CEventBus::publish (const std::string& name,
     m_beacon_sent = true;
     m_last_beacon = now_ms;
     if (journal)
+    {
         journal("BUS_OUT", {{"n", name}, {"id", e.id}, {"seq", e.seq},
                             {"op", ctx.op}});
+        if (sticky)
+            journal("FACT_OUT", {{"n", name}, {"fq", e.fq},
+                                 {"id", e.id}});
+    }
     // P4A-05: sender-side tracking - pending = expected - acked; the
     // retries run from onTick's poll, an empty set reports DELIVERED now
     m_delivery.track(e, expectedFor(e.run, ctx), now_ms);
@@ -276,12 +305,21 @@ void CEventBus::deliverReleased (std::vector<CEvDedupe::Due>& due,
 {
     for (auto& d : due)
     {
-        if (evEnvelopeExpired(d.env, d.rx_mono, now_ms))
+        // P4F-03: a held fact never dies of TTL - the release re-check
+        // applies to signals only
+        const bool sticky = d.env.st == 1 ||
+                            ctx.event_sticky.count(d.env.n) != 0;
+        if (!sticky && evEnvelopeExpired(d.env, d.rx_mono, now_ms))
         {
             // never delivered: a fresh-age resend (P4A-05) may still land
             m_dedupe.forget(d.env.id);
             drop("ttl expired", {{"id", d.env.id}, {"src", d.env.src},
                                  {"n", d.env.n}, {"seq", d.env.seq}}, ctx);
+            continue;
+        }
+        if (sticky && fact_known && fact_known(d.env.id))
+        {
+            ++m_dup;                            // replayed meanwhile
             continue;
         }
         deliverEnv(d.env, now_ms);
@@ -295,7 +333,10 @@ void CEventBus::noteAck (const SvEvEnvelope& e, const int64_t now_mono,
     // every accepted (or duplicate) copy is acked - a resend must not be
     // mistaken for a lost one; our own echo is never acked
     if (!e.ack || e.src == ctx.src || ctx.src.empty()) return;
-    m_acks.note(e.src, e.run, e.id, now_mono);
+    // P4F-03: a relayed fact is acked to the relay (rl), not the author
+    const std::string& to = e.rl.empty() ? e.src : e.rl;
+    if (to == ctx.src) return;
+    m_acks.note(to, e.run, e.id, now_mono);
 }
 
 
@@ -474,13 +515,44 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
         return;
     }
 
+    // P4F-03: the receiver trusts ITS OWN package's sticky list, not the
+    // wire flag - a sticky name without st:1 is still a fact, an st:1
+    // envelope for a non-sticky name is a normal event. sys.* is never
+    // a fact.
+    const bool sticky = ctx.event_sticky.count(e.n) != 0 &&
+                        e.n.rfind("sys.", 0) != 0;
+    if (sticky) e.st = 1;
+
     // sender identity: envelope src must equal the server-stamped sd
     // (only when the transport supplied one - loopback omits it). Checked
     // before the pre-START buffer, which does not keep sd.
+    // P4F-03 F6: or it is a replayed fact - "rl" names the actual sender
+    // while the original (bound) author stays in src.
+    bool relayed = false;
     if (!sd.empty() && e.src != sd)
     {
-        drop("sender mismatch", idf, ctx);
-        return;
+        const bool bound_src = !ctx.bound.empty()
+                               ? ctx.bound.count(e.src) != 0
+                               : m_learned.has(e.src, e.run);
+        if (!(sticky && !e.rl.empty() && e.rl == sd && bound_src))
+        {
+            drop("sender mismatch", idf, ctx);
+            return;
+        }
+        relayed = true;
+        if (journal)
+            journal("BUS_RELAY", {{"src", e.src}, {"rl", e.rl},
+                                  {"id", e.id}, {"n", e.n}});
+    }
+    else if (sticky && !e.rl.empty() && e.rl == sd && !sd.empty())
+    {
+        // the holder replayed its OWN fact (rl == src == sd): still a
+        // replay - its seq sits far behind next_seq[src] and must not
+        // gate the live stream, so it delivers at once like any relay
+        relayed = true;
+        if (journal)
+            journal("BUS_RELAY", {{"src", e.src}, {"rl", e.rl},
+                                  {"id", e.id}, {"n", e.n}});
     }
 
     // P4A-05: an authenticated peer of this op - it joins the learned
@@ -488,13 +560,16 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
     // no role and a GCS never acks), and traffic after a silence from a
     // party that still owes acks proves it is back (catch-up trigger
     // until the roster lands)
-    heard(e.src, now_ms);
-    if (!e.role.empty())
+    // a relayed copy proves only the relay is alive - never the absent
+    // author (P4F-03 scenario 3: the author may be gone for good)
+    heard(relayed ? e.rl : e.src, now_ms);
+    if (!relayed && !e.role.empty())
         learnPeer(e.src, e.oh, e.run, now_ms, ctx);
 
     // TTL (CLOCK.md T1): age + elapsed monotonic > ttl. An expired copy
-    // is still acked - it stops useless retries.
-    if (evEnvelopeExpired(e, now_ms, now_ms))
+    // is still acked - it stops useless retries. P4F-03: a fact has no
+    // TTL expiry - the check is skipped for sticky names.
+    if (!sticky && evEnvelopeExpired(e, now_ms, now_ms))
     {
         noteAck(e, now_ms, ctx);
         drop("ttl expired", idf, ctx);
@@ -519,7 +594,28 @@ void CEventBus::onWire (const Json_de& jMsg, const std::string& path)
         return;
     }
 
-    ingestAndDeliver(e, now_ms, ctx);
+    // P4F-03 step 6: sticky ids dedupe against the fact store (a replay
+    // hours later is still a duplicate), not only the 30-min cache
+    if (sticky && fact_known && fact_known(e.id))
+    {
+        noteAck(e, now_ms, ctx);    // still acked - stops the resends
+        ++m_dup;
+        flushAcks(now_ms, ctx);
+        return;
+    }
+
+    if (relayed)
+    {
+        // P4F-03 step 7: a replayed fact does not touch next_seq[src] -
+        // it is delivered at once; the original stream's gap logic is
+        // independent. The ack goes to `rl` (noteAck handles that).
+        noteAck(e, now_ms, ctx);
+        deliverEnv(e, now_ms);
+    }
+    else
+    {
+        ingestAndDeliver(e, now_ms, ctx);
+    }
     flushAcks(now_ms, ctx);         // a 32-id batch leaves at once
 }
 
@@ -606,6 +702,79 @@ void CEventBus::onPartyBack (const std::string& party)
     // acked, so a peer back from a link cut still gets them
     if (!ctx.run.empty() && party != ctx.src)
         m_delivery.join(party, ctx.run, now_ms);
+}
+
+
+void CEventBus::onPartyRemoved (const std::string& party)
+{
+    m_delivery.removeParty(party, now());
+}
+
+
+Json_de CEventBus::sendSys (const std::string& name,
+                            const Json_de& payload,
+                            const std::string& to)
+{
+    const EvBusContext ctx = context ? context() : m_ctx;
+    m_ctx = ctx;
+    if (!ctx.active || to.empty()) return Json_de{};
+
+    // P4F-03: sys.facts.* travel as ordinary 1090 envelopes - a seq is
+    // still consumed (persisted before it leaves, like publish) but the
+    // message is never a fact, never acked, never tracked, never
+    // delivered to our own lanes
+    SvEvEnvelope e;
+    e.v     = 1;
+    e.op    = ctx.op;
+    e.oh    = ctx.op_hash;
+    e.run   = ctx.run;
+    e.id    = evMakeUuid4();
+    e.src   = ctx.src;
+    e.role  = ctx.role;
+    e.seq   = ++m_bus_seq;
+    e.t     = now_fleet_ms ? now_fleet_ms() : 0;
+    e.age   = 0;
+    e.ttl_s = 30;
+    e.n     = name;
+    e.p     = payload.is_object() ? payload : Json_de::object();
+    e.ack   = false;
+
+    m_dedupe.markSeen(e.id, now(), e.ttl_s * 1000);
+    m_dedupe.noteSeq(e.src, e.seq);
+    markDirty();
+    if (persist_seq) persist_seq();
+
+    const Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
+                          {"tg", to}, {"ms", e.toJson()}};
+    if (send_msg) send_msg(wire);
+    if (journal)
+        journal("BUS_OUT", {{"n", name}, {"id", e.id}, {"seq", e.seq},
+                            {"to", to}});
+    return wire;
+}
+
+
+Json_de CEventBus::sendFactReplay (const SvEvEnvelope& fact,
+                                   const std::string& to)
+{
+    const EvBusContext ctx = context ? context() : m_ctx;
+    m_ctx = ctx;
+    if (!ctx.active || to.empty()) return Json_de{};
+
+    // the original id/src/seq/fq/p/t ride verbatim - the receiver's
+    // relay rule needs only "rl" == the stamped sd to authenticate us
+    SvEvEnvelope e = fact;
+    e.st  = 1;
+    e.rl  = ctx.src;
+    e.ack = true;                   // the requester acks replays to us
+    Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
+                    {"tg", to}, {"ms", e.toJson()}};
+    if (send_msg) send_msg(wire);
+    if (journal)
+        journal("FACT_RELAY", {{"n", e.n}, {"id", e.id},
+                               {"src", e.src}, {"fq", e.fq},
+                               {"to", to}});
+    return wire;
 }
 
 

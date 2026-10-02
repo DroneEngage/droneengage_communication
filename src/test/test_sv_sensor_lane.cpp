@@ -884,6 +884,102 @@ bool test_double_free_in_one_event ()
 }
 
 
+// ------------------------------------------------------------------
+// TASK-P4F-02: the lane consults the core's fact store (bindEvidence).
+// A sticky fact that arrived before the step armed releases it on entry;
+// max_age_s bounds how old the fact may be. TTL signals keep S8 edge
+// semantics (hasFact() is false for them).
+bool test_p4f02_fact_release ()
+{
+    std::cout << "Testing: P4F-02 fact release at gate entry + max_age..." << std::endl;
+
+    // a fact already in the store releases the gate on entry - no edge
+    {
+        CSvEvidence ev;
+        SvFact f;
+        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.sticky = true; f.payload_json = "{\"a\":1}";
+        f.age_at_rx_ms = 2000; f.rx_mono_ms = 500;
+        ev.add(f);
+
+        SvMission m = sensorMission("m", 1,
+            {gateStep("g", "ev.x", 10, "end"),
+             emitStep("e", "report", "g")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        lane.onRunStart("run1", 0);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        // gate released by the fact on entry; the emit rides its payload
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by fact ev.x"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+        for (const SvCommand& c : cmds)
+            if (c.kind == SvCmdKind::EMIT_EVENT)
+                ASSERT_EQ(c.payload.value("a", 0), 1);
+    }
+
+    // a TTL signal in the store is NOT a fact - the gate keeps waiting
+    {
+        CSvEvidence ev;
+        SvFact f;
+        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.sticky = false;
+        ev.add(f);
+
+        SvMission m = sensorMission("m", 1,
+            {gateStep("g", "ev.x", 10, "end")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        std::vector<SvCommand> cmds = lane.onTick(3000 + 10001);
+        ASSERT_TRUE(hasJournalContaining(cmds, "S: m gate g timed out -> end"));
+    }
+
+    // max_age_s: a fact older than the bound stays armed (FACT_STALE);
+    // a fresh edge still releases the step
+    {
+        CSvEvidence ev;
+        SvFact f;
+        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.sticky = true; f.payload_json = "{}";
+        f.age_at_rx_ms = 30000; f.rx_mono_ms = 500;   // ~33 s old at t=4000
+        ev.add(f);
+
+        SvSensorStep g = gateStep("g", "ev.x", 10, "end");
+        g.max_age_s = 20;
+        SvMission m = sensorMission("m", 1, {g});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        lane.onRunStart("run1", 0);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_STALE m:g ev.x"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g waits ev.x"));
+
+        // a stale edge is refused too
+        cmds = lane.onEvent("ev.x", Json{{"v", 1}}, "test", 4000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "FACT_STALE m:g ev.x"));
+        ASSERT_FALSE(hasJournalContaining(cmds, "released by ev.x"));
+
+        // a fresh edge (the store was updated first, like the core does)
+        SvFact f2 = f; f2.id = "i2"; f2.age_at_rx_ms = 0; f2.rx_mono_ms = 6000;
+        ev.add(f2);
+        cmds = lane.onEvent("ev.x", Json{{"v", 1}}, "test", 6000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by ev.x"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -907,6 +1003,7 @@ int main ()
     if (!test_restore_suspended_keeps_exit_done()) return 1;
     if (!test_double_free_in_one_event()) return 1;
     if (!test_already_active_edge())    return 1;
+    if (!test_p4f02_fact_release())     return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

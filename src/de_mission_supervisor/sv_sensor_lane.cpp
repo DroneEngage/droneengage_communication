@@ -165,6 +165,18 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         if (now_ms < s.step_entered_ms) continue;
 
         const SvSensorStep& st = s.mission->steps[s.cursor];
+        // P4F-02: an age-bounded step ignores a fact that is already too
+        // old - the store was updated by the core just before this call
+        if (st.max_age_s > 0 && m_evidence != nullptr &&
+            m_evidence->hasFact(name) &&
+            !m_evidence->isLatched(name, st.max_age_s, now_ms))
+        {
+            const int64_t age_ms = m_evidence->freshestAgeMs(name, now_ms);
+            cmds.push_back(SvCommand::journal("FACT_STALE " +
+                s.mission->id + ":" + st.id + " " + name +
+                " age=" + std::to_string(age_ms >= 0 ? age_ms / 1000 : -1)));
+            continue;
+        }
         const SvMission* mm = s.mission;
         s.released[st.id] = payload;
         if (st.k == SvSensorStepKind::GATE)
@@ -535,12 +547,66 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
 
             case SvSensorStepKind::GATE:
             case SvSensorStepKind::BRANCH:
+            {
+                // P4F-02: facts are not edge-triggered. A sticky event
+                // already in the evidence store (arrived before this
+                // step armed) releases it on entry; max_age_s bounds how
+                // old that fact may be. TTL signals keep S8 edge-only
+                // semantics - hasFact() is false for them.
+                if (m_evidence != nullptr && m_evidence->hasFact(st.event))
+                {
+                    if (m_evidence->isLatched(st.event, st.max_age_s, now_ms))
+                    {
+                        const SvFact* f = m_evidence->fact(st.event);
+                        Json_de p = Json_de::object();
+                        if (f != nullptr && !f->payload_json.empty())
+                        {
+                            const Json_de pj =
+                                Json_de::parse(f->payload_json, nullptr, false);
+                            if (!pj.is_discarded()) p = pj;
+                        }
+                        SvEventMeta fm;
+                        if (f != nullptr)
+                        {
+                            fm.src    = f->src;
+                            fm.role   = f->role;
+                            fm.t      = f->t;
+                            fm.id     = f->id;
+                            fm.age_ms = f->age_at_rx_ms;
+                        }
+                        s.released[st.id] = p;
+                        if (st.k == SvSensorStepKind::GATE)
+                        {
+                            cmds.push_back(SvCommand::journal("S: " + m->id +
+                                    " gate " + st.id + " released by fact " +
+                                    st.event));
+                            ++s.cursor;
+                            continue;   // re-enter on the next step
+                        }
+                        cmds.push_back(SvCommand::journal("S: " + m->id +
+                                " branch " + st.id + " -> " + st.then_mission +
+                                " (fact " + st.event + ")"));
+                        const std::string target = st.then_mission;
+                        endPass(slot_index, now_ms, cmds);
+                        activateBranchTarget(target, st.event, p, now_ms,
+                                             fm, cmds);
+                        return;
+                    }
+                    // a fact exists but is too old to release this step
+                    const int64_t age_ms =
+                        m_evidence->freshestAgeMs(st.event, now_ms);
+                    cmds.push_back(SvCommand::journal("FACT_STALE " + m->id +
+                            ":" + st.id + " " + st.event +
+                            " age=" + std::to_string(age_ms >= 0
+                                                     ? age_ms / 1000 : -1)));
+                }
                 s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
                 cmds.push_back(SvCommand::journal("S: " + m->id +
                         (st.k == SvSensorStepKind::GATE ? " gate " : " branch ") +
                         st.id + " waits " + st.event +
                         " (" + std::to_string((int) st.timeout_s) + " s)"));
                 return;
+            }
 
             case SvSensorStepKind::EMIT:
             {

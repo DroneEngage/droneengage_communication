@@ -97,6 +97,10 @@ class CEvRoster : public IEvRecipients
         EvPeerState    state (const std::string& party) const;
         /// peers that are not LOST (a stale peer may still ack)
         std::vector<std::string> alive (const std::string& role = "") const;
+        /// P4A-10: every known peer of `role`, any state - the "bound
+        /// role" fallback a gate's n:"all" uses when the op has no
+        /// deploy binding
+        std::vector<std::string> parties (const std::string& role) const;
         size_t count (const std::string& role,
                       const EvPeerState st) const;
         size_t size () const { return m_peers.size(); }

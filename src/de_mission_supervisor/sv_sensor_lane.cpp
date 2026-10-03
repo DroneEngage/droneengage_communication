@@ -73,6 +73,7 @@ std::vector<SvCommand> CSensorLane::onRunStart (const std::string& run_id,
 {
     std::vector<SvCommand> cmds;
     m_run_id = run_id;
+    m_run_start_ms = now_ms;         // P4A-10: the after_start_s base
     m_activation_serial = 0;
     m_emit_counter = 0;
     m_slots.clear();
@@ -151,6 +152,9 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
             s.cursor < 0 || s.cursor >= (int) s.mission->steps.size())
             return false;
         const SvSensorStep& st = s.mission->steps[s.cursor];
+        if (st.k == SvSensorStepKind::GATE &&
+            st.cond.is_object() && !st.cond.empty())
+            return true;        // P4A-10: any fact may complete the cond
         return (st.k == SvSensorStepKind::GATE ||
                 st.k == SvSensorStepKind::BRANCH) && st.event == name;
     };
@@ -165,6 +169,19 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         if (now_ms < s.step_entered_ms) continue;
 
         const SvSensorStep& st = s.mission->steps[s.cursor];
+        // P4A-10: a cond gate re-evaluates the whole condition - the
+        // arriving fact may complete a barrier (or a lost peer may have
+        // shrunk one). Event terms still obey the S8 floor.
+        if (st.k == SvSensorStepKind::GATE &&
+            st.cond.is_object() && !st.cond.empty())
+        {
+            if (evalCondGate(i, st, now_ms, cmds))
+            {
+                ++s.cursor;
+                advanceSlot(i, now_ms, cmds);
+            }
+            continue;
+        }
         // P4F-02: an age-bounded step ignores a fact that is already too
         // old - the store was updated by the core just before this call
         if (st.max_age_s > 0 && m_evidence != nullptr &&
@@ -366,6 +383,33 @@ std::vector<SvCommand> CSensorLane::onTick (const int64_t now_ms)
         else
             startNextPass(i, now_ms, cmds);
     }
+
+    // P4A-10: waiting cond gates are level-based - a roster change (a
+    // peer going LOST shrinks an n:"all") or an armed time gate can
+    // release them without any event arriving
+    const auto waiting_cond = [] (const SvSensorSlot& s)
+    {
+        if (s.state != SvSensorSlotState::RUNNING || s.mission == nullptr ||
+            s.cursor < 0 || s.cursor >= (int) s.mission->steps.size())
+            return false;
+        const SvSensorStep& st = s.mission->steps[s.cursor];
+        return st.k == SvSensorStepKind::GATE &&
+               st.cond.is_object() && !st.cond.empty() &&
+               !st.cond.contains("arrive_at");
+    };
+    seen.clear();
+    for (int i = nextUnseen(seen, waiting_cond); i >= 0;
+         i = nextUnseen(seen, waiting_cond))
+    {
+        SvSensorSlot& s = m_slots[i];
+        seen.push_back(s.uid);
+        const SvSensorStep& st = s.mission->steps[s.cursor];
+        if (evalCondGate(i, st, now_ms, cmds))
+        {
+            ++s.cursor;
+            advanceSlot(i, now_ms, cmds);
+        }
+    }
     recheckSuspended(now_ms, cmds);
     return cmds;
 }
@@ -548,6 +592,32 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
             case SvSensorStepKind::GATE:
             case SvSensorStepKind::BRANCH:
             {
+                // P4A-10: a GATE step carrying "cond" evaluates the same
+                // normalized condition the nav lane does (all_of/any_of
+                // terms, roster counts, time gates). Plain event terms
+                // count only evidence received at/after this entry
+                // (S8); roster terms are level-based. arrive_at is
+                // nav-only - a stray one just waits its timeout out.
+                if (st.k == SvSensorStepKind::GATE &&
+                    st.cond.is_object() && !st.cond.empty())
+                {
+                    if (st.cond.contains("arrive_at"))
+                    {
+                        cmds.push_back(SvCommand::journal("S: " + m->id +
+                                " gate " + st.id +
+                                ": arrive_at invalid in a sensor mission"));
+                    }
+                    else if (evalCondGate(slot_index, st, now_ms, cmds))
+                    {
+                        ++s.cursor;
+                        continue;
+                    }
+                    s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
+                    cmds.push_back(SvCommand::journal("S: " + m->id +
+                            " gate " + st.id + " waits cond (" +
+                            std::to_string((int) st.timeout_s) + " s)"));
+                    return;
+                }
                 // P4F-02: facts are not edge-triggered. A sticky event
                 // already in the evidence store (arrived before this
                 // step armed) releases it on entry; max_age_s bounds how
@@ -645,6 +715,72 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
             }
         }
     }
+}
+
+
+bool CSensorLane::evalCondGate (const int slot_index,
+                                const SvSensorStep& st,
+                                const int64_t now_ms,
+                                std::vector<SvCommand>& cmds)
+{
+    SvSensorSlot& s = m_slots[slot_index];
+    const SvCondResult r = svEvalCond(st.cond,
+                                      condCtx(s.step_entered_ms, now_ms));
+    s.cond_release_ms = r.release_mono_ms;
+    if (r.unarmed && s.cond_unarmed_step != s.cursor)
+    {
+        // once per step entry (CLOCK.md T5): an at_ms gate never
+        // releases while tq == 0; it arms later once the clock syncs
+        s.cond_unarmed_step = s.cursor;
+        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
+                " gate " + st.id + " TIME_GATE_UNARMED (tq=0)"));
+    }
+    if (!r.released) return false;
+    // a cond release carries no event payload - payload_from reads {}
+    s.released[st.id] = Json_de::object();
+    cmds.push_back(SvCommand::journal("S: " + s.mission->id + " gate " + st.id +
+            " released by " + (r.arrive ? "arrive_at"
+                              : (r.time_gate ? "time_at" : "cond"))));
+    return true;
+}
+
+
+SvCondCtx CSensorLane::condCtx (const int64_t step_entered_ms,
+                                const int64_t now_ms) const
+{
+    SvCondCtx ctx;
+    ctx.evidence = m_evidence;
+    ctx.peers = m_gate_peers;
+    ctx.tq = m_fleet_tq;
+    ctx.now_mono_ms = now_ms;
+    ctx.now_fleet_ms = now_ms + m_fleet_offset_ms;
+    ctx.run_start_mono_ms = m_run_start_ms;
+    ctx.peer_lost = (m_pkg != nullptr && m_pkg->handlers.is_object() &&
+                     m_pkg->handlers.contains("peer_lost") &&
+                     m_pkg->handlers["peer_lost"].is_string())
+                  ? m_pkg->handlers["peer_lost"].get<std::string>()
+                  : "continue";
+    ctx.event_floor_ms = step_entered_ms;    // S8: post-entry evidence only
+    ctx.self_party = (m_gate_peers != nullptr) ? m_gate_peers->selfParty()
+                                             : "";
+    return ctx;
+}
+
+
+int64_t CSensorLane::nextTimeReleaseMs () const
+{
+    int64_t out = -1;
+    for (const SvSensorSlot& s : m_slots)
+    {
+        if (s.state != SvSensorSlotState::RUNNING || s.mission == nullptr ||
+            s.cursor < 0 || s.cursor >= (int) s.mission->steps.size() ||
+            s.cond_release_ms < 0)
+            continue;
+        const SvSensorStep& st = s.mission->steps[s.cursor];
+        if (st.k != SvSensorStepKind::GATE || !st.cond.is_object()) continue;
+        if (out < 0 || s.cond_release_ms < out) out = s.cond_release_ms;
+    }
+    return out;
 }
 
 
@@ -815,6 +951,8 @@ bool CSensorLane::startNextPass (const int slot_index, const int64_t now_ms,
     s.state = SvSensorSlotState::RUNNING;
     s.deadline_ms = -1;
     s.step_entered_ms = -1;
+    s.cond_release_ms = -1;
+    s.cond_unarmed_step = -1;
     s.released.clear();             // step payloads are pass-scoped
     s.pending_action_id.clear();
     s.pass_started_ms = now_ms;
@@ -900,6 +1038,8 @@ void CSensorLane::recheckSuspended (const int64_t now_ms,
         s.cursor = 0;
         s.state = SvSensorSlotState::RUNNING;
         s.step_entered_ms = -1;
+        s.cond_release_ms = -1;
+        s.cond_unarmed_step = -1;
         s.pass_started_ms = now_ms;
         s.exit_done = false;
         cmds.push_back(SvCommand::journal("S: " + m->id +

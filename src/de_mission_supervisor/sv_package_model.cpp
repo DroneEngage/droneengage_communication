@@ -241,7 +241,12 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
     else if (k == "gate")
     {
         s.k = SvSensorStepKind::GATE;
-        s.event = reqString(j, path.c_str(), "event");
+        // P4A-10: a cond gate carries no "event" - either form waits
+        s.event = optString(j, "event", "");
+        if (j.contains("cond") && j["cond"].is_object())
+            s.cond = j["cond"];
+        if (s.event.empty() && !s.cond.is_object())
+            fail(path, "a gate step needs 'event' or 'cond'");
         s.timeout_s = optNumber(j, "timeout", 0);
         if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
         s.on_timeout = optString(j, "on_timeout", "continue");

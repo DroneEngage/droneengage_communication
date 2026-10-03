@@ -29,6 +29,7 @@
 #include "sv_types.hpp"
 #include "sv_commands.hpp"
 #include "sv_evidence.hpp"
+#include "sv_cond.hpp"
 
 namespace de
 {
@@ -376,6 +377,33 @@ class CSupervisorCore
         /// "same boot" (fresh facts) from "new boot" (age_unknown).
         void setBootId (const std::string& boot_id) { m_boot_id = boot_id; }
 
+        // -------- P4A-10: condition gates ---------------------------
+        /// the roster/binding view {event, from, n} terms consult - the
+        /// IO layer owns the object (deploy binding + CEvRoster); the
+        /// core only reads it, on the IO layer's locked thread.
+        /// nullptr = no fleet view (standalone ops, tests).
+        inline void setGatePeers (const ISvGatePeers* peers) { m_gate_peers = peers; }
+        /// the fleet-clock snapshot the IO layer refreshes each tick
+        /// (CLOCK.md T3): tq + the mono->fleet offset (the offset is
+        /// ignored while tq == 0)
+        inline void setFleetClock (const int tq, const int64_t offset_ms)
+        { m_fleet_tq = tq; m_fleet_offset_ms = offset_ms; }
+        /// the vehicle default nav speed (6541 "spd" on hello/health) -
+        /// the arrive_at leg speed when the row's leg_speed is null;
+        /// <= 0 = unknown
+        inline void setDefaultNavSpeed (const double mps)
+        { m_default_speed_mps = mps; }
+        /// config sv_accel_s - the acceleration allowance arrive_at
+        /// subtracts (and the no-speed fallback's release offset)
+        inline void setAccelS (const double s)
+        { if (s >= 0.0) m_accel_s = s; }
+        /// while holding at an armed time gate: the mono ms its release
+        /// fires (the IO layer's 20 ms near-deadline wake target);
+        /// -1 = no armed time gate pending
+        inline int64_t holdReleaseMonoMs () const { return m_hold_release_mono_ms; }
+        /// this unit's run start (local mono) - the after_start_s base
+        inline int64_t runStartMs () const { return m_run_start_ms; }
+
     protected:
 
         /// P2-07: resolve and apply a trigger event (activate / preempt /
@@ -407,8 +435,11 @@ class CSupervisorCore
                                        std::vector<SvCommand>& cmds);
         bool missionOnStack (const std::string& mission_id) const;
         /// P2-06: if current sits on a not-yet-acted hold row and its event
-        /// is latched, release (gate) or branch-then (branch)
+        /// is latched, release (gate) or branch-then (branch). P4A-10: a
+        /// gate.hold carrying "cond" goes through svEvalCond instead.
         void evaluateHolds (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// P4A-10: the ctx svEvalCond needs, built from core state
+        SvCondCtx condCtx (const int64_t now_ms) const;
         /// P2-06: current moved off a hold row without our release = the FC
         /// hold timer expired (timeout) or someone else jumped it
         void onHoldDeparted (const SvRow& row, const int new_seq,
@@ -580,6 +611,27 @@ class CSupervisorCore
         int             m_cfg_battery_low_pct = 25;   // sv_battery_low_pct
 
         std::string     m_last_error;
+
+        // P4A-10: condition gates (sv_cond.hpp). The peers view and the
+        // fleet clock are IO-layer snapshots; run_start feeds
+        // after_start_s; hold_release is the pending armed release
+        // deadline (the supervisor's 20 ms near-deadline timer).
+        const ISvGatePeers* m_gate_peers = nullptr;
+        int             m_fleet_tq = 0;
+        int64_t         m_fleet_offset_ms = 0;
+        int64_t         m_run_start_ms = -1;
+        double          m_default_speed_mps = 0.0;
+        double          m_accel_s = 3.0;    // sv_accel_s
+        int64_t         m_hold_release_mono_ms = -1;
+        bool            m_time_unarmed_logged = false; // TIME_GATE_UNARMED once/hold
+        bool            m_arrive_fb_logged = false;    // no-speed fallback once/hold
+        // P4A-10: an arrive_at release arms an ARRIVE_ERR journal line on
+        // the release target's MISSION_ITEM_REACHED
+        bool            m_arrive_pending = false;
+        std::string     m_arrive_step;
+        int             m_arrive_seq = -1;
+        int64_t         m_arrive_target_ms = 0;
+        bool            m_arrive_fleet = false;
 };
 
 }

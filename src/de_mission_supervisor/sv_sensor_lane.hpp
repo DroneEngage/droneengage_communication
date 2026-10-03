@@ -25,6 +25,7 @@
 #include "sv_types.hpp"
 #include "sv_commands.hpp"
 #include "sv_evidence.hpp"
+#include "sv_cond.hpp"
 
 namespace de
 {
@@ -76,6 +77,11 @@ struct SvSensorSlot
     int64_t         pass_started_ms = -1;       // repeat pacing base (S10)
     int64_t         repeat_at_ms = -1;          // WAIT_REPEAT wake time
     bool            exit_done = false;          // on_exit already dispatched
+    // P4A-10: a waiting cond gate's armed release deadline (the
+    // supervisor's 20 ms wake target) + the cursor TIME_GATE_UNARMED
+    // was already journaled for
+    int64_t         cond_release_ms = -1;
+    int             cond_unarmed_step = -1;
 };
 
 
@@ -95,6 +101,19 @@ class CSensorLane
         /// before the step armed still releases it, and a step's
         /// max_age_s bounds how old that fact may be.
         void bindEvidence (const CSvEvidence* ev) { m_evidence = ev; }
+
+        /// P4A-10: the roster/binding view cond roster terms consult -
+        /// owned by the IO layer, read on its locked thread.
+        void bindGatePeers (const ISvGatePeers* peers) { m_gate_peers = peers; }
+        /// P4A-10: the fleet-clock snapshot (same one the nav core gets)
+        void setFleetClock (const int tq, const int64_t offset_ms)
+        { m_fleet_tq = tq; m_fleet_offset_ms = offset_ms; }
+        /// P4A-10: the run start after_start_s gates count from - the
+        /// core's restored value on a reboot, onRunStart's now otherwise
+        void setRunStartMs (const int64_t ms) { m_run_start_ms = ms; }
+        /// P4A-10: the earliest armed cond-time release across waiting
+        /// slots (the 20 ms near-deadline wake target); -1 = none
+        int64_t nextTimeReleaseMs () const;
 
         // ---------------- inputs (each returns commands for the IO layer)
 
@@ -213,11 +232,28 @@ class CSensorLane
         int nextUnseen (const std::vector<uint64_t>& seen, Pred pred) const;
         /// append a new slot with a fresh uid; returns its index
         int pushSlot (SvSensorSlot s);
+        /// P4A-10: evaluate a GATE step's cond. On release this records
+        /// the payload ({} - a cond release carries no event payload),
+        /// journals it and returns true; a wait keeps the deadline the
+        /// entry armed. TIME_GATE_UNARMED journals once per step entry.
+        bool evalCondGate (const int slot_index, const SvSensorStep& st,
+                           const int64_t now_ms,
+                           std::vector<SvCommand>& cmds);
+        /// P4A-10: the ctx svEvalCond needs - same inputs as the nav
+        /// lane plus the S8 edge floor (plain event terms count only
+        /// evidence received at/after step_entered_ms)
+        SvCondCtx condCtx (const int64_t step_entered_ms,
+                           const int64_t now_ms) const;
 
     protected:
 
         const SvPackage*   m_pkg = nullptr;
         const CSvEvidence* m_evidence = nullptr;   // P4F-02 fact store
+        // P4A-10: cond inputs (same snapshots the nav core holds)
+        const ISvGatePeers* m_gate_peers = nullptr;
+        int              m_fleet_tq = 0;
+        int64_t          m_fleet_offset_ms = 0;
+        int64_t          m_run_start_ms = -1;
         std::string      m_run_id;
         int              m_activation_serial = 0;  // lane-wide pass counter
         int              m_emit_counter = 0;

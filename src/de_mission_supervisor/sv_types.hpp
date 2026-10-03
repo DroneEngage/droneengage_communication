@@ -177,6 +177,10 @@ struct SvSensorStep
     Json_de     payload;            // EMIT literal payload (overrides from)
     std::string payload_from;       // EMIT: "<step id>" | "trigger" (S9)
     Json_de     when;               // GATE optional condition (P4A-02, copied as-is)
+    // GATE (P4A-10): the normalized condition {all_of|any_of|time_at} -
+    // the same object a manifest gate.hold row carries. `arrive_at` is
+    // invalid here (the validator rejects it; the lane ignores it).
+    Json_de     cond;
     int64_t     max_age_s = -1;     // GATE/BRANCH (P4F-01): ignore a fact
                                     // older than this; -1 = unbounded
 };

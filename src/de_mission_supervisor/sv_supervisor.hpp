@@ -50,6 +50,29 @@ namespace de
 namespace mission_supervisor
 {
 
+/**
+ * @brief P4A-10: the roster/binding view a gate's {event, from, n}
+ *  terms consult. The deploy binding while the op has one (a bound but
+ *  never-heard peer still counts), else the roster's known peers plus
+ *  this unit. Bound once in init; the core and the sensor lane read it
+ *  only under m_lock.
+ */
+class CSvGatePeers final : public ISvGatePeers
+{
+    public:
+        const std::map<std::string, std::string>* bind = nullptr;
+        const bus::CEvRoster* roster = nullptr;
+        const CSupervisorCore* core = nullptr;  // package().role = our role
+        std::string self_party;
+
+        std::vector<std::string> partiesOfRole (
+            const std::string& role) const override;
+        bool lost (const std::string& party) const override
+        { return roster != nullptr && roster->lost(party); }
+        std::string selfParty () const override { return self_party; }
+};
+
+
 class CSupervisor
 {
     public:
@@ -392,6 +415,9 @@ class CSupervisor
         // the roster table (peer states + IEvRecipients for the bus)
         bus::CEvClock    m_clock;
         bus::CEvRoster   m_roster;
+        // P4A-10: the peers view the cond evaluators use (deploy binding
+        // + roster + self); bound in init
+        CSvGatePeers     m_gate_peers;
         // P4A-08: the world model - detections + operator decisions of
         // the live run; its digest rides the roster "wm" field
         world::CWorldModel m_wm;

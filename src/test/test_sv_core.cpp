@@ -3550,6 +3550,277 @@ bool test_p4f02_evidence_persist_restore ()
 }
 
 
+// ------------------------------------------------------------------ P4A-10
+
+// the fake roster/binding view a cond's {event, from, n} terms consult
+class FakeGatePeers final : public ISvGatePeers
+{
+    public:
+        std::map<std::string, std::string> bind;   // party -> role
+        std::set<std::string> lost_parties;
+        std::string self_party;
+        std::vector<std::string> partiesOfRole (
+            const std::string& role) const override
+        {
+            std::vector<std::string> out;
+            for (const auto& kv : bind)
+                if (kv.second == role) out.push_back(kv.first);
+            return out;
+        }
+        bool lost (const std::string& p) const override
+        { return lost_parties.count(p) != 0; }
+        std::string selfParty () const override { return self_party; }
+};
+
+
+// TEST_PACKAGE's gate.hold carries `cond` (plus `extra` fields like
+// leg_m/leg_speed) instead of "event"; `handlers` merge into the package
+static SvPackage loadCondPackage (const Json& cond,
+                                  const Json& extra = Json::object(),
+                                  const Json& handlers = Json::object())
+{
+    Json j = Json::parse(TEST_PACKAGE);
+    for (auto& row : j["manifest"])
+        if (row.value("kind", "") == "gate.hold")
+        {
+            row.erase("event");
+            row["cond"] = cond;
+            for (const auto& kv : extra.items()) row[kv.key()] = kv.value();
+        }
+    for (const auto& kv : handlers.items())
+        j["handlers"][kv.key()] = kv.value();
+    return svPackageFromJson(j);
+}
+
+
+// load pkg, start at run_start_ms, ack the activation goto, arrive at
+// the gate hold seq 3 at gate_ms
+static void runToCondGate (CSupervisorCore& sv, const SvPackage& pkg,
+                           const int64_t run_start_ms, const int64_t gate_ms)
+{
+    sv.onPackageLoaded(pkg);
+    int nav_id = -1;
+    for (const SvCommand& c : sv.onStart("run-1", run_start_ms))
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    sv.onNavResult(nav_id, true, "", run_start_ms + 100);
+    sv.onFcCurrent(1, run_start_ms + 200);
+    sv.onFcCurrent(3, gate_ms);
+}
+
+
+bool test_p4a10_cond_gates ()
+{
+    std::cout << "Testing: P4A-10 cond gates - barriers, roster counts, time..." << std::endl;
+
+    // all_of: every term; journals "released by cond"
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(
+            Json::parse(R"({"all_of":["e.a","e.b"]})")), 0, 3000);
+        std::vector<SvCommand> cmds = sv.onEvent("e.a", Json::object(), "u1", 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        cmds = sv.onEvent("e.b", Json::object(), "u1", 5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by cond"));
+    }
+
+    // any_of: either term releases; a term latched BEFORE arrival still
+    // releases on entry (Phase-2 latch semantics the plain term keeps)
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        sv.onPackageLoaded(loadCondPackage(
+            Json::parse(R"({"any_of":["e.a","e.b"]})")));
+        int nav_id = -1;
+        for (const SvCommand& c : sv.onStart("run-1", 0))
+            if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+        sv.onNavResult(nav_id, true, "", 100);
+        sv.onEvent("e.b", Json::object(), "u1", 500);   // before the gate
+        std::vector<SvCommand> cmds = sv.onFcCurrent(3, 3000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by cond"));
+    }
+
+    // roster n: {event, from, n:2} counts distinct bound parties and the
+    // wait status shows who's missing
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers;
+        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(Json::parse(
+            R"({"all_of":[{"event":"ready","from":"searcher","n":2}]})"),
+            Json::object(), Json::object({{"peer_lost","hold_gates"}})), 0, 3000);
+        std::vector<SvCommand> cmds = sv.onEvent("ready", Json::object(), "u1", 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        const Json_de w = sv.waitStatus(4500);
+        ASSERT_TRUE(w["wait"].get<std::string>().find(
+            "ready from searcher: 1/2") == 0);
+        cmds = sv.onEvent("ready", Json::object(), "u2", 5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    }
+
+    // n:"all": every bound party, minus LOST under the default "continue"
+    // handler - the barrier shrinks and the tick re-eval releases
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers;
+        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(Json::parse(
+            R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})")),
+            0, 3000);
+        sv.onEvent("ready", Json::object(), "u1", 4000);
+        std::vector<SvCommand> cmds = sv.onEvent("ready", Json::object(), "u2", 5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // u3 missing
+        peers.lost_parties.insert("u3");
+        cmds = sv.onTick(6000);          // u3 drops out -> 2/2
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    }
+
+    // an own emit (src "self") counts as this unit's bound party
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers;
+        peers.self_party = "fleet1";
+        peers.bind = {{"fleet1","searcher"},{"u2","searcher"}};
+        sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(Json::parse(
+            R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})")),
+            0, 3000);
+        std::vector<SvCommand> cmds = sv.onEvent("ready", Json::object(), "self", 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // u2 missing
+        cmds = sv.onEvent("ready", Json::object(), "u2", 5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    }
+
+    // hold_gates: a LOST party stays required - the gate cannot release
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers;
+        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.lost_parties.insert("u3");
+        sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(Json::parse(
+            R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})"),
+            Json::object(), Json::object({{"peer_lost","hold_gates"}})), 0, 3000);
+        sv.onEvent("ready", Json::object(), "u1", 4000);
+        sv.onEvent("ready", Json::object(), "u2", 5000);
+        std::vector<SvCommand> cmds = sv.onTick(6000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        const Json_de w = sv.waitStatus(6500);
+        ASSERT_TRUE(w["wait"].get<std::string>().find("2/3") != std::string::npos);
+    }
+
+    // time_at after_start_s: releases at run start + s on the tick
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(
+            Json::parse(R"({"time_at":{"after_start_s":5}})")), 1000, 3000);
+        ASSERT_EQ(sv.holdReleaseMonoMs(), 6000);
+        std::vector<SvCommand> cmds = sv.onTick(5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        cmds = sv.onTick(6000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "released by time_at"));
+    }
+
+    // at_ms stays UNARMED while tq == 0 (CLOCK.md T5) and arms on sync
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        sv.setFleetClock(0, 4000);       // no fleet time yet
+        sv.onPackageLoaded(loadCondPackage(
+            Json::parse(R"({"time_at":{"at_ms":9000}})")));
+        int nav_id = -1;
+        for (const SvCommand& c : sv.onStart("run-1", 0))
+            if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+        sv.onNavResult(nav_id, true, "", 100);
+        std::vector<SvCommand> cmds = sv.onFcCurrent(3, 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "TIME_GATE_UNARMED g (tq=0)"));
+        ASSERT_EQ(sv.holdReleaseMonoMs(), -1);      // unarmed = no deadline
+        sv.setFleetClock(1, 4000);       // synced: fleet = mono + 4000
+        cmds = sv.onTick(4000);          // fleet 8000 < 9000
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_EQ(sv.holdReleaseMonoMs(), 5000);
+        cmds = sv.onTick(5000);          // fleet 9000 -> release
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    }
+
+    // arrive_at: T = start + 30 s; 200 m leg at 10 m/s + 3 s accel -
+    // release at T - 23 s; ARRIVE_ERR journals the actual error
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        runToCondGate(sv, loadCondPackage(
+            Json::parse(R"({"arrive_at":{"after_start_s":30}})"),
+            Json::object({{"leg_m",200},{"leg_speed",10}})), 0, 3000);
+        ASSERT_EQ(sv.holdReleaseMonoMs(), 7000);   // 30000-20000-3000
+        std::vector<SvCommand> cmds = sv.onTick(6999);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        cmds = sv.onTick(7000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "released by arrive_at"));
+        cmds = sv.onFcReached(5, 31000);           // actual - T = +1.0 s
+        ASSERT_TRUE(hasJournalContaining(cmds, "ARRIVE_ERR g +1.0 s"));
+    }
+
+    // arrive_at with no speed anywhere: time_at fallback journals once,
+    // and a late-arriving "spd" re-arms the real release time
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        sv.onPackageLoaded(loadCondPackage(
+            Json::parse(R"({"arrive_at":{"after_start_s":30}})"),
+            Json::object({{"leg_m",200}})));       // leg_speed null, spd 0
+        int nav_id = -1;
+        for (const SvCommand& c : sv.onStart("run-1", 0))
+            if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+        sv.onNavResult(nav_id, true, "", 100);
+        std::vector<SvCommand> cmds = sv.onFcCurrent(3, 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "arrive_at: no nav speed"));
+        ASSERT_EQ(sv.holdReleaseMonoMs(), 27000);  // T - accel_s
+        sv.setDefaultNavSpeed(10.0);
+        sv.onTick(4000);                           // speed arrived: re-arm
+        ASSERT_EQ(sv.holdReleaseMonoMs(), 7000);
+    }
+
+    // arrive_at already due at entry: releases on the spot + LATE
+    {
+        CSupervisorCore sv;
+        FakeGatePeers peers; sv.setGatePeers(&peers);
+        sv.onPackageLoaded(loadCondPackage(
+            Json::parse(R"({"arrive_at":{"after_start_s":5}})"),
+            Json::object({{"leg_m",200},{"leg_speed",10}})));
+        int nav_id = -1;
+        for (const SvCommand& c : sv.onStart("run-1", 0))
+            if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+        sv.onNavResult(nav_id, true, "", 100);
+        std::vector<SvCommand> cmds = sv.onFcCurrent(3, 3000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "LATE g"));
+    }
+
+    // run-start persistence: rs_age_s survives serialize/restore
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        sv.onStart("run-1", 1000);
+        const Json_de j = sv.serializeRunState(nullptr, 1700000000, 61000);
+        ASSERT_EQ(j.value("rs_age_s", -1), 60);
+        CSupervisorCore sv2;
+        sv2.onPackageLoaded(loadTestPackage());
+        sv2.onRestoreRun(j, "auto", true, true, 1, "", 61000);
+        ASSERT_EQ(sv2.runStartMs(), 1000);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -3633,6 +3904,8 @@ int main ()
     if (!test_p4f02_gate_max_age())               return 1;
     if (!test_p4f02_gate_fact_before_arrival())   return 1;
     if (!test_p4f02_evidence_persist_restore())   return 1;
+
+    if (!test_p4a10_cond_gates())                 return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

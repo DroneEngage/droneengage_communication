@@ -980,6 +980,215 @@ bool test_p4f02_fact_release ()
 }
 
 
+// ------------------------------------------------------------------ P4A-10
+
+// the fake roster/binding view a cond's {event, from, n} terms consult
+class FakeGatePeers final : public ISvGatePeers
+{
+    public:
+        std::map<std::string, std::string> bind;   // party -> role
+        std::set<std::string> lost_parties;
+        std::vector<std::string> partiesOfRole (
+            const std::string& role) const override
+        {
+            std::vector<std::string> out;
+            for (const auto& kv : bind)
+                if (kv.second == role) out.push_back(kv.first);
+            return out;
+        }
+        bool lost (const std::string& p) const override
+        { return lost_parties.count(p) != 0; }
+};
+
+
+static SvSensorStep condGateStep (const std::string& id, const Json& cond,
+                                  const double timeout_s = 60,
+                                  const std::string& on_timeout = "continue")
+{
+    SvSensorStep s;
+    s.id = id;
+    s.k = SvSensorStepKind::GATE;
+    s.cond = cond;
+    s.timeout_s = timeout_s;
+    s.on_timeout = on_timeout;
+    return s;
+}
+
+
+static SvFact factAt (const std::string& name, const std::string& src,
+                      const int64_t rx_mono)
+{
+    SvFact f;
+    f.name = name; f.src = src; f.id = src + std::to_string(rx_mono);
+    f.sticky = true; f.rx_mono_ms = rx_mono;
+    // add() keeps only the (t,id)-newer entry per (name,src): a later
+    // arrival needs a larger t or it is silently refused
+    f.t = rx_mono;
+    return f;
+}
+
+
+bool test_p4a10_cond_gates ()
+{
+    std::cout << "Testing: P4A-10 cond gates in the sensor lane..." << std::endl;
+
+    // all_of with the S8 edge floor: evidence received BEFORE the step
+    // entered does not count - the gate waits for post-entry arrivals
+    {
+        CSvEvidence ev;
+        ev.add(factAt("ev.a", "u1", 500));        // before the step arms
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(R"({"all_of":["ev.a","ev.b"]})")),
+             emitStep("e", "report", "g")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        FakeGatePeers peers; lane.bindGatePeers(&peers);
+        lane.onRunStart("run1", 0);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g waits cond"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+        // post-entry ev.a: one term left
+        ev.add(factAt("ev.a", "u1", 4000));
+        cmds = lane.onEvent("ev.a", Json::object(), "u1", 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+        // ev.b completes the barrier -> release + emit rides the {} payload
+        ev.add(factAt("ev.b", "u2", 5000));
+        cmds = lane.onEvent("ev.b", Json::object(), "u2", 5000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by cond"));
+        const SvCommand* e = firstOfKind(cmds, SvCmdKind::EMIT_EVENT);
+        ASSERT_TRUE(e != nullptr);
+        ASSERT_TRUE(e->payload.is_object() && e->payload.empty());
+    }
+
+    // any_of: either term releases
+    {
+        CSvEvidence ev;
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(R"({"any_of":["ev.a","ev.b"]})"))});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ev.add(factAt("ev.b", "u2", 5000));
+        std::vector<SvCommand> cmds = lane.onEvent("ev.b", Json::object(), "u2", 5000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by cond"));
+    }
+
+    // n:"all" roster barrier: a LOST party drops out under the default
+    // "continue" handler and the TICK re-eval releases the gate
+    {
+        CSvEvidence ev;
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(
+                R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})"))});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        FakeGatePeers peers;
+        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        lane.bindGatePeers(&peers);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ev.add(factAt("ready", "u1", 1000));   // level term: pre-entry counts
+        ev.add(factAt("ready", "u2", 4000));
+        std::vector<SvCommand> cmds = lane.onEvent("ready", Json::object(), "u2", 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);   // u3 missing
+        peers.lost_parties.insert("u3");
+        cmds = lane.onTick(5000);              // 2/2 under "continue"
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by cond"));
+    }
+
+    // hold_gates: the LOST party stays required - the barrier holds
+    {
+        CSvEvidence ev;
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(
+                R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})"))});
+        SvPackage pkg = makePkg({m});
+        pkg.handlers = Json::object({{"peer_lost", "hold_gates"}});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        FakeGatePeers peers;
+        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.lost_parties.insert("u3");
+        lane.bindGatePeers(&peers);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ev.add(factAt("ready", "u1", 4000));
+        ev.add(factAt("ready", "u2", 4000));
+        std::vector<SvCommand> cmds = lane.onTick(5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+    }
+
+    // time_at after_start_s: releases at run start + s; the slot's
+    // release deadline rides nextTimeReleaseMs()
+    {
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(R"({"time_at":{"after_start_s":5}})"))});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_EQ(lane.nextTimeReleaseMs(), 5000);
+        std::vector<SvCommand> cmds = lane.onTick(4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+        cmds = lane.onTick(5000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by time_at"));
+    }
+
+    // at_ms stays UNARMED while tq == 0 (journal once per step entry)
+    // and arms once the fleet clock syncs
+    {
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(R"({"time_at":{"at_ms":9000}})"))});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.setFleetClock(0, 4000);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g TIME_GATE_UNARMED (tq=0)"));
+        ASSERT_EQ(lane.nextTimeReleaseMs(), -1);
+        lane.setFleetClock(1, 4000);             // synced: fleet = mono + 4000
+        cmds = lane.onTick(4000);                // fleet 8000 < 9000
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+        cmds = lane.onTick(5000);                // fleet 9000 -> release
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by time_at"));
+    }
+
+    // arrive_at is nav-only: a stray one waits and the step's own
+    // timeout decides
+    {
+        SvMission m = sensorMission("m", 1,
+            {condGateStep("g", Json::parse(R"({"arrive_at":{"after_start_s":5}})"),
+                          10),
+             emitStep("e", "report")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "arrive_at invalid in a sensor mission"));
+        cmds = lane.onTick(3000 + 10001);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g timed out -> continue"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 1);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -1004,6 +1213,7 @@ int main ()
     if (!test_double_free_in_one_event()) return 1;
     if (!test_already_active_edge())    return 1;
     if (!test_p4f02_fact_release())     return 1;
+    if (!test_p4a10_cond_gates())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

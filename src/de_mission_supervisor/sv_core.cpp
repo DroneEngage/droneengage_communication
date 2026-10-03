@@ -120,6 +120,12 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_handlers_fired.clear();
     m_batt_low_since_ms = -1;
     m_evidence.clear();                   // P4F-02: facts die with the run
+    // P4A-10
+    m_run_start_ms = -1;
+    m_hold_release_mono_ms = -1;
+    m_time_unarmed_logged = false;
+    m_arrive_fb_logged = false;
+    m_arrive_pending = false;
     // m_comm_offline_since_ms / m_fc_* survive a reload - they are the
     // physical line/vehicle state, not run state
 
@@ -174,6 +180,12 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
     m_batt_low_since_ms = -1;
+    // P4A-10
+    m_run_start_ms = -1;
+    m_hold_release_mono_ms = -1;
+    m_time_unarmed_logged = false;
+    m_arrive_fb_logged = false;
+    m_arrive_pending = false;
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
@@ -213,6 +225,9 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     }
 
     m_run_id = run_id;
+    // P4A-10: this unit's run start is the after_start_s base (local
+    // monotonic - the relative gates keep working while tq == 0)
+    m_run_start_ms = now_ms;
     m_activation_no = 0;
     m_activation_serial = 0;
     m_current_seq = -1;
@@ -256,6 +271,11 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     }
     m_event_seen.clear();               // P4A-04: fresh run, fresh log
     m_stack.clear();
+    // P4A-10
+    m_hold_release_mono_ms = -1;
+    m_time_unarmed_logged = false;
+    m_arrive_fb_logged = false;
+    m_arrive_pending = false;
 
     cmds.push_back(SvCommand::journal("run " + run_id + " started" +
                                       (first != nullptr ? " with mission " + first->id +
@@ -307,6 +327,8 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_stack.clear();
     m_hold_acted.clear();
     m_hold_since_ms = -1;
+    m_hold_release_mono_ms = -1;           // P4A-10
+    m_arrive_pending = false;              // P4A-10
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
     m_pend_valid = false;
@@ -628,12 +650,17 @@ std::vector<SvCommand> CSupervisorCore::onFcCurrent (const int seq, const int64_
         m_hold_acted.find(row->seq) == m_hold_acted.end())
     {
         m_hold_since_ms = now_ms;
+        // P4A-10: a fresh hold episode re-arms the once-per-hold journals
+        m_time_unarmed_logged = false;
+        m_arrive_fb_logged = false;
+        m_hold_release_mono_ms = -1;
         cmds.push_back(SvCommand::status());
         evaluateHolds(now_ms, cmds);
     }
     else if (!svIsHoldKind(row != nullptr ? row->kind : ""))
     {
         m_hold_since_ms = -1;
+        m_hold_release_mono_ms = -1;
     }
 
     // "start"-anchored emit/action rows fire when the FC starts the leg
@@ -688,7 +715,26 @@ std::vector<SvCommand> CSupervisorCore::onFcReached (const int seq, const int64_
     m_last_reached_seq = seq;
 
     if (m_engine == SvEngineState::RUNNING)
+    {
+        // P4A-10: an arrive_at release armed an arrival-error report on
+        // the next positioned item - MISSION_ITEM_REACHED closes it
+        if (m_arrive_pending && seq == m_arrive_seq)
+        {
+            m_arrive_pending = false;
+            const int64_t actual = m_arrive_fleet
+                                 ? now_ms + m_fleet_offset_ms : now_ms;
+            const int64_t err_ms = actual - m_arrive_target_ms;
+            // tenths of a second with an explicit sign (e.g. -1.5 s)
+            const int64_t ds = (err_ms >= 0 ? err_ms + 50 : err_ms - 50) / 100;
+            const int64_t ads = (ds < 0) ? -ds : ds;
+            cmds.push_back(SvCommand::journal(
+                "ARRIVE_ERR " + m_arrive_step + " " +
+                (ds < 0 ? "-" : "+") +
+                std::to_string(ads / 10) + "." +
+                std::to_string(ads % 10) + " s"));
+        }
         dispatchAnchored(seq, "reached", cmds);
+    }
     return finish(std::move(cmds));
 }
 
@@ -761,6 +807,8 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_activation_deadline_ms = -1;
     m_hold_acted.clear();
     m_hold_since_ms = -1;
+    m_hold_release_mono_ms = -1;           // P4A-10
+    m_arrive_pending = false;              // P4A-10
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
     m_pend_valid = false;
@@ -1432,6 +1480,11 @@ std::vector<SvCommand> CSupervisorCore::onTick (const int64_t now_ms)
         c.nav_id = m_guided_nav_id;
         cmds.push_back(c);
     }
+
+    // P4A-10: level-based conditions (time gates, roster counts, peer
+    // loss) change without an event - the hold re-evaluates every tick;
+    // the IO layer shortens the tick to 20 ms inside the last 1.5 s
+    evaluateHolds(now_ms, cmds);
     return finish(std::move(cmds));
 }
 
@@ -2061,29 +2114,88 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
     if (row->mission != m_active_mission) return;
     if (m_hold_acted.find(row->seq) != m_hold_acted.end()) return;
 
-    const std::string ev = (row->kind == "gate.hold")
-                         ? row->extraString("event")
-                         : row->extraString("if_event");
-    // P4F-01/02: max_age_s bounds how old the fact may be; absent (-1)
-    // keeps the Phase-2 latch. The compiler emits it for sticky events
-    // only - a hand-edited package degrades to the plain latch.
-    const int64_t max_age_s = row->extraInt("max_age_s", -1);
-    const bool released = (max_age_s > 0)
-                        ? m_evidence.isLatched(ev, max_age_s, now_ms)
-                        : isLatched(ev);
-    if (!released && max_age_s > 0 && m_evidence.hasFact(ev))
+    bool released = false;
+    std::string released_by;
+
+    // P4A-10: a gate.hold carrying "cond" evaluates the condition
+    // object (event barriers, per-role counts, time gates); every other
+    // row keeps the Phase-2 event latch byte-identically.
+    const bool has_cond = (row->kind == "gate.hold") &&
+                          row->hasExtra("cond") &&
+                          row->extra["cond"].is_object() &&
+                          !row->extra["cond"].empty();
+    if (has_cond)
     {
-        // a fact exists but is too old - the gate stays blocked and the
-        // journal records the freshness that failed
-        const int64_t age_ms = m_evidence.freshestAgeMs(ev, now_ms);
-        cmds.push_back(SvCommand::journal("FACT_STALE " + row->step + " " +
-            ev + " age=" + std::to_string(age_ms >= 0 ? age_ms / 1000 : -1)));
+        const SvCondResult r = svEvalCond(row->extra["cond"],
+                                          condCtx(now_ms),
+                                          row->extraNumber("leg_m", -1.0),
+                                          row->extraNumber("leg_speed", -1.0));
+        m_hold_release_mono_ms = r.release_mono_ms;
+        if (r.unarmed && !m_time_unarmed_logged)
+        {
+            // CLOCK.md T5: an at_ms gate never releases while tq == 0;
+            // it arms later, mid-hold, once the fleet clock syncs
+            m_time_unarmed_logged = true;
+            cmds.push_back(SvCommand::journal("TIME_GATE_UNARMED " +
+                                              row->step + " (tq=0)"));
+        }
+        if (r.arrive_fallback && !m_arrive_fb_logged)
+        {
+            // no leg_speed and no vehicle speed: release at T - accel_s
+            m_arrive_fb_logged = true;
+            cmds.push_back(SvCommand::journal(
+                "gate " + row->step + " arrive_at: no nav speed - " +
+                "time_at semantics"));
+        }
+        released = r.released;
+        released_by = r.arrive ? "arrive_at"
+                    : (r.time_gate ? "time_at" : "cond");
+        if (released && r.arrive)
+        {
+            // LATE: the release was already due when the vehicle
+            // arrived at the hold (the first eval of this episode)
+            if (r.late_ms > 0 && m_hold_since_ms == now_ms)
+                cmds.push_back(SvCommand::journal(
+                    "LATE " + row->step + " by " +
+                    std::to_string(r.late_ms / 1000) + " s"));
+            // the actual arrival error journals on the release
+            // target's MISSION_ITEM_REACHED (onFcReached)
+            m_arrive_pending   = true;
+            m_arrive_step      = row->step;
+            m_arrive_seq       = (int) row->extraInt("release", -1);
+            m_arrive_target_ms = r.arrive_target_ms;
+            m_arrive_fleet     = r.arrive_fleet;
+        }
+    }
+    else
+    {
+        m_hold_release_mono_ms = -1;
+        const std::string ev = (row->kind == "gate.hold")
+                             ? row->extraString("event")
+                             : row->extraString("if_event");
+        // P4F-01/02: max_age_s bounds how old the fact may be; absent (-1)
+        // keeps the Phase-2 latch. The compiler emits it for sticky events
+        // only - a hand-edited package degrades to the plain latch.
+        const int64_t max_age_s = row->extraInt("max_age_s", -1);
+        released = (max_age_s > 0)
+                 ? m_evidence.isLatched(ev, max_age_s, now_ms)
+                 : isLatched(ev);
+        released_by = ev;
+        if (!released && max_age_s > 0 && m_evidence.hasFact(ev))
+        {
+            // a fact exists but is too old - the gate stays blocked and the
+            // journal records the freshness that failed
+            const int64_t age_ms = m_evidence.freshestAgeMs(ev, now_ms);
+            cmds.push_back(SvCommand::journal("FACT_STALE " + row->step + " " +
+                ev + " age=" + std::to_string(age_ms >= 0 ? age_ms / 1000 : -1)));
+        }
     }
     const SvHoldDecision d = svDecideHold(*row, m_current_seq, released);
     if (d.kind == SvHoldDecision::Kind::NONE) return;
 
     m_hold_acted.insert(row->seq);
     m_hold_since_ms = -1;            // no longer "waiting" for the event
+    m_hold_release_mono_ms = -1;
 
     if (d.kind == SvHoldDecision::Kind::RELEASE)
     {
@@ -2100,14 +2212,14 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
         m_release_retried = false;
         cmds.push_back(go);
         cmds.push_back(SvCommand::journal("gate " + row->step +
-                                          " released by " + ev));
+                                          " released by " + released_by));
         cmds.push_back(SvCommand::status());
         return;
     }
 
     // BRANCH: replaces the active mission (no preemption stack push)
     cmds.push_back(SvCommand::journal("branch " + row->step + " -> mission " +
-                                      d.mission + " (" + ev + ")"));
+                                      d.mission + " (" + released_by + ")"));
     activateMissionById(d.mission, "branch", now_ms, cmds);
 }
 
@@ -2121,6 +2233,7 @@ void CSupervisorCore::onHoldDeparted (const SvRow& row, const int new_seq,
     if (m_hold_acted.find(row.seq) != m_hold_acted.end()) return;
 
     m_hold_since_ms = -1;
+    m_hold_release_mono_ms = -1;    // P4A-10
     const std::string on_timeout = row.extraString("on_timeout");
     const SvRow* arrived = m_pkg.rowBySeq(new_seq);
 
@@ -2221,6 +2334,8 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     m_fired_rows.clear();
     m_hold_acted.clear();
     m_hold_since_ms = -1;
+    m_hold_release_mono_ms = -1;    // P4A-10
+    m_arrive_pending = false;       // P4A-10
     m_last_reached_seq = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
@@ -2299,6 +2414,30 @@ bool CSupervisorCore::isLatched (const std::string& name) const
 }
 
 
+SvCondCtx CSupervisorCore::condCtx (const int64_t now_ms) const
+{
+    SvCondCtx ctx;
+    ctx.evidence = &m_evidence;
+    ctx.peers = m_gate_peers;
+    ctx.tq = m_fleet_tq;
+    ctx.now_mono_ms = now_ms;
+    ctx.now_fleet_ms = now_ms + m_fleet_offset_ms;
+    ctx.run_start_mono_ms = m_run_start_ms;
+    // handlers.peer_lost: "hold_gates" keeps LOST peers required at
+    // n:"all" barriers; anything else drops them (P4A-10 table)
+    ctx.peer_lost = (m_pkg.handlers.is_object() &&
+                     m_pkg.handlers.contains("peer_lost") &&
+                     m_pkg.handlers["peer_lost"].is_string())
+                  ? m_pkg.handlers["peer_lost"].get<std::string>()
+                  : "continue";
+    ctx.default_speed_mps = m_default_speed_mps;
+    ctx.accel_s = m_accel_s;
+    ctx.self_party = (m_gate_peers != nullptr) ? m_gate_peers->selfParty()
+                                             : "";
+    return ctx;
+}
+
+
 bool CSupervisorCore::isLatched (const std::string& name,
                                  const int64_t max_age_s,
                                  const int64_t now_ms) const
@@ -2318,6 +2457,17 @@ Json_de CSupervisorCore::waitStatus (const int64_t now_ms) const
     j["step"] = row->step;
     j["event"] = (row->kind == "gate.hold") ? row->extraString("event")
                                           : row->extraString("if_event");
+    // P4A-10: a cond gate shows the missing part instead of the event
+    // name (e.g. "staging.ready from searcher: 2/3 (missing fleet3)")
+    if (row->kind == "gate.hold" && row->hasExtra("cond") &&
+        row->extra["cond"].is_object() && !row->extra["cond"].empty())
+    {
+        const SvCondResult r = svEvalCond(row->extra["cond"],
+                                          condCtx(now_ms),
+                                          row->extraNumber("leg_m", -1.0),
+                                          row->extraNumber("leg_speed", -1.0));
+        j["wait"] = r.wait;
+    }
     j["since"] = (now_ms - m_hold_since_ms) / 1000;
     return j;
 }
@@ -2461,6 +2611,16 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
     {
         m_run_id = saved.value("run", "");
         m_latched = svJsonStrSet(saved, "latched");
+        // P4A-10: rebuild the run start on this boot's mono clock so
+        // after_start_s gates stay sane - the downtime counts as elapsed
+        m_run_start_ms = (saved.contains("rs_age_s") &&
+                          saved["rs_age_s"].is_number())
+                       ? now_ms - saved["rs_age_s"].get<int64_t>() * 1000
+                       : -1;
+        m_hold_release_mono_ms = -1;
+        m_time_unarmed_logged = false;
+        m_arrive_fb_logged = false;
+        m_arrive_pending = false;
         // P4F-02: sticky facts restore from the evidence block. A block
         // whose boot id matches ours is a same-boot re-read; anything
         // else marks the facts age_unknown. A pre-P4F file has no block:
@@ -2763,6 +2923,11 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     j["act_serial"] = m_activation_serial;
     if (!m_last_error.empty())   j["err"] = m_last_error;
     j["last_seq"] = m_current_seq;
+    // P4A-10: the run start can't ride this boot's mono clock through a
+    // reboot - the file stores elapsed seconds (the downtime counts as
+    // elapsed, so a restored gate fires late, never early)
+    if (m_run_start_ms >= 0)
+        j["rs_age_s"] = (now_mono_ms - m_run_start_ms) / 1000;
     j["t"] = unix_s;
     return j;
 }

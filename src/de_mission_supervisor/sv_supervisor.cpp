@@ -182,6 +182,32 @@ class SvCapRegistryView final : public ISvCapRegistryView
 } // namespace
 
 
+std::vector<std::string> CSvGatePeers::partiesOfRole (
+    const std::string& role) const
+{
+    std::set<std::string> out;
+    if (bind != nullptr && !bind->empty())
+    {
+        // the deploy binding: a bound-but-never-heard peer still counts
+        for (const auto& kv : *bind)
+            if (kv.second == role) out.insert(kv.first);
+    }
+    else
+    {
+        // no binding: the roster's known peers (any state) + this unit
+        if (roster != nullptr)
+            for (const std::string& p : roster->parties(role))
+                out.insert(p);
+        const std::string self_role =
+            (core != nullptr && core->hasPackage())
+            ? core->package().role : "";
+        if (!self_party.empty() && self_role == role)
+            out.insert(self_party);
+    }
+    return std::vector<std::string>(out.begin(), out.end());
+}
+
+
 // ---------------------------------------------------------------- init
 
 void CSupervisor::init ()
@@ -290,6 +316,16 @@ void CSupervisor::init ()
     // sets until they are back
     m_bus.addRecipients(&m_roster);
 
+    // P4A-10: the gate-peers view both cond evaluators share (deploy
+    // binding + roster + self) and the arrive_at accel allowance
+    m_gate_peers.bind   = &m_op_bind;
+    m_gate_peers.roster = &m_roster;
+    m_gate_peers.core   = &m_core;
+    m_core.setGatePeers(&m_gate_peers);
+    if (jsonConfig.contains("sv_accel_s") &&
+        jsonConfig["sv_accel_s"].is_number())
+        m_core.setAccelS(jsonConfig["sv_accel_s"].get<double>());
+
     // P2-08: always run paged (per-segment FC uploads on activate)
     m_force_paged = jsonConfig.contains("sv_force_paged") &&
                     jsonConfig["sv_force_paged"].is_boolean() &&
@@ -353,7 +389,18 @@ void CSupervisor::init ()
     {
         while (!m_tick_exit.load())
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // P4A-10: an armed time gate wakes the tick at ~20 ms inside
+            // its last 1.5 s so the release lands near the deadline
+            int sleep_ms = 100;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                const int64_t n = nowMs();
+                int64_t rel = m_core.holdReleaseMonoMs();
+                const int64_t srel = m_sensor_lane.nextTimeReleaseMs();
+                if (srel >= 0 && (rel < 0 || srel < rel)) rel = srel;
+                if (rel >= 0 && rel - n <= 1500) sleep_ms = 20;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
             onTick();
         }
     });
@@ -1558,6 +1605,15 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             m_nav_hello_seen = true;
             journalAppend("nav adapter hello (de_mavlink supports v2 packages)");
         }
+        // P4A-10: the vehicle's default nav speed for arrive_at legs
+        // whose leg_speed is null; null/absent = unknown (the row's
+        // accel_s fallback applies)
+        if (ms.contains("spd"))
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_core.setDefaultNavSpeed(ms["spd"].is_number()
+                                      ? ms["spd"].get<double>() : 0.0);
+        }
         resyncOnHello();   // P2-11: a waiting re-sync sends its check now
         return;
     }
@@ -1934,6 +1990,11 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             m_health_bat    = ms.value("bat", -1);
             m_health_gps_ms = ms.value("tg", (int64_t) 0);
             cmds = m_core.onHealth(ms.value("bat", -1), ms.value("gps", -1), now);
+            // P4A-10: "spd" refreshes the arrive_at default speed (a
+            // param change mid-flight lands on the next 1 Hz frame)
+            if (ms.contains("spd"))
+                m_core.setDefaultNavSpeed(ms["spd"].is_number()
+                                          ? ms["spd"].get<double>() : 0.0);
         }
         execCommands(cmds);
         return;
@@ -3456,6 +3517,13 @@ void CSupervisor::onTick ()
     std::vector<std::tuple<std::string, std::string, Json_de>> invoke_resends;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // P4A-10: fresh cond inputs - the fleet clock snapshot both
+        // lanes evaluate time_at/at_ms against, and our party id for
+        // the peers view's no-binding fallback
+        m_gate_peers.self_party = de::CAndruavUnitMe::getInstance()
+                                    .getUnitInfo().party_id;
+        m_core.setFleetClock(m_clock.tq(now), m_clock.offset());
+        m_sensor_lane.setFleetClock(m_clock.tq(now), m_clock.offset());
         cmds = m_core.onTick(now);
         // SU-02: the sensor lane ticks with the engine - step deadlines,
         // repeat pacing, suspended-slot rechecks. Runs in PAUSED too:
@@ -4851,6 +4919,7 @@ void CSupervisor::bindSensorLane ()
     m_sensor_lane = CSensorLane();
     m_sensor_lane.bindPackage(&m_core.package());
     m_sensor_lane.bindEvidence(&m_core.evidence());
+    m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
     m_pkg_needs_fcb = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;
@@ -4863,6 +4932,7 @@ void CSupervisor::resetSensorLane ()
     // mission pointers index into it - drop everything, unbound
     m_sensor_lane = CSensorLane();
     m_sensor_lane.bindEvidence(&m_core.evidence());
+    m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
     m_sensor_stopped = true;
     m_sensor_restored = false;
     m_pkg_needs_fcb = true;
@@ -4905,6 +4975,9 @@ void CSupervisor::restoreSensorLane (const Json_de& saved)
         const std::string run_id = saved.value("run", "");
         // SU-02: slots come back RUNNING at their cursor; a pending do
         // re-dispatches with its saved action id (the module dedupes)
+        // P4A-10: the lane's after_start_s base is the core's restored
+        // run start (the downtime counted as elapsed there)
+        m_sensor_lane.setRunStartMs(m_core.runStartMs());
         sc = m_sensor_lane.onRestore(run_id, sensor, nowMs());
         if (!sc.empty())
         {

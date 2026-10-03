@@ -176,6 +176,24 @@ std::vector<std::string> CEvRoster::alive (const std::string& role) const
 }
 
 
+std::vector<std::string> CEvRoster::parties (const std::string& role) const
+{
+    std::vector<std::string> out;
+    for (const auto& kv : m_peers)
+    {
+        // the live states need the run; a LOST peer counts whatever run
+        // it last reported (same rule as count(LOST))
+        if (kv.second.state != EvPeerState::LOST && !inRun(kv.second))
+            continue;
+        if (!role.empty() &&
+            kv.second.entry.value("role", std::string()) != role)
+            continue;
+        out.push_back(kv.first);
+    }
+    return out;
+}
+
+
 size_t CEvRoster::count (const std::string& role,
                          const EvPeerState st) const
 {

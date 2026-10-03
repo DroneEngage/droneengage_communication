@@ -48,7 +48,7 @@ int CSensorLane::nextUnseen (const std::vector<uint64_t>& seen, Pred pred) const
 
 int CSensorLane::pushSlot (SvSensorSlot s)
 {
-    s.uid = ++m_slot_uid_seq;
+    s.uid = ++m_slot_uid_serial;
     m_slots.push_back(s);
     return (int) m_slots.size() - 1;
 }
@@ -56,12 +56,13 @@ int CSensorLane::pushSlot (SvSensorSlot s)
 
 void CSensorLane::bindPackage (const SvPackage* pkg)
 {
-    m_pkg = pkg;
+    m_package = pkg;
     if (pkg == nullptr)
     {
         m_slots.clear();
         m_run_id.clear();
         m_activation_serial = 0;
+        m_operation_ended = false;
     }
 }
 
@@ -77,10 +78,11 @@ std::vector<SvCommand> CSensorLane::onRunStart (const std::string& run_id,
     m_activation_serial = 0;
     m_emit_counter = 0;
     m_slots.clear();
+    m_operation_ended = false;                 // P4A-11: a fresh run is not ended
 
-    if (m_pkg == nullptr) return cmds;
+    if (m_package == nullptr) return cmds;
 
-    for (const auto& kv : m_pkg->missions)
+    for (const auto& kv : m_package->missions)
     {
         const SvMission& m = kv.second;
         if (!m.is_sensor || m.trigger.type != SvTriggerType::OP_START)
@@ -125,13 +127,38 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
                                              const SvEventMeta& meta)
 {
     std::vector<SvCommand> cmds;
-    (void) src;
+
+    // P4A-11 (S4): the operation ended - the lane stops on every
+    // vehicle, static or hybrid: every slot runs its on_exit once and
+    // no mission activates again this run. Idempotent - a second
+    // sys.op_end (or the terminal onRunStop) finds no slots left.
+    // src "self" only: the event is a local derivation (each unit
+    // applies its own end rule); a remote/handed one is just an event.
+    if (name == "sys.op_end" && src == "self")
+    {
+        m_operation_ended = true;
+        if (m_slots.empty()) return cmds;
+        cmds.push_back(SvCommand::journal("S: op ended - " +
+                    std::to_string(m_slots.size()) +
+                    " sensor slot(s) ending"));
+        for (SvSensorSlot& s : m_slots)
+        {
+            if (!s.exit_done)
+            {
+                dispatchOnExit(s, cmds);
+                s.exit_done = true;
+            }
+        }
+        m_slots.clear();
+        cmds.push_back(SvCommand::status());
+        return cmds;
+    }
 
     // triggers first (the nav lane's order): a matching event-triggered
     // sensor mission activates on the edge; an already-running one
     // journals the ignored edge
-    if (m_pkg != nullptr)
-        for (const auto& kv : m_pkg->missions)
+    if (m_package != nullptr)
+        for (const auto& kv : m_package->missions)
         {
             const SvMission& m = kv.second;
             if (!m.is_sensor || m.trigger.type != SvTriggerType::EVENT ||
@@ -152,11 +179,11 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
             s.cursor < 0 || s.cursor >= (int) s.mission->steps.size())
             return false;
         const SvSensorStep& st = s.mission->steps[s.cursor];
-        if (st.k == SvSensorStepKind::GATE &&
+        if (st.kind == SvSensorStepKind::GATE &&
             st.cond.is_object() && !st.cond.empty())
             return true;        // P4A-10: any fact may complete the cond
-        return (st.k == SvSensorStepKind::GATE ||
-                st.k == SvSensorStepKind::BRANCH) && st.event == name;
+        return (st.kind == SvSensorStepKind::GATE ||
+                st.kind == SvSensorStepKind::BRANCH) && st.event == name;
     };
     std::vector<uint64_t> seen;
     for (int i = nextUnseen(seen, waiting); i >= 0;
@@ -172,7 +199,7 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         // P4A-10: a cond gate re-evaluates the whole condition - the
         // arriving fact may complete a barrier (or a lost peer may have
         // shrunk one). Event terms still obey the S8 floor.
-        if (st.k == SvSensorStepKind::GATE &&
+        if (st.kind == SvSensorStepKind::GATE &&
             st.cond.is_object() && !st.cond.empty())
         {
             if (evalCondGate(i, st, now_ms, cmds))
@@ -196,7 +223,7 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         }
         const SvMission* mm = s.mission;
         s.released[st.id] = payload;
-        if (st.k == SvSensorStepKind::GATE)
+        if (st.kind == SvSensorStepKind::GATE)
         {
             cmds.push_back(SvCommand::journal("S: " + mm->id +
                     " gate " + st.id + " released by " + name));
@@ -225,6 +252,14 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
                                                 const SvEventMeta& meta)
 {
     std::vector<SvCommand> cmds;
+
+    // P4A-11: after sys.op_end the lane is done for this run
+    if (m_operation_ended)
+    {
+        cmds.push_back(SvCommand::journal("S: activate '" + mission.id +
+                "' refused - op ended"));
+        return cmds;
+    }
 
     if (!mission.is_sensor)
     {
@@ -393,7 +428,7 @@ std::vector<SvCommand> CSensorLane::onTick (const int64_t now_ms)
             s.cursor < 0 || s.cursor >= (int) s.mission->steps.size())
             return false;
         const SvSensorStep& st = s.mission->steps[s.cursor];
-        return st.k == SvSensorStepKind::GATE &&
+        return st.kind == SvSensorStepKind::GATE &&
                st.cond.is_object() && !st.cond.empty() &&
                !st.cond.contains("arrive_at");
     };
@@ -423,7 +458,7 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
     m_run_id = run_id;
     m_slots.clear();
 
-    if (!saved_sensor.is_object() || m_pkg == nullptr) return cmds;
+    if (!saved_sensor.is_object() || m_package == nullptr) return cmds;
 
     // both serials must stay unique across a reboot: receivers drop a
     // duplicated emit by (sender|event|nonce), and a re-used activation
@@ -441,98 +476,100 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
 
     int restored = 0;
     if (saved_sensor.contains("slots") && saved_sensor["slots"].is_array())
-    for (const Json_de& sj : saved_sensor["slots"])
     {
-        if (!sj.is_object()) continue;
-        const std::string mid = sj.value("mission", "");
-        const auto it = m_pkg->missions.find(mid);
-        if (it == m_pkg->missions.end() || !it->second.is_sensor)
+        for (const Json_de& sj : saved_sensor["slots"])
         {
-            cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
-                    "' skipped - not a sensor mission in this package"));
-            continue;
-        }
-        const SvMission* m = &it->second;
-
-        SvSensorSlot s;
-        s.mission = m;
-        s.activation_no = sj.value("activation_no", 0);
-        s.cursor = sj.value("cursor", 0);
-        if (s.cursor < 0 || s.cursor >= (int) m->steps.size())
-            s.cursor = (int) m->steps.size();   // past the end -> pass ends
-        if (sj.contains("trigger_payload") && sj["trigger_payload"].is_object())
-            s.trigger_payload = sj["trigger_payload"];
-        if (sj.contains("released_payloads") &&
-            sj["released_payloads"].is_object())
-            for (auto& kv : sj["released_payloads"].items())
-                s.released[kv.key()] = kv.value();
-        s.pending_action_id = sj.value("pending_action_id", "");
-        s.exit_done = sj.value("exit_done", false);
-        s.pass_started_ms = now_ms;
-
-        if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
-        {
-            // the pass was already over when de_comm went down - on_exit
-            // is not re-run, the slot simply does not come back
-            cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
-                    "' skipped - pass was complete"));
-            continue;
-        }
-
-        const std::string st = sj.value("state", "RUNNING");
-        if (st == "SUSPENDED" && s.cursor < (int) m->steps.size())
-        {
-            s.state = SvSensorSlotState::SUSPENDED;
-        }
-        else if (st == "WAIT_REPEAT" || s.cursor >= (int) m->steps.size())
-        {
-            s.state = SvSensorSlotState::WAIT_REPEAT;
-            const int64_t left = sj.value("repeat_left_ms",
-                                          (int64_t) SV_SENSOR_RESTORE_MIN_MS);
-            s.repeat_at_ms = now_ms +
-                    std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
-        }
-        else
-        {
-            s.state = SvSensorSlotState::RUNNING;
-            s.step_entered_ms = now_ms;
-            const int64_t left = sj.value("deadline_left_ms",
-                                          (int64_t) SV_SENSOR_RESTORE_MIN_MS);
-            s.deadline_ms = now_ms +
-                    std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
-            const int si = pushSlot(s);
-            ++restored;
-            // a pending do is re-dispatched with the SAME action id -
-            // the module dedupes a double delivery (P2-11); a cursor at
-            // an emit step walks on (emits never wait)
-            if (s.cursor < (int) m->steps.size() &&
-                m->steps[s.cursor].k == SvSensorStepKind::EMIT)
+            if (!sj.is_object()) continue;
+            const std::string mid = sj.value("mission", "");
+            const auto it = m_package->missions.find(mid);
+            if (it == m_package->missions.end() || !it->second.is_sensor)
             {
-                advanceSlot(si, now_ms, cmds);
+                cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
+                        "' skipped - not a sensor mission in this package"));
                 continue;
             }
-            if (s.cursor < (int) m->steps.size() &&
-                m->steps[s.cursor].k == SvSensorStepKind::DO)
+            const SvMission* m = &it->second;
+
+            SvSensorSlot s;
+            s.mission = m;
+            s.activation_no = sj.value("activation_no", 0);
+            s.cursor = sj.value("cursor", 0);
+            if (s.cursor < 0 || s.cursor >= (int) m->steps.size())
+                s.cursor = (int) m->steps.size();   // past the end -> pass ends
+            if (sj.contains("trigger_payload") && sj["trigger_payload"].is_object())
+                s.trigger_payload = sj["trigger_payload"];
+            if (sj.contains("released_payloads") &&
+                sj["released_payloads"].is_object())
+                for (auto& kv : sj["released_payloads"].items())
+                    s.released[kv.key()] = kv.value();
+            s.pending_action_id = sj.value("pending_action_id", "");
+            s.exit_done = sj.value("exit_done", false);
+            s.pass_started_ms = now_ms;
+
+            if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
             {
-                SvSensorSlot& rs = m_slots[si];
-                if (rs.pending_action_id.empty())
-                    rs.pending_action_id = makeActionId(rs, rs.cursor);
-                SvCommand c;
-                c.kind = SvCmdKind::DISPATCH_ACTION;
-                c.row_index = -1;
-                c.action = m->steps[rs.cursor].action;
-                c.with = m->steps[rs.cursor].with.is_object()
-                       ? m->steps[rs.cursor].with : Json_de::object();
-                c.action_id = rs.pending_action_id;
-                cmds.push_back(c);
-                cmds.push_back(SvCommand::journal("S: " + m->id +
-                        " re-dispatch " + c.action + " id=" + c.action_id +
-                        " (restored)"));
+                // the pass was already over when de_comm went down - on_exit
+                // is not re-run, the slot simply does not come back
+                cmds.push_back(SvCommand::journal("S: saved slot '" + mid +
+                        "' skipped - pass was complete"));
+                continue;
             }
-            continue;
+
+            const std::string st = sj.value("state", "RUNNING");
+            if (st == "SUSPENDED" && s.cursor < (int) m->steps.size())
+            {
+                s.state = SvSensorSlotState::SUSPENDED;
+            }
+            else if (st == "WAIT_REPEAT" || s.cursor >= (int) m->steps.size())
+            {
+                s.state = SvSensorSlotState::WAIT_REPEAT;
+                const int64_t left = sj.value("repeat_left_ms",
+                                              (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+                s.repeat_at_ms = now_ms +
+                        std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+            }
+            else
+            {
+                s.state = SvSensorSlotState::RUNNING;
+                s.step_entered_ms = now_ms;
+                const int64_t left = sj.value("deadline_left_ms",
+                                              (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+                s.deadline_ms = now_ms +
+                        std::max(left, (int64_t) SV_SENSOR_RESTORE_MIN_MS);
+                const int si = pushSlot(s);
+                ++restored;
+                // a pending do is re-dispatched with the SAME action id -
+                // the module dedupes a double delivery (P2-11); a cursor at
+                // an emit step walks on (emits never wait)
+                if (s.cursor < (int) m->steps.size() &&
+                    m->steps[s.cursor].kind == SvSensorStepKind::EMIT)
+                {
+                    advanceSlot(si, now_ms, cmds);
+                    continue;
+                }
+                if (s.cursor < (int) m->steps.size() &&
+                    m->steps[s.cursor].kind == SvSensorStepKind::DO)
+                {
+                    SvSensorSlot& rs = m_slots[si];
+                    if (rs.pending_action_id.empty())
+                        rs.pending_action_id = makeActionId(rs, rs.cursor);
+                    SvCommand c;
+                    c.kind = SvCmdKind::DISPATCH_ACTION;
+                    c.row_index = -1;
+                    c.action = m->steps[rs.cursor].action;
+                    c.with = m->steps[rs.cursor].with.is_object()
+                           ? m->steps[rs.cursor].with : Json_de::object();
+                    c.action_id = rs.pending_action_id;
+                    cmds.push_back(c);
+                    cmds.push_back(SvCommand::journal("S: " + m->id +
+                            " re-dispatch " + c.action + " id=" + c.action_id +
+                            " (restored)"));
+                }
+                continue;
+            }
+            pushSlot(s);
+            ++restored;
         }
-        pushSlot(s);
-        ++restored;
     }
 
     if (restored > 0)
@@ -570,7 +607,7 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
         const SvSensorStep& st = m->steps[s.cursor];
         s.step_entered_ms = now_ms;
 
-        switch (st.k)
+        switch (st.kind)
         {
             case SvSensorStepKind::DO:
             {
@@ -598,7 +635,7 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                 // count only evidence received at/after this entry
                 // (S8); roster terms are level-based. arrive_at is
                 // nav-only - a stray one just waits its timeout out.
-                if (st.k == SvSensorStepKind::GATE &&
+                if (st.kind == SvSensorStepKind::GATE &&
                     st.cond.is_object() && !st.cond.empty())
                 {
                     if (st.cond.contains("arrive_at"))
@@ -638,14 +675,14 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                         SvEventMeta fm;
                         if (f != nullptr)
                         {
-                            fm.src    = f->src;
-                            fm.role   = f->role;
-                            fm.t      = f->t;
+                            fm.source_party   = f->source_party;
+                            fm.role           = f->role;
+                            fm.fleet_time_ms  = f->fleet_time_ms;
                             fm.id     = f->id;
                             fm.age_ms = f->age_at_rx_ms;
                         }
                         s.released[st.id] = p;
-                        if (st.k == SvSensorStepKind::GATE)
+                        if (st.kind == SvSensorStepKind::GATE)
                         {
                             cmds.push_back(SvCommand::journal("S: " + m->id +
                                     " gate " + st.id + " released by fact " +
@@ -672,7 +709,7 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                 }
                 s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
                 cmds.push_back(SvCommand::journal("S: " + m->id +
-                        (st.k == SvSensorStepKind::GATE ? " gate " : " branch ") +
+                        (st.kind == SvSensorStepKind::GATE ? " gate " : " branch ") +
                         st.id + " waits " + st.event +
                         " (" + std::to_string((int) st.timeout_s) + " s)"));
                 return;
@@ -751,17 +788,17 @@ SvCondCtx CSensorLane::condCtx (const int64_t step_entered_ms,
     SvCondCtx ctx;
     ctx.evidence = m_evidence;
     ctx.peers = m_gate_peers;
-    ctx.tq = m_fleet_tq;
+    ctx.clock_quality =m_fleet_time_quality;
     ctx.now_mono_ms = now_ms;
     ctx.now_fleet_ms = now_ms + m_fleet_offset_ms;
     ctx.run_start_mono_ms = m_run_start_ms;
-    ctx.peer_lost = (m_pkg != nullptr && m_pkg->handlers.is_object() &&
-                     m_pkg->handlers.contains("peer_lost") &&
-                     m_pkg->handlers["peer_lost"].is_string())
-                  ? m_pkg->handlers["peer_lost"].get<std::string>()
+    ctx.peer_lost_policy = (m_package != nullptr && m_package->handlers.is_object() &&
+                     m_package->handlers.contains("peer_lost") &&
+                     m_package->handlers["peer_lost"].is_string())
+                  ? m_package->handlers["peer_lost"].get<std::string>()
                   : "continue";
     ctx.event_floor_ms = step_entered_ms;    // S8: post-entry evidence only
-    ctx.self_party = (m_gate_peers != nullptr) ? m_gate_peers->selfParty()
+    ctx.self_party_id = (m_gate_peers != nullptr) ? m_gate_peers->selfParty()
                                              : "";
     return ctx;
 }
@@ -777,7 +814,7 @@ int64_t CSensorLane::nextTimeReleaseMs () const
             s.cond_release_ms < 0)
             continue;
         const SvSensorStep& st = s.mission->steps[s.cursor];
-        if (st.k != SvSensorStepKind::GATE || !st.cond.is_object()) continue;
+        if (st.kind != SvSensorStepKind::GATE || !st.cond.is_object()) continue;
         if (out < 0 || s.cond_release_ms < out) out = s.cond_release_ms;
     }
     return out;
@@ -848,10 +885,10 @@ void CSensorLane::activateBranchTarget (const std::string& target,
                                         std::vector<SvCommand>& cmds)
 {
     if (target.empty() || target == "standby") return;
-    if (m_pkg == nullptr) return;
+    if (m_package == nullptr) return;
 
-    const auto it = m_pkg->missions.find(target);
-    if (it == m_pkg->missions.end())
+    const auto it = m_package->missions.find(target);
+    if (it == m_package->missions.end())
     {
         cmds.push_back(SvCommand::journal("S: branch target '" + target +
                 "' is not a mission in this package"));
@@ -884,7 +921,7 @@ bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
     if (m == nullptr || s.cursor >= (int) m->steps.size()) return false;
     const SvSensorStep& st = m->steps[s.cursor];
 
-    switch (st.k)
+    switch (st.kind)
     {
         case SvSensorStepKind::DO:
         {

@@ -71,24 +71,24 @@ static WmDetection parseDet (const Json& j)
 {
     WmDetection d;
     d.id  = j.value("id", "");
-    d.cls = j.value("cls", "");
-    d.t   = j.value("t", 0.0);
+    d.target_class = j.value("cls", "");
+    d.fleet_ms     = j.value("t", 0.0);
     d.lat = j["pos"][0].get<double>();
     d.lng = j["pos"][1].get<double>();
-    d.unc_m = j.value("unc_m", WM_DEFAULT_UNC_M);
-    d.conf  = j.value("conf", WM_DEFAULT_CONF);
-    d.src = j.value("src", "");
+    d.uncertainty_m = j.value("unc_m", WM_DEFAULT_UNC_M);
+    d.confidence    = j.value("conf", WM_DEFAULT_CONF);
+    d.source_party  = j.value("src", "");
     return d;
 }
 
 static WmDecision parseDec (const Json& j)
 {
     WmDecision d;
-    d.tid_ref = j.value("tid_ref", "");
-    wmStateParse(j.value("st", "candidate"), d.st);
-    d.t  = j.value("t", 0.0);
-    d.by = j.value("by", "");
-    d.q  = j.value("q", (int64_t) 0);
+    d.target_ref = j.value("tid_ref", "");
+    wmStateParse(j.value("st", "candidate"), d.state);
+    d.fleet_ms   = j.value("t", 0.0);
+    d.author_party = j.value("by", "");
+    d.author_sequence = j.value("q", (int64_t) 0);
     return d;
 }
 
@@ -102,19 +102,20 @@ static void checkTargets (const std::vector<WmTarget>& actual,
     {
         const WmTarget& a = actual[i];
         const Json& e = expected[i];
-        CHECK_EQ(a.tid, e.value("tid", ""));
-        CHECK_EQ(a.cls, e.value("cls", ""));
-        CHECK_EQ(wmStateName(a.st), e.value("st", ""));
+        CHECK_EQ(a.target_id, e.value("tid", ""));
+        CHECK_EQ(a.target_class, e.value("cls", ""));
+        CHECK_EQ(wmStateName(a.state), e.value("st", ""));
         CHECK_TRUE(nearEq(a.lat, e["pos"][0].get<double>(), 2e-7));
         CHECK_TRUE(nearEq(a.lng, e["pos"][1].get<double>(), 2e-7));
-        CHECK_TRUE(nearEq(a.unc_m, e.value("unc_m", 0.0), 1e-4));
-        CHECK_TRUE(nearEq(a.conf, e.value("conf", 0.0), 1e-4));
+        CHECK_TRUE(nearEq(a.uncertainty_m, e.value("unc_m", 0.0), 1e-4));
+        CHECK_TRUE(nearEq(a.confidence, e.value("conf", 0.0), 1e-4));
         std::vector<std::string> em, es;
         for (const auto& m : e["members"]) em.push_back(m.get<std::string>());
         for (const auto& s : e["srcs"]) es.push_back(s.get<std::string>());
         std::sort(em.begin(), em.end());
         std::sort(es.begin(), es.end());
-        std::vector<std::string> am = a.members, as = a.srcs;
+        std::vector<std::string> am = a.member_detection_ids,
+                                 as = a.member_sources;
         std::sort(am.begin(), am.end());
         std::sort(as.begin(), as.end());
         CHECK_TRUE(am == em);
@@ -160,9 +161,10 @@ static std::vector<std::vector<std::string>> bruteClusters (
     for (size_t i = 0; i < n; ++i)
         for (size_t j = i + 1; j < n; ++j)
         {
-            if (dets[i].cls != dets[j].cls) continue;
+            if (dets[i].target_class != dets[j].target_class) continue;
             const double reach = std::max(cfg.merge_min_m,
-                                          dets[i].unc_m + dets[j].unc_m);
+                                          dets[i].uncertainty_m +
+                                          dets[j].uncertainty_m);
             if (wmDistM(dets[i].lat, dets[i].lng, dets[j].lat, dets[j].lng) <= reach)
                 par[find(i)] = find(j);
         }
@@ -189,7 +191,7 @@ static int runReviewCases (const WmConfig& cfg)
         const auto t = wmCompute({mkDet("b", 2000, 31, 35),
                                   mkDet("a", 0, 31, 35.00005)}, {}, cfg);
         CHECK_EQ(t.size(), (size_t) 1);
-        if (!t.empty()) CHECK_EQ(t[0].tid, "b");
+        if (!t.empty()) CHECK_EQ(t[0].target_id, "b");
         done(before, "t=0 never steals the tid");
     }
 
@@ -203,10 +205,11 @@ static int runReviewCases (const WmConfig& cfg)
         const WmDiff d = wmDiff(prev, next);
         CHECK_TRUE(d.added.empty());
         CHECK_EQ(d.updated.size(), (size_t) 1);
-        CHECK_EQ(next[0].tid, "a");
-        CHECK_TRUE(d.prev_tids.count("a") == 1);
-        if (d.prev_tids.count("a"))
-            CHECK_TRUE(d.prev_tids.at("a") == std::vector<std::string>{"b"});
+        CHECK_EQ(next[0].target_id, "a");
+        CHECK_TRUE(d.previous_target_ids.count("a") == 1);
+        if (d.previous_target_ids.count("a"))
+            CHECK_TRUE(d.previous_target_ids.at("a") ==
+                       std::vector<std::string>{"b"});
         CHECK_TRUE(d.removed == std::vector<std::string>{"b"});
         done(before, "re-key is an update with prev");
     }
@@ -226,11 +229,13 @@ static int runReviewCases (const WmConfig& cfg)
         const WmDiff d = wmDiff(prev, next);
         CHECK_TRUE(d.added.empty());
         CHECK_EQ(d.updated.size(), (size_t) 1);
-        CHECK_TRUE(d.prev_tids.count("a") &&
-                   d.prev_tids.at("a") == std::vector<std::string>{"c"});
+        CHECK_TRUE(d.previous_target_ids.count("a") &&
+                   d.previous_target_ids.at("a") ==
+                   std::vector<std::string>{"c"});
         // the confirm on member c now holds for the merged target a
         CHECK_EQ(d.stateChanged.size(), (size_t) 1);
-        if (!next.empty()) CHECK_TRUE(next[0].st == WmState::Confirmed);
+        if (!next.empty())
+            CHECK_TRUE(next[0].state == WmState::Confirmed);
         done(before, "merge names the absorbed tid");
     }
 
@@ -257,7 +262,7 @@ static int runReviewCases (const WmConfig& cfg)
             std::vector<std::vector<std::string>> got;
             for (const auto& x : t)
             {
-                std::vector<std::string> m = x.members;
+                std::vector<std::string> m = x.member_detection_ids;
                 std::sort(m.begin(), m.end());
                 got.push_back(m);
             }
@@ -310,8 +315,8 @@ static int runReviewCases (const WmConfig& cfg)
         CHECK_EQ(m.targets().size(), (size_t) 1);
         if (!m.targets().empty())
         {
-            CHECK_TRUE(m.targets()[0].st == WmState::Dismissed);
-            CHECK_EQ(m.targets()[0].tid, "n0");
+            CHECK_TRUE(m.targets()[0].state == WmState::Dismissed);
+            CHECK_EQ(m.targets()[0].target_id, "n0");
         }
         CHECK_TRUE(!m.noteDetection(mkDet("old", 1000, 31, 35)));
         // tombstones survive the run file
@@ -333,7 +338,7 @@ static int runReviewCases (const WmConfig& cfg)
                                         "e2", "u1", 1, "person", d));
         CHECK_TRUE(wmDetectionFromEvent(Json{{"pos", {31, 35}}, {"radius_m", 400}},
                                         "e3", "u1", 1, "sdr", d));
-        CHECK_TRUE(nearEq(d.unc_m, 400, 1e-9));
+        CHECK_TRUE(nearEq(d.uncertainty_m, 400, 1e-9));
         done(before, "payload class filter");
     }
 
@@ -351,7 +356,7 @@ static int runReviewCases (const WmConfig& cfg)
         for (unsigned seed = 1; seed <= 6; ++seed)
         {
             const auto t = wmCompute(dets, shuffled(decs, seed), cfg);
-            CHECK_TRUE(!t.empty() && t[0].st == WmState::Confirmed);
+            CHECK_TRUE(!t.empty() && t[0].state == WmState::Confirmed);
         }
         done(before, "decision sequence q");
     }
@@ -380,7 +385,8 @@ static int runReviewCases (const WmConfig& cfg)
         r.recompute();
         CHECK_EQ(r.digestInput(), m.digestInput());
         CHECK_EQ(r.tombstoneCount(), (size_t) 1);
-        CHECK_TRUE(!r.targets().empty() && r.targets()[0].st == WmState::Dismissed);
+        CHECK_TRUE(!r.targets().empty() &&
+                   r.targets()[0].state == WmState::Dismissed);
         done(before, "log records replay");
     }
     return passed;
@@ -455,8 +461,9 @@ int main (int argc, char** argv)
         const auto t = wmCompute(dets, {}, cfg);
         CHECK_EQ(t.size(), (size_t) 1);
         CHECK_TRUE(nearEq(t[0].lng, 35.00005, 1e-6));
-        CHECK_TRUE(nearEq(t[0].unc_m, 10.0 / std::sqrt(2.0), 0.02));
-        CHECK_TRUE(nearEq(t[0].conf, 0.75, 1e-5));
+        CHECK_TRUE(nearEq(t[0].uncertainty_m,
+                          10.0 / std::sqrt(2.0), 0.02));
+        CHECK_TRUE(nearEq(t[0].confidence, 0.75, 1e-5));
         if (g_failures == before) ++passed;
         else std::cerr << "  ^ in case: hand-checked midpoint" << std::endl;
     }

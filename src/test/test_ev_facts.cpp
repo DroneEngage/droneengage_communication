@@ -109,10 +109,12 @@ struct BusFixture
 
     BusFixture ()
     {
-        ctx.active = true;
-        ctx.op = "op1"; ctx.op_hash = "sha256:op"; ctx.run = "run-1";
-        ctx.src = "SELF"; ctx.role = "scout"; ctx.started = true;
-        ctx.event_sticky = {"target.found"};
+        ctx.fleet_active = true;
+        ctx.operation_name = "op1"; ctx.operation_hash = "sha256:op";
+        ctx.run_id = "run-1";
+        ctx.self_party_id = "SELF"; ctx.role = "scout";
+        ctx.run_started = true;
+        ctx.sticky_events = {"target.found"};
         bus.context = [this] () { return ctx; };
         bus.now_mono = [] () { return g_now; };
         bus.deliver = [this] (const SvEvEnvelope& e)
@@ -361,7 +363,7 @@ static bool test_sync_sent0_pins_until_fx_change ()
     g_now += 4000;
     ASSERT_EQ(s.nextResponder(peers, "mine", g_now), "");
     // its coverage changed -> re-ask
-    peers[0].fx = "fa2";
+    peers[0].fact_digest = "fa2";
     ASSERT_EQ(s.nextResponder(peers, "mine", g_now), "b");
     return true;
 }
@@ -420,8 +422,8 @@ static bool test_delivery_sticky_no_ttl ()
     bool fact_sent = false, sig_sent = false;
     for (const EvSend& s : sends)
     {
-        if (s.env.id == fact.id) fact_sent = true;
-        if (s.env.id == sig.id) sig_sent = true;
+        if (s.envelope.id == fact.id) fact_sent = true;
+        if (s.envelope.id == sig.id) sig_sent = true;
     }
     ASSERT_TRUE(fact_sent);
     ASSERT_FALSE(sig_sent);
@@ -517,9 +519,9 @@ static bool test_delivery_sticky_lost_skip ()
     int fact_to_u2 = 0, sig_to_u2 = 0;
     for (const EvSend& s : sends)
     {
-        if (s.to != "u2") continue;
-        if (s.env.id == fact.id) ++fact_to_u2;
-        if (s.env.id == sig.id)  ++sig_to_u2;
+        if (s.target_party != "u2") continue;
+        if (s.envelope.id == fact.id) ++fact_to_u2;
+        if (s.envelope.id == sig.id)  ++sig_to_u2;
     }
     ASSERT_EQ(fact_to_u2, 0);            // lost parties skipped for facts
     ASSERT_EQ(sig_to_u2, 1);             // signals unchanged (P4A-05)
@@ -582,7 +584,7 @@ static bool test_bus_sticky_dedupe_fact_store ()
     g_now += 40 * 60 * 1000;
     f.bus.onWire(wireOf(e, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
-    ASSERT_EQ(f.bus.m_dup, (int64_t) 1);
+    ASSERT_EQ(f.bus.m_duplicates, (int64_t) 1);
     // the ack batch went out (1091 flushes 200 ms after the first id)
     g_now += 200;
     f.bus.onTick();
@@ -597,7 +599,7 @@ static bool test_bus_sticky_dedupe_fact_store ()
 static bool test_bus_relay_accept ()
 {
     BusFixture f;
-    f.ctx.bound = {"U1", "U2", "SELF"};
+    f.ctx.bound_parties = {"U1", "U2", "SELF"};
     // U2 relays U1's fact: rl == the stamped sd, src bound, sticky
     SvEvEnvelope e = makeFact("U1", 7, 3);
     e.rl = "U2";
@@ -626,7 +628,7 @@ static bool test_bus_relay_accept ()
 static bool test_bus_relay_spoof ()
 {
     BusFixture f;
-    f.ctx.bound = {"U1", "U2", "SELF"};
+    f.ctx.bound_parties = {"U1", "U2", "SELF"};
 
     // a relay whose author is not a bound party is dropped
     SvEvEnvelope e1 = makeFact("U9", 7, 3);
@@ -653,7 +655,7 @@ static bool test_bus_relay_spoof ()
 static bool test_bus_relay_no_seq_touch ()
 {
     BusFixture f;
-    f.ctx.bound = {"U1", "U2", "SELF"};
+    f.ctx.bound_parties = {"U1", "U2", "SELF"};
     // U1's seq 5 arrives relayed (the original stream is missing 1-4) -
     // delivered at once, never held as a gap
     SvEvEnvelope r = makeFact("U1", 5, 3);
@@ -666,7 +668,7 @@ static bool test_bus_relay_no_seq_touch ()
     d1.rl = "";
     f.bus.onWire(wireOf(d1, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 2);
-    ASSERT_EQ(f.bus.m_gap, (int64_t) 0);
+    ASSERT_EQ(f.bus.m_gaps, (int64_t) 0);
     return true;
 }
 
@@ -674,7 +676,7 @@ static bool test_bus_relay_no_seq_touch ()
 static bool test_bus_relay_self ()
 {
     BusFixture f;
-    f.ctx.bound = {"U1", "U2", "SELF"};
+    f.ctx.bound_parties = {"U1", "U2", "SELF"};
     // U1 replays its OWN fact (rl == src == the stamped sd): the
     // original seq 5 sits ahead of the live stream, yet it delivers at
     // once - a self-relay must not gate next_seq either
@@ -683,13 +685,13 @@ static bool test_bus_relay_self ()
     f.bus.onWire(wireOf(e, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
     ASSERT_TRUE(f.journalHas("BUS_RELAY", "rl", "U1"));
-    ASSERT_EQ(f.bus.m_gap, (int64_t) 0);
+    ASSERT_EQ(f.bus.m_gaps, (int64_t) 0);
     // and its seq is untouched: the author's live seq 1 still lands in
     // order with no false gap
     SvEvEnvelope d1 = makeFact("U1", 1, 1);
     f.bus.onWire(wireOf(d1, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 2);
-    ASSERT_EQ(f.bus.m_gap, (int64_t) 0);
+    ASSERT_EQ(f.bus.m_gaps, (int64_t) 0);
     return true;
 }
 

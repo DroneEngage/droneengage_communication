@@ -124,12 +124,12 @@ bool test_loader_valid ()
     std::cout << "Testing: package loader accepts a valid package..." << std::endl;
 
     SvPackage pkg = loadTestPackage();
-    ASSERT_EQ(pkg.op, "test_op");
+    ASSERT_EQ(pkg.operation_name, "test_op");
     ASSERT_EQ(pkg.role, "solo");
     ASSERT_EQ(pkg.vehicle_type, "copter");
     ASSERT_EQ(pkg.fc_items.size(), 12u);
-    ASSERT_EQ(pkg.fc_items[1].c, 16);
-    ASSERT_EQ(pkg.fc_items[1].mv[4], 30.1);
+    ASSERT_EQ(pkg.fc_items[1].command, 16);
+    ASSERT_EQ(pkg.fc_items[1].params[4], 30.1);
     ASSERT_EQ(pkg.missions.size(), 2u);
     ASSERT_EQ(pkg.rows.size(), 14u);
     ASSERT_EQ(pkg.missions.at("main").seg_start, 1);
@@ -2042,7 +2042,7 @@ static bool test_p208_adapter_desync_fault ()
 
 // regression: m_segments holds pointers into the missions map - a copied
 // package must rebuild its indexes or missionOfSeq goes dangling (this is
-// exactly what the core does with m_pkg = pkg)
+// exactly what the core does with m_package = pkg)
 static bool test_p208_package_copy_indexes ()
 {
     std::cout << "test: P2-08 package copy keeps indexes ... " << std::flush;
@@ -3373,7 +3373,7 @@ bool test_p4f02_sticky_fact_journal ()
     sv.onNavResult(nav_id, true, "", 0);
 
     SvEventMeta meta;
-    meta.src = "u2"; meta.id = "abcdef01-0000-4000-8000-000000000000";
+    meta.source_party = "u2"; meta.id = "abcdef01-0000-4000-8000-000000000000";
     meta.age_ms = 500;
     std::vector<SvCommand> cmds =
         sv.onEvent("drop.ready", Json::object({{"x", 7}}), "u2", 2000, meta);
@@ -3406,7 +3406,7 @@ bool test_p4f02_gate_max_age ()
         sv.onFcCurrent(3, 300);                       // holding at the gate
 
         SvEventMeta meta;
-        meta.src = "u2"; meta.id = "i1"; meta.age_ms = 90000;   // 90 s old
+        meta.source_party = "u2"; meta.id = "i1"; meta.age_ms = 90000;   // 90 s old
         std::vector<SvCommand> cmds =
             sv.onEvent("drop.ready", Json::object(), "u2", 400, meta);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
@@ -3414,7 +3414,7 @@ bool test_p4f02_gate_max_age ()
         ASSERT_TRUE(sv.waitStatus(400).is_object());  // still waiting
 
         // a fresh-enough fact from another source releases it
-        meta.src = "u3"; meta.id = "i2"; meta.age_ms = 5000;
+        meta.source_party = "u3"; meta.id = "i2"; meta.age_ms = 5000;
         cmds = sv.onEvent("drop.ready", Json::object(), "u3", 500, meta);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
         ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
@@ -3430,7 +3430,7 @@ bool test_p4f02_gate_max_age ()
         sv.onFcCurrent(3, 300);
 
         SvEventMeta meta;
-        meta.src = "u2"; meta.id = "i1"; meta.age_ms = 30000;   // 30 s old
+        meta.source_party = "u2"; meta.id = "i1"; meta.age_ms = 30000;   // 30 s old
         std::vector<SvCommand> cmds =
             sv.onEvent("drop.ready", Json::object(), "u2", 400, meta);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
@@ -3458,7 +3458,7 @@ bool test_p4f02_gate_fact_before_arrival ()
     sv.onFcCurrent(1, 100);
 
     SvEventMeta meta;
-    meta.src = "u2"; meta.id = "i1"; meta.age_ms = 5000;
+    meta.source_party = "u2"; meta.id = "i1"; meta.age_ms = 5000;
     std::vector<SvCommand> cmds =
         sv.onEvent("drop.ready", Json::object(), "u2", 200, meta);
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
@@ -3483,7 +3483,7 @@ bool test_p4f02_evidence_persist_restore ()
     live.onFcCurrent(1, 100);
 
     SvEventMeta meta;
-    meta.src = "u2"; meta.id = "i1"; meta.age_ms = 10000;
+    meta.source_party = "u2"; meta.id = "i1"; meta.age_ms = 10000;
     live.onEvent("drop.ready", Json::object({{"x", 1}}), "u2", 5000, meta);
     live.onEvent("ev.quiet", Json::object(), "u2", 5200, meta);   // TTL latch
 
@@ -3504,7 +3504,7 @@ bool test_p4f02_evidence_persist_restore ()
         ASSERT_TRUE(sv.evidence().isLatched("drop.ready", 60, 7000));
         // the restored fact is fresh enough - the next event evaluation
         // (any event re-runs the hold check) releases the armed gate
-        SvEventMeta n2; n2.src = "u9"; n2.id = "zz";
+        SvEventMeta n2; n2.source_party = "u9"; n2.id = "zz";
         cmds = sv.onEvent("sys.ping", Json::object(), "u9", 7100, n2);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
         ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
@@ -3524,7 +3524,7 @@ bool test_p4f02_evidence_persist_restore ()
         ASSERT_FALSE(sv.isLatched("drop.ready", 60, 7000));
         // an age_unknown fact cannot release the bounded gate - the
         // hold stays armed (FACT_STALE journaled, no goto)
-        SvEventMeta n2; n2.src = "u9"; n2.id = "zz";
+        SvEventMeta n2; n2.source_party = "u9"; n2.id = "zz";
         cmds = sv.onEvent("sys.ping", Json::object(), "u9", 7100, n2);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
         ASSERT_TRUE(hasJournalContaining(cmds, "FACT_STALE g drop.ready"));
@@ -3556,20 +3556,20 @@ bool test_p4f02_evidence_persist_restore ()
 class FakeGatePeers final : public ISvGatePeers
 {
     public:
-        std::map<std::string, std::string> bind;   // party -> role
+        std::map<std::string, std::string> party_roles; // party -> role
         std::set<std::string> lost_parties;
-        std::string self_party;
+        std::string self_party_id;
         std::vector<std::string> partiesOfRole (
             const std::string& role) const override
         {
             std::vector<std::string> out;
-            for (const auto& kv : bind)
+            for (const auto& kv : party_roles)
                 if (kv.second == role) out.push_back(kv.first);
             return out;
         }
         bool lost (const std::string& p) const override
         { return lost_parties.count(p) != 0; }
-        std::string selfParty () const override { return self_party; }
+        std::string selfParty () const override { return self_party_id; }
 };
 
 
@@ -3647,7 +3647,7 @@ bool test_p4a10_cond_gates ()
     {
         CSupervisorCore sv;
         FakeGatePeers peers;
-        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.party_roles = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
         sv.setGatePeers(&peers);
         runToCondGate(sv, loadCondPackage(Json::parse(
             R"({"all_of":[{"event":"ready","from":"searcher","n":2}]})"),
@@ -3666,7 +3666,7 @@ bool test_p4a10_cond_gates ()
     {
         CSupervisorCore sv;
         FakeGatePeers peers;
-        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.party_roles = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
         sv.setGatePeers(&peers);
         runToCondGate(sv, loadCondPackage(Json::parse(
             R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})")),
@@ -3683,8 +3683,8 @@ bool test_p4a10_cond_gates ()
     {
         CSupervisorCore sv;
         FakeGatePeers peers;
-        peers.self_party = "fleet1";
-        peers.bind = {{"fleet1","searcher"},{"u2","searcher"}};
+        peers.self_party_id = "fleet1";
+        peers.party_roles = {{"fleet1","searcher"},{"u2","searcher"}};
         sv.setGatePeers(&peers);
         runToCondGate(sv, loadCondPackage(Json::parse(
             R"({"all_of":[{"event":"ready","from":"searcher","n":"all"}]})")),
@@ -3699,7 +3699,7 @@ bool test_p4a10_cond_gates ()
     {
         CSupervisorCore sv;
         FakeGatePeers peers;
-        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.party_roles = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
         peers.lost_parties.insert("u3");
         sv.setGatePeers(&peers);
         runToCondGate(sv, loadCondPackage(Json::parse(
@@ -3821,6 +3821,593 @@ bool test_p4a10_cond_gates ()
 }
 
 
+// ------------------------------------------------------------------ P4A-11
+
+// the default phase list used by the P4A-11 tests: a start phase, then
+// two enter_on phases (the last shares its event with the op end)
+static Json fleetPhases ()
+{
+    return Json::array({
+        Json::object({{"id", "staging"}}),                    // no enter_on
+        Json::object({{"id", "localize"}, {"enter_on", "phone.signal"}}),
+        Json::object({{"id", "recovery"}, {"enter_on", "payload.dropped"}})
+    });
+}
+
+// TEST_PACKAGE as a fleet package (de.package/2.2): op_hash + fleet
+// {roles, phases, end}; `handlers` merge into the package (peer_lost)
+static SvPackage loadFleetPackage (
+    const Json& then = Json::object({{"*", "hold"}}),
+    const Json& phases = Json::array(),
+    const Json& end_on = Json::array({"payload.dropped"}),
+    const Json& handlers = Json::object())
+{
+    Json j = Json::parse(TEST_PACKAGE);
+    j["schema"] = "de.package/2.2";
+    j["op_hash"] = "sha256:op-fleet";
+    j["fleet"] = Json::object({{"roles", Json::object({{"solo", 1}})},
+                               {"phases", phases}});
+    if (!end_on.empty())
+        j["fleet"]["end"] = Json::object({{"on", end_on}, {"then", then}});
+    for (const auto& kv : handlers.items())
+        j["handlers"][kv.key()] = kv.value();
+    return svPackageFromJson(j);
+}
+
+// TEST_PACKAGE_STATIC (sensor-only) as a fleet package
+static SvPackage loadFleetStaticPackage (const Json& then)
+{
+    Json j = Json::parse(TEST_PACKAGE_STATIC);
+    j["schema"] = "de.package/2.2";
+    j["op_hash"] = "sha256:op-static";
+    j["fleet"] = Json::object({{"roles", Json::object({{"sdr_mast", 1}})},
+        {"end", Json::object({{"on", Json::array({"payload.dropped"})},
+                              {"then", then}})}});
+    return svPackageFromJson(j);
+}
+
+// TEST_PACKAGE_HYBRID (flight + sensor) as a fleet package
+static SvPackage loadFleetHybridPackage (const Json& then)
+{
+    Json j = Json::parse(TEST_PACKAGE_HYBRID);
+    j["schema"] = "de.package/2.2";
+    j["op_hash"] = "sha256:op-hybrid";
+    j["fleet"] = Json::object({{"roles", Json::object({{"patrol", 1}})},
+        {"end", Json::object({{"on", Json::array({"payload.dropped"})},
+                              {"then", then}})}});
+    return svPackageFromJson(j);
+}
+
+static bool cmdsEmitEvent (const std::vector<SvCommand>& cmds,
+                           const std::string& name)
+{
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::EMIT_EVENT && c.name == name) return true;
+    return false;
+}
+
+
+// phases: start-phase selection, enter_on transitions, backwards
+// warning, the local sys.phase_entered emit, once-per-phase entry
+static bool test_p4a11_phases ()
+{
+    std::cout << "Testing: P4A-11 operation phases..." << std::endl;
+
+    // loader: typed phases + end out of the fleet object
+    {
+        SvPackage pkg = loadFleetPackage(Json::object({{"solo", "rtl"}}),
+                                         fleetPhases());
+        ASSERT_TRUE(pkg.has_fleet);
+        ASSERT_EQ(pkg.phases.size(), 3u);
+        ASSERT_EQ(pkg.phases[0].id, "staging");
+        ASSERT_EQ(pkg.phases[0].enter_on, "");
+        ASSERT_EQ(pkg.phases[1].enter_on, "phone.signal");
+        ASSERT_EQ(pkg.op_end.ending_events.count("payload.dropped"), 1u);
+        ASSERT_EQ(pkg.op_end.role_end_actions.at("solo"), "rtl");
+
+        // copy keeps the typed fields (the core stores its own copy)
+        SvPackage copy = pkg;
+        ASSERT_EQ(copy.phases.size(), 3u);
+        ASSERT_EQ(copy.phases[2].enter_on, "payload.dropped");
+        ASSERT_EQ(copy.op_end.role_end_actions.at("solo"), "rtl");
+    }
+
+    // "end.on" accepts a single string too (P4A-02 allows both forms)
+    {
+        Json j = Json::parse(TEST_PACKAGE);
+        j["schema"] = "de.package/2.2";
+        j["op_hash"] = "sha256:x";
+        j["fleet"] = Json::object({{"end", Json::object(
+            {{"on", "ev.done"},
+             {"then", Json::object({{"*", "hold"}})}})}});
+        SvPackage pkg = svPackageFromJson(j);
+        ASSERT_EQ(pkg.op_end.ending_events.count("ev.done"), 1u);
+    }
+
+    // START: the first phase without enter_on is current at once
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_EQ(sv.phaseId(), "staging");
+        ASSERT_TRUE(hasJournalContaining(cmds, "PHASE staging"));
+        ASSERT_TRUE(cmdsEmitEvent(cmds, "sys.phase_entered"));
+        for (const SvCommand& c : cmds)
+            if (c.kind == SvCmdKind::EMIT_EVENT &&
+                c.name == "sys.phase_entered")
+                ASSERT_EQ(c.payload.value("id", ""), "staging");
+    }
+
+    // no enter_on-free phase: the run starts with no phase
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), Json::array({
+            Json::object({{"id", "p1"}, {"enter_on", "e.a"}}),
+            Json::object({{"id", "p2"}, {"enter_on", "e.b"}})})));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_EQ(sv.phaseId(), "");
+        ASSERT_FALSE(hasJournalContaining(cmds, "PHASE"));
+    }
+
+    // an event equal to a phase's enter_on enters it; a re-delivery of
+    // the same event does not re-enter (once per run)
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        ASSERT_EQ(sv.phaseId(), "staging");
+        std::vector<SvCommand> cmds =
+            sv.onEvent("phone.signal", Json::object(), "u1", 2000);
+        ASSERT_EQ(sv.phaseId(), "localize");
+        ASSERT_TRUE(hasJournalContaining(cmds, "PHASE localize"));
+        ASSERT_TRUE(cmdsEmitEvent(cmds, "sys.phase_entered"));
+        cmds = sv.onEvent("phone.signal", Json::object(), "u1", 3000);
+        ASSERT_EQ(sv.phaseId(), "localize");
+        ASSERT_FALSE(hasJournalContaining(cmds, "PHASE"));
+        ASSERT_FALSE(cmdsEmitEvent(cmds, "sys.phase_entered"));
+    }
+
+    // display order only: entering a phase that is EARLIER in the array
+    // is legal and journals a warning
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), Json::array({
+            Json::object({{"id", "staging"}}),
+            Json::object({{"id", "recovery"}, {"enter_on", "e.b"}}),
+            Json::object({{"id", "localize"}, {"enter_on", "e.a"}})})));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("e.a", Json::object(), "u1", 2000);  // forward (idx 2)
+        ASSERT_EQ(sv.phaseId(), "localize");
+        ASSERT_FALSE(hasJournalContaining(cmds, "warning"));
+        cmds = sv.onEvent("e.b", Json::object(), "u1", 3000); // backwards (idx 1)
+        ASSERT_EQ(sv.phaseId(), "recovery");
+        ASSERT_TRUE(hasJournalContaining(cmds, "PHASE recovery"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "warning"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// the operation end: then[role]/then["*"]/hold, the once rule, and the
+// post-end suppression of triggers/gates while anchored emits still fire
+static bool test_p4a11_op_end ()
+{
+    std::cout << "Testing: P4A-11 operation end..." << std::endl;
+
+    // then[role] rtl: NavMode rtl, OP_END journal, local sys.op_end emit
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(
+            Json::object({{"solo", "rtl"}}), fleetPhases()));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(go != nullptr);
+        sv.onNavResult(go->nav_id, true, "", 1100);
+
+        cmds = sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        ASSERT_TRUE(sv.opEnded());
+        ASSERT_TRUE(hasJournalContaining(cmds, "OP_END"));
+        ASSERT_TRUE(cmdsEmitEvent(cmds, "sys.op_end"));
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr);
+        ASSERT_EQ(nm->name, "rtl");
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING); // ends on disarm
+        // the end event also entered its phase (both rules on one event)
+        ASSERT_EQ(sv.phaseId(), "recovery");
+
+        // once per run: a second end.on event re-fires nothing
+        cmds = sv.onEvent("payload.dropped", Json::object(), "u1", 3000);
+        ASSERT_FALSE(hasJournalContaining(cmds, "OP_END"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    }
+
+    // then["*"] fallback: our role unlisted -> land
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(
+            Json::object({{"*", "land"}}), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr);
+        ASSERT_EQ(nm->name, "land");
+    }
+
+    // no matching then entry: hold - no FC command
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        ASSERT_TRUE(sv.opEnded());
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "hold"));
+    }
+
+    // after OP_END: a trigger is journaled suppressed and nothing
+    // activates; an operator activate is refused the same way
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("ev.alert", Json::object(), "u1", 3000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+        cmds = sv.onActivateMission("alert", 3100);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+    }
+
+    // after OP_END: a held gate is not released by its event
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        sv.onNavResult(go->nav_id, true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        sv.onFcCurrent(3, 1300);               // holding at gate drop.ready
+        sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        cmds = sv.onEvent("drop.ready", Json::object(), "u1", 3000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);   // not released
+        cmds = sv.onTick(3500);                             // nor by a tick
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    }
+
+    // after OP_END: anchored emit rows still fire (the ending mission
+    // keeps reporting)
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        sv.onNavResult(go->nav_id, true, "", 1100);
+        sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        cmds = sv.onFcReached(2, 3000);        // emit go.mark anchored at 2
+        ASSERT_TRUE(cmdsEmitEvent(cmds, "go.mark"));
+    }
+
+    // flight-only package: a disarm after OP_END completes the run
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        std::vector<SvCommand> cmds = sv.onVehicleDisarmed(3000);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// A2 completion: a static package completes on the lane drain; a hybrid
+// waits for disarm - or completes at once when already disarmed
+static bool test_p4a11_op_end_completion ()
+{
+    std::cout << "Testing: P4A-11 op-end completion (A2)..." << std::endl;
+
+    // drain without an end is a no-op
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetStaticPackage(Json::object({{"*", "hold"}})));
+        sv.onStart("run-s", 1000);
+        std::vector<SvCommand> cmds = sv.onOpEndLaneDrained(2000);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::JOURNAL), 0);
+    }
+
+    // static package: the run completes as soon as the lane drained
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetStaticPackage(Json::object({{"*", "hold"}})));
+        sv.onStart("run-s", 1000);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        ASSERT_TRUE(sv.opEnded());
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);   // hold
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING); // waits the drain
+        cmds = sv.onOpEndLaneDrained(2100);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+    }
+
+    // hybrid package: the drain leaves the run RUNNING while the
+    // vehicle is armed - the disarm completes it
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetHybridPackage(Json::object({{"patrol", "rtl"}})));
+        sv.onFcMode("auto", true, true, 500);      // armed + flying
+        std::vector<SvCommand> cmds = sv.onStart("run-h", 1000);
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(go != nullptr);
+        sv.onNavResult(go->nav_id, true, "", 1100);
+        cmds = sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        ASSERT_TRUE(sv.opEnded());
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr && nm->name == "rtl");
+        cmds = sv.onOpEndLaneDrained(2100);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);   // still armed
+        cmds = sv.onVehicleDisarmed(3000);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+    }
+
+    // hybrid already disarmed (the S12 exception kept the run up):
+    // the drain completes it at once - no second disarm needed
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetHybridPackage(Json::object({{"*", "hold"}})));
+        sv.onFcMode("loiter", false, false, 500);   // known disarmed
+        sv.onStart("run-h", 1000);                  // disarm lands pre-start
+        std::vector<SvCommand> cmds =
+            sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+        ASSERT_TRUE(sv.opEnded());
+        cmds = sv.onOpEndLaneDrained(2100);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
+        ASSERT_TRUE(hasJournalContaining(cmds, "already disarmed"));
+    }
+
+    // a disarm while the run is NOT ended still keeps a sensor package
+    // alive (the S12 exception is unchanged before the end)
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetHybridPackage(Json::object({{"*", "hold"}})));
+        sv.onStart("run-h", 1000);
+        std::vector<SvCommand> cmds = sv.onVehicleDisarmed(2000);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_TRUE(hasJournalContaining(cmds, "sensor lane continues"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// the peer_lost handler: rtl/land -> NavMode + PAUSED handler:peer_lost,
+// continue/hold_gates journal-only; once per run, only while RUNNING
+static bool test_p4a11_peer_lost ()
+{
+    std::cout << "Testing: P4A-11 peer_lost handler..." << std::endl;
+
+    // rtl: fires once on the local sys.peer_lost, pauses the run
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases(),
+            Json::array({"payload.dropped"}),
+            Json::object({{"peer_lost", "rtl"}})));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u3"}, {"role", "scout"}}), "self", 2000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler peer_lost fired"));
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr && nm->name == "rtl");
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "handler:peer_lost");
+        // a second lost peer does not re-fire (once per run; the run is
+        // also PAUSED now - either way nothing happens)
+        cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u4"}}), "self", 3000);
+        ASSERT_FALSE(hasJournalContaining(cmds, "handler peer_lost"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    }
+
+    // hold_gates / continue: journal only - no FC command, no pause;
+    // once-per-run still applies while RUNNING
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases(),
+            Json::array({"payload.dropped"}),
+            Json::object({{"peer_lost", "hold_gates"}})));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u3"}}), "self", 2000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler peer_lost fired"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "hold_gates"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u4"}}), "self", 3000);
+        ASSERT_FALSE(hasJournalContaining(cmds, "handler peer_lost fired"));
+    }
+
+    // not fired while PAUSED: the handler stays armed and fires on the
+    // next loss seen while RUNNING
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases(),
+            Json::array({"payload.dropped"}),
+            Json::object({{"peer_lost", "land"}})));
+        sv.onFcMode("auto", true, true, 500);        // armed + flying
+        sv.onStart("run-1", 1000);
+        sv.onPause();                                 // operator pause
+        std::vector<SvCommand> cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u3"}}), "self", 2000);
+        ASSERT_FALSE(hasJournalContaining(cmds, "handler peer_lost"));
+        sv.onResume(2500);
+        cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u3"}}), "self", 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler peer_lost"));
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr && nm->name == "land");
+        ASSERT_EQ(sv.pauseReason(), "handler:peer_lost");
+    }
+
+    // a package without the handler: nothing fires
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        std::vector<SvCommand> cmds = sv.onEvent("sys.peer_lost",
+            Json::object({{"party", "u3"}}), "self", 2000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler peer_lost fired"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "-> continue"));
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// fleet comm_lost: server down AND no bound peer heard for
+// sv_comm_lost_s; a peer still heard means not isolated
+static bool test_p4a11_fleet_comm_lost ()
+{
+    std::cout << "Testing: P4A-11 fleet comm_lost (server + peer silence)..." << std::endl;
+
+    // a bound peer still heard -> not comm-lost even past the threshold
+    {
+        CSupervisorCore sv;
+        sv.setCommLostS(20);
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases(),
+            Json::array({"payload.dropped"}),
+            Json::object({{"comm_lost", "rtl"}})));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id,
+                       true, "", 100);
+        sv.onFcCurrent(1, 200);                      // activation confirmed
+        sv.onCommLine(false, 500);                   // server link down
+        sv.setPeerHeardMs(10000);                    // a bound peer heard
+        cmds = sv.onTick(21000);
+        // server down 20.5 s but the last roster is 11 s old -> not isolated
+        ASSERT_FALSE(hasJournalContaining(cmds, "handler comm_lost"));
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        // the peer goes silent past the same threshold -> fires, and the
+        // journal says which condition held
+        sv.setPeerHeardMs(20000);
+        cmds = sv.onTick(41000);                     // server 40.5 s, peer 21 s
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler comm_lost"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "peer"));
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr && nm->name == "rtl");
+    }
+
+    // no bound peer ever heard: the server-down rule alone applies
+    {
+        CSupervisorCore sv;
+        sv.setCommLostS(20);
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases(),
+            Json::array({"payload.dropped"}),
+            Json::object({{"comm_lost", "land"}})));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id,
+                       true, "", 100);
+        sv.onFcCurrent(1, 200);
+        sv.onCommLine(false, 500);                   // peers: none (-1)
+        cmds = sv.onTick(21000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler comm_lost"));
+        const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(nm != nullptr && nm->name == "land");
+    }
+
+    // non-fleet package: unchanged - server down alone is comm_lost even
+    // with a peer-heard stamp (the field is ignored off a fleet package)
+    {
+        CSupervisorCore sv;
+        sv.setCommLostS(20);
+        sv.onPackageLoaded(loadP210Package(Json::object({{"comm_lost", "rtl"}})));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id,
+                       true, "", 100);
+        sv.onFcCurrent(1, 200);
+        sv.onCommLine(false, 500);
+        sv.setPeerHeardMs(20999);                    // ignored on a solo pkg
+        cmds = sv.onTick(21000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "handler comm_lost"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// phase + op-end persistence: ph / oend / phases ride the run file and
+// an ended run keeps suppressing activations after a restore
+static bool test_p4a11_persist ()
+{
+    std::cout << "Testing: P4A-11 phase/op-end persistence..." << std::endl;
+
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        sv.onEvent("phone.signal", Json::object(), "u1", 2000);
+        sv.onEvent("payload.dropped", Json::object(), "u1", 3000);
+        const Json_de j = sv.serializeRunState(nullptr, 1700000000, 60000);
+        ASSERT_EQ(j.value("ph", ""), "recovery");
+        ASSERT_TRUE(j.value("oend", false));
+        ASSERT_TRUE(j.contains("phases") && j["phases"].is_array());
+        ASSERT_EQ(j["phases"].size(), 3u);   // staging+localize+recovery
+
+        // restore: phase and end state survive; nothing re-enters and
+        // no activation is possible
+        CSupervisorCore sv2;
+        sv2.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv2.onRestoreRun(j, "auto", true, true, 1, "", 60000);
+        ASSERT_EQ(sv2.phaseId(), "recovery");
+        ASSERT_TRUE(sv2.opEnded());
+        std::vector<SvCommand> cmds =
+            sv2.onEvent("ev.alert", Json::object(), "u1", 61000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+        cmds = sv2.onEvent("phone.signal", Json::object(), "u1", 62000);
+        ASSERT_FALSE(hasJournalContaining(cmds, "PHASE"));
+        // and the restored ended run still completes on disarm
+        cmds = sv2.onVehicleDisarmed(63000);
+        ASSERT_TRUE(sv2.engineState() == SvEngineState::COMPLETED);
+    }
+
+    // a wrong-typed field aborts the restore into READY - no crash, no
+    // unexpected transition
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        Json j = sv.serializeRunState(nullptr, 1700000000, 60000);
+        j["oend"] = "yes";                      // wrong type
+        sv.onStart("run-1", 1000);              // a live run exists for the file
+        CSupervisorCore sv2;
+        sv2.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        std::vector<SvCommand> cmds =
+            sv2.onRestoreRun(j, "auto", true, true, 1, "", 60000);
+        ASSERT_TRUE(sv2.engineState() == SvEngineState::READY);
+        ASSERT_TRUE(hasJournalContaining(cmds, "restore aborted"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -3906,6 +4493,13 @@ int main ()
     if (!test_p4f02_evidence_persist_restore())   return 1;
 
     if (!test_p4a10_cond_gates())                 return 1;
+
+    if (!test_p4a11_phases())                     return 1;
+    if (!test_p4a11_op_end())                     return 1;
+    if (!test_p4a11_op_end_completion())          return 1;
+    if (!test_p4a11_peer_lost())                  return 1;
+    if (!test_p4a11_fleet_comm_lost())            return 1;
+    if (!test_p4a11_persist())                    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

@@ -42,8 +42,8 @@ static SvFact mkFact (const std::string& name, const std::string& src,
 {
     SvFact f;
     f.name = name;
-    f.src = src;
-    f.t = t;
+    f.source_party = src;
+    f.fleet_time_ms = t;
     f.id = id;
     f.sticky = true;
     f.payload_json = payload;
@@ -62,7 +62,7 @@ static void test_latest_per_source ()
     // older t -> ignored
     CSvEvidence::AddResult r = ev.add(mkFact("see.person", "u1", 50, "b1"));
     CHECK_TRUE(!r.stored);
-    CHECK_EQ(ev.fact("see.person")->t, (int64_t) 100);
+    CHECK_EQ(ev.fact("see.person")->fleet_time_ms, (int64_t) 100);
     CHECK_EQ(ev.fact("see.person")->id, "a1");
 
     // same t, smaller id -> ignored
@@ -78,7 +78,7 @@ static void test_latest_per_source ()
     // newer t -> replaces
     r = ev.add(mkFact("see.person", "u1", 200, "a2", "{\"x\":2}"));
     CHECK_TRUE(r.stored && r.updated);
-    CHECK_EQ(ev.fact("see.person")->t, (int64_t) 200);
+    CHECK_EQ(ev.fact("see.person")->fleet_time_ms, (int64_t) 200);
     CHECK_EQ(ev.stickyCount(), (size_t) 1);      // still one (name, src)
 }
 
@@ -89,12 +89,12 @@ static void test_unstamped_sorts_last ()
     CSvEvidence ev;
     ev.add(mkFact("go", "u1", 0, "zz"));           // unstamped, big id
     ev.add(mkFact("go", "u1", 5, "aa"));           // stamped -> newer
-    CHECK_EQ(ev.fact("go")->t, (int64_t) 5);
+    CHECK_EQ(ev.fact("go")->fleet_time_ms, (int64_t) 5);
 
     CSvEvidence ev2;
     ev2.add(mkFact("go", "u1", 5, "aa"));
     ev2.add(mkFact("go", "u1", 0, "zz"));          // unstamped -> older
-    CHECK_EQ(ev2.fact("go")->t, (int64_t) 5);
+    CHECK_EQ(ev2.fact("go")->fleet_time_ms, (int64_t) 5);
 
     // facts() newest first; unstamped source last
     CSvEvidence ev3;
@@ -103,9 +103,9 @@ static void test_unstamped_sorts_last ()
     ev3.add(mkFact("go", "u3", 30, "i3"));
     const std::vector<const SvFact*> all = ev3.facts("go");
     CHECK_EQ(all.size(), (size_t) 3);
-    CHECK_EQ(all[0]->t, (int64_t) 30);
-    CHECK_EQ(all[1]->t, (int64_t) 10);
-    CHECK_EQ(all[2]->t, (int64_t) 0);
+    CHECK_EQ(all[0]->fleet_time_ms, (int64_t) 30);
+    CHECK_EQ(all[1]->fleet_time_ms, (int64_t) 10);
+    CHECK_EQ(all[2]->fleet_time_ms, (int64_t) 0);
 }
 
 
@@ -132,8 +132,8 @@ static void test_permutation_stable ()
         CHECK_EQ(a.size(), b.size());
         for (size_t i = 0; i < a.size() && i < b.size(); ++i)
         {
-            CHECK_EQ(a[i]->src, b[i]->src);
-            CHECK_EQ(a[i]->t, b[i]->t);
+            CHECK_EQ(a[i]->source_party, b[i]->source_party);
+            CHECK_EQ(a[i]->fleet_time_ms, b[i]->fleet_time_ms);
             CHECK_EQ(a[i]->id, b[i]->id);
             CHECK_EQ(a[i]->payload_json, b[i]->payload_json);
         }
@@ -156,9 +156,9 @@ static void test_source_cap ()
     CHECK_EQ(ev.facts("see.car").size(), (size_t) SV_FACT_MAX_SOURCES);
     CHECK_TRUE(!r.drops.empty());
     // the oldest (s0, t=100) was dropped; the new one is there
-    CHECK_TRUE(ev.fact("see.car")->src == "s_new");
+    CHECK_TRUE(ev.fact("see.car")->source_party == "s_new");
     for (const SvFact* f : ev.facts("see.car"))
-        CHECK_TRUE(f->src != "s0");
+        CHECK_TRUE(f->source_party != "s0");
 }
 
 
@@ -328,8 +328,8 @@ static void test_persistence ()
     // same boot: rx preserved, age keeps running on the same clock
     CSvEvidence r1;
     const auto res1 = r1.restoreFacts(saved, true, 9000);
-    CHECK_EQ(res1.n, 1);
-    CHECK_EQ(res1.unknown_age, 0);
+    CHECK_EQ(res1.restored_count, 1);
+    CHECK_EQ(res1.unknown_age_count, 0);
     // age at restore = 1000 + (9000-5000) = 5000 ms
     CHECK_TRUE(r1.isLatched("see.person", 6, 9000));
     CHECK_TRUE(!r1.isLatched("see.person", 4, 9000));
@@ -341,15 +341,15 @@ static void test_persistence ()
     // 4000 ms, marked unknown, satisfies only unconstrained gates
     CSvEvidence r2;
     const auto res2 = r2.restoreFacts(saved, false, 100);
-    CHECK_EQ(res2.n, 1);
-    CHECK_EQ(res2.unknown_age, 1);
+    CHECK_EQ(res2.restored_count, 1);
+    CHECK_EQ(res2.unknown_age_count, 1);
     CHECK_TRUE(r2.isLatched("see.person"));
     CHECK_TRUE(!r2.isLatched("see.person", 3600, 100));
 
     // a missing/malformed block restores nothing
     CSvEvidence r3;
-    CHECK_EQ(r3.restoreFacts(Json_de(), false, 0).n, 0);
-    CHECK_EQ(r3.restoreFacts(Json_de::object(), false, 0).n, 0);
+    CHECK_EQ(r3.restoreFacts(Json_de(), false, 0).restored_count, 0);
+    CHECK_EQ(r3.restoreFacts(Json_de::object(), false, 0).restored_count, 0);
 }
 
 

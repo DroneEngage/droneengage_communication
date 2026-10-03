@@ -211,7 +211,7 @@ class CSupervisorCore
 
         /// latch the event for the rest of the run (D5); evaluate triggers
         /// and gates while RUNNING. `meta` carries the P4A-04 envelope
-        /// fields (role/t/tgt); src doubles for meta.src on legacy paths.
+        /// fields (role/t/tgt); src doubles for meta.source_party on legacy paths.
         std::vector<SvCommand> onEvent (const std::string& name, const Json_de& payload,
                                         const std::string& src, const int64_t now_ms,
                                         const SvEventMeta& meta = SvEventMeta());
@@ -224,6 +224,13 @@ class CSupervisorCore
 
         /// mode status edge: a disarm during a run -> COMPLETED (P2-05)
         std::vector<SvCommand> onVehicleDisarmed (const int64_t now_ms);
+
+        /// P4A-11 (A2): the sensor lane drained after sys.op_end - a
+        /// static package completes here; a hybrid completes when the
+        /// vehicle is disarmed (at once when it already is). A no-op
+        /// while the operation has not ended or the run already left
+        /// RUNNING.
+        std::vector<SvCommand> onOpEndLaneDrained (const int64_t now_ms);
 
         /// operator "activate <mission>" action (manual trigger)
         std::vector<SvCommand> onActivateMission (const std::string& mission_id, const int64_t now_ms);
@@ -304,13 +311,13 @@ class CSupervisorCore
         inline int lastReachedSeq() const         { return m_last_reached_seq; }
         inline int pendingNavId() const           { return m_pending_nav_id; }
         inline int activationNo() const           { return m_activation_no; }
-        inline bool hasPackage() const            { return m_pkg_loaded; }
-        inline const SvPackage& package() const   { return m_pkg; }
-        inline const std::set<std::string>& latched() const { return m_latched; }
+        inline bool hasPackage() const            { return m_package_loaded; }
+        inline const SvPackage& package() const   { return m_package; }
+        inline const std::set<std::string>& latched() const { return m_latched_events; }
         /// P4A-04: latched events with their envelope meta (newest last,
         /// capped) - the world-model seed persisted in the run file
-        inline const std::deque<SvEventSeen>& eventSeen() const { return m_event_seen; }
-        inline const std::vector<SvFrame>& stack() const    { return m_stack; }
+        inline const std::deque<SvEventSeen>& eventSeen() const { return m_seen_events; }
+        inline const std::vector<SvFrame>& stack() const    { return m_preemption_stack; }
         /// P2-09: a lease-guarded guided behaviour is in flight
         inline bool guidedActive() const            { return m_guided_active; }
         inline const std::string& guidedKind() const { return m_guided_kind; }
@@ -342,6 +349,15 @@ class CSupervisorCore
         // P2-10 handler thresholds (config sv_comm_lost_s / sv_battery_low_pct)
         inline void setCommLostS (const int s)     { m_cfg_comm_lost_s = s; }
         inline void setBatteryLowPct (const int p) { m_cfg_battery_low_pct = p; }
+        /// P4A-11: fleet comm_lost needs "no roster message from any
+        /// bound peer for sv_comm_lost_s" - the IO layer feeds the
+        /// roster's newest rx stamp every tick (-1 = none heard yet)
+        inline void setPeerHeardMs (const int64_t ms) { m_peer_heard_ms = ms; }
+
+        /// P4A-11: the current operation phase ("" = none entered yet)
+        inline const std::string& phaseId() const { return m_phase_id; }
+        /// P4A-11: the operation ended on a fleet.end.on event (once)
+        inline bool opEnded() const { return m_operation_ended; }
 
         bool isLatched (const std::string& name) const;
         /// P4F-01/02: age-aware latch - a sticky fact counts only when
@@ -387,7 +403,7 @@ class CSupervisorCore
         /// (CLOCK.md T3): tq + the mono->fleet offset (the offset is
         /// ignored while tq == 0)
         inline void setFleetClock (const int tq, const int64_t offset_ms)
-        { m_fleet_tq = tq; m_fleet_offset_ms = offset_ms; }
+        { m_fleet_time_quality = tq; m_fleet_offset_ms = offset_ms; }
         /// the vehicle default nav speed (6541 "spd" on hello/health) -
         /// the arrive_at leg speed when the row's leg_speed is null;
         /// <= 0 = unknown
@@ -474,6 +490,26 @@ class CSupervisorCore
         void applyHandler (const std::string& name, const std::string& detail,
                            const int64_t now_ms, std::vector<SvCommand>& cmds);
 
+        // -------- P4A-11 helpers
+
+        /// an event equal to a phase's enter_on enters that phase (once
+        /// per phase per run; a backwards display-order step journals a
+        /// warning). Runs on every latched event - also while PAUSED.
+        void evalPhases (const std::string& event,
+                         std::vector<SvCommand>& cmds);
+        /// enter phases[index]: PHASE journal + the local
+        /// sys.phase_entered emit (never while already current)
+        void enterPhase (const int index, std::vector<SvCommand>& cmds);
+        /// an event in fleet.end.on ends the operation once: OP_END
+        /// journal + the local sys.op_end emit + the role's then policy
+        void evalOpEnd (const std::string& event, const int64_t now_ms,
+                        std::vector<SvCommand>& cmds);
+        /// the resolved end policy: "rtl"/"land" -> NavMode + expected
+        /// mode; "hold" -> no FC command. Either way the preemption
+        /// stack is dropped and the activation bookkeeping released.
+        void applyOpEnd (const std::string& policy, const int64_t now_ms,
+                         std::vector<SvCommand>& cmds);
+
         /// P2-11: every public input funnels through finish() - a batch
         /// that changed run state gets one PERSIST command appended so
         /// the IO layer rewrites de_run_file (a pure error reply does
@@ -489,8 +525,8 @@ class CSupervisorCore
 
     protected:
 
-        SvPackage       m_pkg;
-        bool            m_pkg_loaded = false;
+        SvPackage       m_package;
+        bool            m_package_loaded = false;
 
         SvEngineState   m_engine = SvEngineState::NO_PACKAGE;
         SvMissionState  m_mission_state = SvMissionState::NONE;
@@ -535,12 +571,13 @@ class CSupervisorCore
         // P2-08: paged mode - activations ride upload_start (20 s budget)
         bool            m_paged_uploads = false;
 
-        std::set<std::string> m_latched;        // D5: latched for the run
+        std::set<std::string> m_latched_events; // D5: latched for the run
         // P4F-02: the fact store. Every accepted event lands here;
         // sticky facts keep payloads + per-src recency while TTL events
-        // keep only (name, src) presence - the old m_latched semantic.
-        // isLatched() is answered by the store; m_latched stays for the
-        // run-file "latched" field and the status() that reads it.
+        // keep only (name, src) presence - the old m_latched_events
+        // semantic. isLatched() is answered by the store;
+        // m_latched_events stays for the run-file "latched" field and the
+        // status() that reads it.
         CSvEvidence m_evidence;
         /// the boot id CSupervisor stamped (persisted in the run file's
         /// evidence block; "" = not yet stamped -> restores mark facts
@@ -548,18 +585,18 @@ class CSupervisorCore
         std::string m_boot_id;
         // P4A-04: latched events with their envelope meta (world-model
         // seed for P4A-10/P4B-04); capped so a run cannot grow it forever
-        std::deque<SvEventSeen> m_event_seen;
-        std::vector<SvFrame>  m_stack;          // preemption stack
+        std::deque<SvEventSeen> m_seen_events;
+        std::vector<SvFrame>  m_preemption_stack;
 
         // P2-07: one-slot pending trigger while a mission is ACTIVATING
         // (evaluated after the nav result); a second event during the wait
         // replaces it only when its candidate has higher priority.
-        bool            m_pend_valid = false;
-        bool            m_pend_manual = false;  // key is a mission id, not event
-        std::string     m_pend_key;
-        std::string     m_pend_mission;
-        int             m_pend_prio = 0;
-        int             m_pend_seg = 0;
+        bool            m_pending_valid = false;
+        bool            m_pending_manual = false; // key is a mission id, not event
+        std::string     m_pending_key;
+        std::string     m_pending_mission;
+        int             m_pending_priority = 0;
+        int             m_pending_seg_start = 0;
 
         // P2-07: trigger events latched while PAUSED are replayed FIFO on
         // resume (max SV_PAUSED_QUEUE_MAX)
@@ -606,9 +643,24 @@ class CSupervisorCore
         // P2-10: package handlers - fire once per run while RUNNING
         std::set<std::string> m_handlers_fired;
         int64_t         m_comm_offline_since_ms = -1; // -1 = line online
-        int64_t         m_batt_low_since_ms   = -1;   // -1 = ok / unknown
+        int64_t         m_battery_low_since_ms = -1;  // -1 = ok / unknown
         int             m_cfg_comm_lost_s     = 20;   // sv_comm_lost_s
         int             m_cfg_battery_low_pct = 25;   // sv_battery_low_pct
+        // P4A-11: fleet comm_lost - the newest roster rx stamp of any
+        /// bound peer (the IO layer feeds it every tick; -1 = none heard)
+        int64_t         m_peer_heard_ms       = -1;
+
+        // P4A-11: operation phase tracking - the current phase, its index
+        // in m_package.phases (the array is display order; a backwards step
+        // journals a warning) and the ids already entered this run
+        std::string            m_phase_id;
+        int                    m_phase_index = -1;
+        std::set<std::string>  m_phase_entered;
+        // P4A-11: a fleet.end.on event ended the operation - no new
+        // activations, no gate releases; anchored emits still fire so
+        // the ending mission can report; COMPLETED comes on disarm
+        // (P2-05) or, A2, on the sensor-lane drain for a static package
+        bool                   m_operation_ended = false;
 
         std::string     m_last_error;
 
@@ -617,14 +669,14 @@ class CSupervisorCore
         // after_start_s; hold_release is the pending armed release
         // deadline (the supervisor's 20 ms near-deadline timer).
         const ISvGatePeers* m_gate_peers = nullptr;
-        int             m_fleet_tq = 0;
+        int             m_fleet_time_quality = 0;
         int64_t         m_fleet_offset_ms = 0;
         int64_t         m_run_start_ms = -1;
         double          m_default_speed_mps = 0.0;
         double          m_accel_s = 3.0;    // sv_accel_s
         int64_t         m_hold_release_mono_ms = -1;
         bool            m_time_unarmed_logged = false; // TIME_GATE_UNARMED once/hold
-        bool            m_arrive_fb_logged = false;    // no-speed fallback once/hold
+        bool            m_arrive_fallback_logged = false; // no-speed fallback once/hold
         // P4A-10: an arrive_at release arms an ARRIVE_ERR journal line on
         // the release target's MISSION_ITEM_REACHED
         bool            m_arrive_pending = false;

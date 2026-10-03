@@ -93,9 +93,9 @@ struct SvTrigger
 // one ArduPilot mission item; its seq on the FC is (index + 1)
 struct SvFcItem
 {
-    int c = 0;              // MAV_CMD
-    int ft = 0;             // MAV_FRAME
-    double mv[7] = {0,0,0,0,0,0,0};
+    int command = 0;            // MAV_CMD (wire "c")
+    int frame = 0;              // MAV_FRAME (wire "ft")
+    double params[7] = {0,0,0,0,0,0,0}; // wire "mv"
 };
 
 /**
@@ -108,7 +108,7 @@ struct SvRow
 {
     int seq = -1;
     int at_seq = -1;
-    std::string on;                 // at_seq rows only: "start" | "reached"
+    std::string anchor_on;          // at_seq rows only (wire "on"): "start" | "reached"
     std::string mission;
     std::string step;
     std::string kind;
@@ -164,7 +164,7 @@ enum class SvSensorStepKind
 struct SvSensorStep
 {
     std::string id;
-    SvSensorStepKind k = SvSensorStepKind::EMIT;
+    SvSensorStepKind kind = SvSensorStepKind::EMIT;   // wire "k"
 
     std::string action;             // DO: "<ns>.<act>"
     Json_de     with;               // DO params
@@ -264,17 +264,17 @@ constexpr size_t SV_EVENT_SEEN_MAX = 128;
 /// (0 before P4A-07), tgt the world-model target link (P4A-08).
 struct SvEventMeta
 {
-    std::string src;
+    std::string source_party;   // wire "sd" (envelope src)
     std::string role;
-    int64_t     t   = 0;
-    std::string tgt;
+    int64_t     fleet_time_ms = 0;  // wire "t"
+    std::string target_id;      // wire "tgt"
     // P4F-02: envelope identity + freshness for the fact store. id is the
     // 1090 uuid ("" on legacy/local paths), age_ms the envelope "age"
     // (ms since the sender created the event, refreshed on resend).
     std::string id;
     int64_t     age_ms = 0;
     // P4F-03: the author's fact sequence (0 = not a fact / unknown)
-    int64_t     fq = 0;
+    int64_t     fact_sequence = 0;  // wire "fq"
 };
 
 /// one latched occurrence of an event - the fleet world-model seed the
@@ -282,12 +282,32 @@ struct SvEventMeta
 struct SvEventSeen
 {
     std::string name;
-    std::string src;
+    std::string source_party;
     std::string role;
-    int64_t     at_ms = 0;      // receive mono ms
-    int64_t     t     = 0;      // event fleet ms
-    std::string tgt;
+    int64_t     at_ms = 0;          // receive mono ms
+    int64_t     fleet_time_ms = 0;  // event fleet ms
+    std::string target_id;
     Json_de     payload;
+};
+
+
+// ------------------------------------------------------------------ P4A-11
+
+/// one operation phase (fleet.phases[i]): entered when an event equal to
+/// enter_on is first seen in the run; a phase without enter_on is a
+/// grouping-only / start phase. The array order is display order only.
+struct SvPhase
+{
+    std::string id;
+    std::string enter_on;   // "" = no enter event
+};
+
+/// fleet.end: any event in `on` ends the operation once; `then` maps a
+/// role ("*" = every unlisted role) to "rtl" | "land" | "hold"
+struct SvOpEnd
+{
+    std::set<std::string>            ending_events;   // fleet.end.on
+    std::map<std::string, std::string> role_end_actions; // fleet.end.then
 };
 
 
@@ -298,15 +318,19 @@ struct SvEventSeen
 struct SvPackage
 {
     std::string hash;
-    std::string op;
+    std::string operation_name;     // package "op"
     std::string role;
     std::string vehicle_type;       // "copter" | "plane" | "rover"
     // P4A-01/04: de.package/2.2 fleet fields - op_hash is the operation
     // content hash the 1090 envelope carries as "oh"; fleet holds
     // roles/phases/event_ttl verbatim
-    std::string op_hash;
+    std::string operation_hash;             // wire "op_hash"
     bool        has_fleet = false;  // schema 2.2 -> the 1090 bus is up
     Json_de     fleet;
+    // P4A-11: typed copies of fleet.phases / fleet.end (the raw JSON
+    // stays in `fleet`; the peer_lost handler stays in `handlers`)
+    std::vector<SvPhase> phases;
+    SvOpEnd     op_end;
     std::vector<std::string> required_caps;     // package "requires" list
     std::vector<SvFcItem> fc_items;
     std::map<std::string, SvMission> missions;
@@ -393,7 +417,7 @@ struct SvPackage
                 m.trigger.event == name)
                 return true;
             for (const SvSensorStep& s : m.steps)
-                if (s.k == SvSensorStepKind::EMIT && s.event == name)
+                if (s.kind == SvSensorStepKind::EMIT && s.event == name)
                     return true;
         }
         return false;

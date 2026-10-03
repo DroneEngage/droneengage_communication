@@ -34,12 +34,12 @@ bool test_prepare_parse ()
         "bind":{"U1":"scout","U2":"cam"}, "pkg":"{}", "hash":"sha256:p"})");
     const SvOpPrepare p = svOpParsePrepare(cmd);
     ASSERT_TRUE(p.ok);
-    ASSERT_EQ(p.op, "rescue");
-    ASSERT_EQ(p.oh, "sha256:op");
-    ASSERT_EQ(p.run, "r1");
-    ASSERT_EQ(p.bind.size(), 2u);
-    ASSERT_EQ(p.bind.at("U2"), "cam");
-    ASSERT_EQ(p.hash, "sha256:p");
+    ASSERT_EQ(p.operation_name, "rescue");
+    ASSERT_EQ(p.operation_hash, "sha256:op");
+    ASSERT_EQ(p.run_id, "r1");
+    ASSERT_EQ(p.party_roles.size(), 2u);
+    ASSERT_EQ(p.party_roles.at("U2"), "cam");
+    ASSERT_EQ(p.package_hash, "sha256:p");
     return true;
 }
 
@@ -59,8 +59,8 @@ bool test_prepare_parse_rejects_incomplete ()
 bool test_prepare_check ()
 {
     SvOpPrepare p;
-    p.ok = true; p.run = "r1"; p.oh = "sha256:op";
-    p.bind = {{"U1","scout"},{"U2","cam"}};
+    p.ok = true; p.run_id = "r1"; p.operation_hash = "sha256:op";
+    p.party_roles = {{"U1","scout"},{"U2","cam"}};
 
     // happy path
     ASSERT_EQ(svOpCheckPrepare(p, "U1", "scout", "sha256:op", true), "");
@@ -83,9 +83,9 @@ bool test_start_parse ()
         R"({"a":"start","run":"r1","t_start":50000,"start_in_ms":5000,
             "start":{"scout":"m2"}})"));
     ASSERT_TRUE(s.ok);
-    ASSERT_EQ(s.run, "r1");
-    ASSERT_TRUE(s.has_t_start);
-    ASSERT_EQ(s.t_start, 50000);
+    ASSERT_EQ(s.run_id, "r1");
+    ASSERT_TRUE(s.has_start_fleet_ms);
+    ASSERT_EQ(s.start_fleet_ms, 50000);
     ASSERT_EQ(s.start_in_ms, 5000);
     ASSERT_EQ(svOpStartMission(s, "scout"), "m2");
     ASSERT_EQ(svOpStartMission(s, "cam"), "");   // missing role -> package default
@@ -94,7 +94,7 @@ bool test_start_parse ()
 
 bool test_schedule_fleet_time ()
 {
-    SvOpStart s; s.ok = true; s.run = "r1"; s.has_t_start = true; s.t_start = 50000;
+    SvOpStart s; s.ok = true; s.run_id = "r1"; s.has_start_fleet_ms = true; s.start_fleet_ms = 50000;
 
     // tq 2, 5 s ahead -> wait 5 s
     SvOpStartDecision d = svOpScheduleStart(2, 45000, s);
@@ -121,8 +121,8 @@ bool test_schedule_fleet_time ()
 
 bool test_schedule_relative ()
 {
-    SvOpStart s; s.ok = true; s.run = "r1";
-    s.has_t_start = true; s.t_start = 50000; s.start_in_ms = 4000;
+    SvOpStart s; s.ok = true; s.run_id = "r1";
+    s.has_start_fleet_ms = true; s.start_fleet_ms = 50000; s.start_in_ms = 4000;
 
     // tq 0 -> relative wait, the "start relative" journal note
     SvOpStartDecision d = svOpScheduleStart(0, 0, s);
@@ -131,18 +131,18 @@ bool test_schedule_relative ()
     ASSERT_EQ(d.why, "start relative (no fleet time)");
 
     // no t_start at all -> relative even with fleet time
-    SvOpStart s2; s2.ok = true; s2.run = "r1"; s2.start_in_ms = 2000;
+    SvOpStart s2; s2.ok = true; s2.run_id = "r1"; s2.start_in_ms = 2000;
     d = svOpScheduleStart(2, 45000, s2);
     ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
     ASSERT_EQ(d.wait_ms, 2000);
 
     // start_in_ms out of range -> FAIL
-    SvOpStart s3; s3.ok = true; s3.run = "r1"; s3.start_in_ms = 99999;
+    SvOpStart s3; s3.ok = true; s3.run_id = "r1"; s3.start_in_ms = 99999;
     d = svOpScheduleStart(0, 0, s3);
     ASSERT_TRUE(d.kind == SvOpStartKind::FAIL);
 
     // nothing at all -> the 5 s default
-    SvOpStart s4; s4.ok = true; s4.run = "r1";
+    SvOpStart s4; s4.ok = true; s4.run_id = "r1";
     d = svOpScheduleStart(0, 0, s4);
     ASSERT_TRUE(d.kind == SvOpStartKind::LATER);
     ASSERT_EQ(d.wait_ms, SV_OP_START_DEFAULT_IN_MS);

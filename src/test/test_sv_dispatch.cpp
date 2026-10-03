@@ -65,7 +65,7 @@ static SvRow actionRow (const std::string& what, const Json_de& with)
     SvRow r;
     r.kind = "action";
     r.at_seq = 5;
-    r.on = "reached";
+    r.anchor_on = "reached";
     r.extra = {{"do", what}, {"with", with}};
     return r;
 }

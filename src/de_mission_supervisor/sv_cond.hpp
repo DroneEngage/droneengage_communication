@@ -80,16 +80,16 @@ struct SvCondCtx
 {
     const CSvEvidence* evidence = nullptr;
     const ISvGatePeers* peers = nullptr;   // nullptr = no fleet view
-    int     tq = 0;                        // fleet time quality (CLOCK.md T3)
+    int     clock_quality = 0;             // fleet time quality (CLOCK.md T3, wire "tq")
     int64_t now_mono_ms = 0;
-    int64_t now_fleet_ms = 0;              // meaningful only when tq >= 1
+    int64_t now_fleet_ms = 0;              // meaningful only when clock_quality >= 1
     int64_t run_start_mono_ms = -1;        // this unit's run start (-1 none)
-    std::string peer_lost = "continue";    // handlers.peer_lost, raw value
+    std::string peer_lost_policy = "continue"; // handlers.peer_lost, raw value
     double  default_speed_mps = 0.0;       // 6541 "spd" (<= 0 = unknown)
     double  accel_s = 3.0;                 // sv_accel_s
     int64_t event_floor_ms = -1;           // sensor S8: event terms need
                                            // evidence rx at/after this (-1 off)
-    std::string self_party;                // "self" facts map to this party
+    std::string self_party_id;             // "self" facts map to this party
 };
 
 
@@ -183,13 +183,13 @@ inline RosterTerm rosterTerm (const CSvEvidence& ev,
                 > max_age_s * 1000)
                 continue;
         }
-        if (bound_set.count(f->src) != 0)
-            r.satisfied.insert(f->src);
-        else if (f->src == "self" && !ctx.self_party.empty() &&
-                 bound_set.count(ctx.self_party) != 0)
+        if (bound_set.count(f->source_party) != 0)
+            r.satisfied.insert(f->source_party);
+        else if (f->source_party == "self" && !ctx.self_party_id.empty() &&
+                 bound_set.count(ctx.self_party_id) != 0)
             // a local emit counts as the unit's own bound party (own
             // emits count, src "self" - P4A-10 evidence table)
-            r.satisfied.insert(ctx.self_party);
+            r.satisfied.insert(ctx.self_party_id);
     }
 
     // required ("all"): every bound party except the ones the roster
@@ -197,7 +197,7 @@ inline RosterTerm rosterTerm (const CSvEvidence& ev,
     // least 1 required party is always kept: an empty required set
     // falls back to the full bound set so the gate cannot release on
     // zero evidence.
-    const bool keep_lost = (ctx.peer_lost == "hold_gates");
+    const bool keep_lost = (ctx.peer_lost_policy == "hold_gates");
     for (const std::string& p : bound)
         if (keep_lost || !ctx.peers->lost(p)) r.required.push_back(p);
     if (r.required.empty() && !bound.empty()) r.required = bound;
@@ -316,7 +316,7 @@ inline void evalTimeSpec (const Json_de& spec, const SvCondCtx& ctx,
     if (spec.contains("at_ms") && spec["at_ms"].is_number())
     {
         // absolute fleet time: unarmed while the unit has no fleet time
-        if (ctx.tq < 1)
+        if (ctx.clock_quality < 1)
         {
             r.unarmed = true;
             r.wait = (arrive ? "arrive_at" : "time_at") +

@@ -104,24 +104,24 @@ class CEvLearnedRecipients : public IEvRecipients
         bool has (const std::string& party, const std::string& run) const
         {
             const auto it = m_peers.find(party);
-            return it != m_peers.end() && it->second.run == run;
+            return it != m_peers.end() && it->second.run_id == run;
         }
         void clear () { m_peers.clear(); }
         void expected (const std::string& run,
                        std::set<std::string>& out) const override;
     private:
-        struct Seen { std::string oh; std::string run; };
+        struct Seen { std::string operation_hash; std::string run_id; };
         std::map<std::string, Seen> m_peers;
 };
 
 /// a single retransmission poll() hands out
 struct EvSend
 {
-    SvEvEnvelope env;           // age refreshed to the poll time
-    std::string    to;          // tg = this party
+    SvEvEnvelope envelope;      // age refreshed to the poll time
+    std::string    target_party; // tg = this party
     /// sender mono at which the event's age was 0 - the send thread
     /// restamps the age when the copy actually leaves
-    int64_t        created_mono = 0;
+    int64_t        created_mono_ms = 0;
 };
 
 /// a delivery outcome - the bus journals it
@@ -203,8 +203,8 @@ class CEvDelivery
         /// the party set currently missing for `id` (status/tests)
         std::set<std::string> pendingOf (const std::string& id) const;
         bool isPendingFor (const std::string& party) const;
-        size_t trackedCount () const { return m_by_id.size(); }
-        size_t orderCount () const   { return m_order.size(); }
+        size_t trackedCount () const { return m_tracked_events_by_id.size(); }
+        size_t orderCount () const   { return m_event_order.size(); }
 
         /// drop everything; pending events report UNDELIVERED "reset"
         void reset (const int64_t now_mono);
@@ -218,7 +218,7 @@ class CEvDelivery
 
         // 1087 "bus" status
         int64_t pendingEvents () const;      // tracked, still missing acks
-        int64_t undeliveredTotal () const { return m_undelivered; }
+        int64_t undeliveredTotal () const { return m_undelivered_count; }
         int64_t avgDeliveryMs () const;
         /// recent UNDELIVERED detail for the GCS panel (newest last)
         Json_de undeliveredJson () const;
@@ -226,28 +226,28 @@ class CEvDelivery
     private:
         struct Tracked
         {
-            SvEvEnvelope           env;
+            SvEvEnvelope           envelope;
             /// mono time at which the event's age was 0: for a fresh
             /// publish = now (age 0); restored = now - carried age
-            int64_t                created_mono = 0;
-            std::set<std::string>  pending;
+            int64_t                created_mono_ms = 0;
+            std::set<std::string>  pending_recipients;
             /// parties that acked (a late join never re-adds them)
-            std::set<std::string>  acked;
-            int64_t                next_retry = 0;
-            int                    retry_idx = 0;
+            std::set<std::string>  acked_recipients;
+            int64_t                next_retry_mono_ms = 0;
+            int                    retry_index = 0;
             /// last publish/retry send - catch-up skips a fresh copy
-            int64_t                last_send = 0;
+            int64_t                last_send_mono_ms = 0;
             /// final: TTL/reset/reboot outcome fired, no more sends
-            bool                   report_done = false;
+            bool                   report_completed = false;
             /// first DELIVERED reported (the stats count it once)
             bool                   delivered_reported = false;
             /// ever had a party to wait for (NO_RECIPIENTS otherwise)
             bool                   had_recipients = false;
             /// P4F-03: a sticky fact - no TTL expiry, survives reboot,
             /// 30 s retry tail after EV_FACT_SLOW_MS without a new ack
-            bool                   sticky = false;
+            bool                   is_sticky_fact = false;
             /// the last ack that shrank pending (drives the fact tail)
-            int64_t                last_ack_mono = 0;
+            int64_t                last_ack_mono_ms = 0;
         };
 
         int64_t retryGap (const int idx) const;
@@ -266,19 +266,20 @@ class CEvDelivery
         int64_t ageOf (const Tracked& t, const int64_t now_mono) const;
         bool expired (const Tracked& t, const int64_t now_mono) const;
 
-        std::map<std::string, Tracked> m_by_id;
-        std::deque<std::string>        m_order;   // insertion order (evict)
+        std::map<std::string, Tracked> m_tracked_events_by_id;
+        std::deque<std::string>        m_event_order; // insertion order
+                                                    // (evict)
 
         /// party -> event ids queued for catch-up, oldest first
-        std::map<std::string, std::deque<std::string>> m_catchup;
-        std::map<std::string, int64_t>                 m_catchup_last;
+        std::map<std::string, std::deque<std::string>> m_catchup_event_ids;
+        std::map<std::string, int64_t>                 m_last_catchup_mono_ms;
 
-        int64_t m_delivered   = 0;
-        int64_t m_undelivered = 0;
-        int64_t m_latency_sum = 0;
+        int64_t m_delivered_count   = 0;
+        int64_t m_undelivered_count = 0;
+        int64_t m_delivery_latency_sum_ms = 0;
 
         static constexpr size_t UNDEL_KEEP = 16;
-        std::deque<EvDeliveryReport>   m_undel_recent;
+        std::deque<EvDeliveryReport>   m_recent_undelivered_reports;
 };
 
 } // namespace bus

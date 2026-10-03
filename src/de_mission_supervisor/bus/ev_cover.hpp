@@ -64,21 +64,21 @@ class CEvCover
         /// canonical text of an arbitrary cover map (fixture vectors)
         static std::string encodeMap (const EvCoverMap& m);
         /// the raw range map (read-only)
-        const EvCoverMap& map () const { return m_ranges; }
+        const EvCoverMap& map () const { return m_coverage_ranges; }
 
-        void clear () { m_ranges.clear(); ++m_gen; }
+        void clear () { m_coverage_ranges.clear(); ++m_generation; }
         /// bumps on every add/clear (digest-cache key for callers)
-        uint64_t generation () const { return m_gen; }
+        uint64_t generation () const { return m_generation; }
         /// sha256(encode()) -> full hex; the caller slices 16 chars.
         /// Without it digest() is the encode() text (tests may inject a
         /// cheap stable hasher).
         std::function<std::string (const std::string&)> digest_fn;
 
     private:
-        EvCoverMap m_ranges;
-        uint64_t   m_gen = 0;
-        mutable uint64_t   m_digest_gen = 0;
-        mutable std::string m_digest_cache;
+        EvCoverMap m_coverage_ranges;
+        uint64_t   m_generation = 0;
+        mutable uint64_t   m_digest_generation = 0;
+        mutable std::string m_cached_digest;
 };
 
 } // namespace bus

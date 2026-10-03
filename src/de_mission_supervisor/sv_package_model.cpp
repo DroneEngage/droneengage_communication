@@ -59,8 +59,9 @@ std::string optString (const Json_de& j, const char* key, const std::string& dfl
 
 
 SvPackage::SvPackage (const SvPackage& o)
-    : hash(o.hash), op(o.op), role(o.role), vehicle_type(o.vehicle_type),
-      op_hash(o.op_hash), has_fleet(o.has_fleet), fleet(o.fleet),
+    : hash(o.hash), operation_name(o.operation_name), role(o.role), vehicle_type(o.vehicle_type),
+      operation_hash(o.operation_hash), has_fleet(o.has_fleet), fleet(o.fleet),
+      phases(o.phases), op_end(o.op_end),
       required_caps(o.required_caps), fc_items(o.fc_items),
       missions(o.missions), rows(o.rows), events(o.events),
       handlers(o.handlers)
@@ -71,8 +72,9 @@ SvPackage::SvPackage (const SvPackage& o)
 SvPackage& SvPackage::operator= (const SvPackage& o)
 {
     if (this == &o) return *this;
-    hash = o.hash; op = o.op; role = o.role; vehicle_type = o.vehicle_type;
-    op_hash = o.op_hash; has_fleet = o.has_fleet; fleet = o.fleet;
+    hash = o.hash; operation_name = o.operation_name; role = o.role; vehicle_type = o.vehicle_type;
+    operation_hash = o.operation_hash; has_fleet = o.has_fleet; fleet = o.fleet;
+    phases = o.phases; op_end = o.op_end;
     required_caps = o.required_caps; fc_items = o.fc_items;
     missions = o.missions; rows = o.rows; events = o.events;
     handlers = o.handlers;
@@ -94,7 +96,7 @@ void SvPackage::buildIndexes()
             m_row_by_seq[r.seq].push_back(i);
         else if (r.at_seq >= 1)
         {
-            if (r.on == "reached")
+            if (r.anchor_on == "reached")
                 m_anchored_reached[r.at_seq].push_back(i);
             else
                 m_anchored_start[r.at_seq].push_back(i);
@@ -177,14 +179,14 @@ static SvTrigger parseTrigger (const Json_de& j, const std::string& path)
 static SvFcItem parseFcItem (const Json_de& j, const std::string& path)
 {
     SvFcItem it;
-    it.c  = reqInt(j, path.c_str(), "c");
-    it.ft = reqInt(j, path.c_str(), "ft");
+    it.command = reqInt(j, path.c_str(), "c");
+    it.frame   = reqInt(j, path.c_str(), "ft");
     if (!j.contains("mv") || !j["mv"].is_array() || j["mv"].size() != 7)
         fail(path, "'mv' must be an array of 7 numbers");
     for (int i = 0; i < 7; ++i)
     {
         if (!j["mv"][i].is_number()) fail(path, "'mv' must be an array of 7 numbers");
-        it.mv[i] = j["mv"][i].get<double>();
+        it.params[i] = j["mv"][i].get<double>();
     }
     return it;
 }
@@ -206,8 +208,8 @@ static SvRow parseRow (const Json_de& j, const int index)
     {
         r.at_seq = reqInt(j, path.c_str(), "at_seq");
         if (r.at_seq < 1) fail(path, "'at_seq' must be >= 1");
-        r.on = reqString(j, path.c_str(), "on");
-        if (r.on != "start" && r.on != "reached")
+        r.anchor_on = reqString(j, path.c_str(), "on");
+        if (r.anchor_on != "start" && r.anchor_on != "reached")
             fail(path, "'on' must be 'start' or 'reached'");
     }
     r.mission = reqString(j, path.c_str(), "mission");
@@ -226,7 +228,7 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
 
     if (k == "do")
     {
-        s.k = SvSensorStepKind::DO;
+        s.kind = SvSensorStepKind::DO;
         s.action = reqString(j, path.c_str(), "do");
         if (s.action.find('.') == std::string::npos)
             fail(path, "'do' must be '<ns>.<act>'");
@@ -240,7 +242,7 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
     }
     else if (k == "gate")
     {
-        s.k = SvSensorStepKind::GATE;
+        s.kind = SvSensorStepKind::GATE;
         // P4A-10: a cond gate carries no "event" - either form waits
         s.event = optString(j, "event", "");
         if (j.contains("cond") && j["cond"].is_object())
@@ -258,7 +260,7 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
     }
     else if (k == "branch")
     {
-        s.k = SvSensorStepKind::BRANCH;
+        s.kind = SvSensorStepKind::BRANCH;
         s.event = reqString(j, path.c_str(), "event");
         s.timeout_s = optNumber(j, "timeout", 0);
         if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
@@ -269,7 +271,7 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
     }
     else if (k == "emit")
     {
-        s.k = SvSensorStepKind::EMIT;
+        s.kind = SvSensorStepKind::EMIT;
         s.event = reqString(j, path.c_str(), "event");
         if (j.contains("payload") && j["payload"].is_object())
             s.payload = j["payload"];
@@ -366,9 +368,9 @@ static void validateSensorMission (const SvMission& m, const SvPackage& pkg)
         const std::string sp = path + ".steps[" + std::to_string(i) + "]";
         if (!ids.insert(s.id).second)
             fail(sp, "duplicate step id '" + s.id + "'");
-        if (s.k == SvSensorStepKind::GATE || s.k == SvSensorStepKind::BRANCH)
+        if (s.kind == SvSensorStepKind::GATE || s.kind == SvSensorStepKind::BRANCH)
             ++gates;
-        if (s.k == SvSensorStepKind::BRANCH)
+        if (s.kind == SvSensorStepKind::BRANCH)
         {
             for (const std::string& t : {s.then_mission, s.else_mission})
             {
@@ -377,7 +379,7 @@ static void validateSensorMission (const SvMission& m, const SvPackage& pkg)
                     fail(sp, "branch target '" + t + "' is not a mission");
             }
         }
-        if (s.k == SvSensorStepKind::EMIT && !s.payload_from.empty() &&
+        if (s.kind == SvSensorStepKind::EMIT && !s.payload_from.empty() &&
             s.payload_from != "trigger")
         {
             // must name an earlier gate or branch step of the same mission
@@ -385,8 +387,8 @@ static void validateSensorMission (const SvMission& m, const SvPackage& pkg)
             for (int p = 0; p < i; ++p)
             {
                 if (m.steps[p].id == s.payload_from &&
-                    (m.steps[p].k == SvSensorStepKind::GATE ||
-                     m.steps[p].k == SvSensorStepKind::BRANCH))
+                    (m.steps[p].kind == SvSensorStepKind::GATE ||
+                     m.steps[p].kind == SvSensorStepKind::BRANCH))
                 {
                     ok = true;
                     break;
@@ -416,7 +418,7 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
              "'de.package/2.2', got '" + schema + "'");
 
     SvPackage pkg;
-    pkg.op   = reqString(j, "$", "op");
+    pkg.operation_name = reqString(j, "$", "op");
     pkg.role = reqString(j, "$", "role");
     if (j.contains("hash") && j["hash"].is_string())
         pkg.hash = j["hash"].get<std::string>();
@@ -427,9 +429,39 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     if (schema == "de.package/2.2")
     {
         pkg.has_fleet = true;
-        pkg.op_hash = reqString(j, "$", "op_hash");
+        pkg.operation_hash = reqString(j, "$", "op_hash");
         pkg.fleet = (j.contains("fleet") && j["fleet"].is_object())
                   ? j["fleet"] : Json_de::object();
+
+        // P4A-11: typed copies of fleet.phases / fleet.end. Malformed
+        // entries are dropped, not fatal - the compiler validates them
+        // upstream (P4A-02) and a hand-edited package degrades safely.
+        if (pkg.fleet.contains("phases") && pkg.fleet["phases"].is_array())
+            for (const Json_de& ph : pkg.fleet["phases"])
+            {
+                if (!ph.is_object()) continue;
+                SvPhase p;
+                p.id = optString(ph, "id", "");
+                if (p.id.empty()) continue;
+                p.enter_on = optString(ph, "enter_on", "");
+                pkg.phases.push_back(p);
+            }
+        if (pkg.fleet.contains("end") && pkg.fleet["end"].is_object())
+        {
+            const Json_de& e = pkg.fleet["end"];
+            // "on" accepts a single event name or an array of them
+            if (e.contains("on") && e["on"].is_string())
+                pkg.op_end.ending_events.insert(e["on"].get<std::string>());
+            else if (e.contains("on") && e["on"].is_array())
+                for (const Json_de& n : e["on"])
+                    if (n.is_string())
+                        pkg.op_end.ending_events.insert(n.get<std::string>());
+            if (e.contains("then") && e["then"].is_object())
+                for (auto it = e["then"].begin(); it != e["then"].end(); ++it)
+                    if (it.value().is_string())
+                        pkg.op_end.role_end_actions[it.key()] =
+                            it.value().get<std::string>();
+        }
     }
 
     if (!j.contains("vehicle") || !j["vehicle"].is_object())

@@ -53,14 +53,14 @@ struct SvFact
 {
     std::string id;             // envelope uuid; "" on legacy paths
     std::string name;
-    std::string src;            // originating party id
+    std::string source_party;   // originating party id (wire "sd")
     std::string role;           // src's op role ("" when unknown / GCS)
-    int64_t     t = 0;          // fleet ms; 0 = none
+    int64_t     fleet_time_ms = 0; // wire "t"; 0 = none
     std::string payload_json;   // canonical JSON payload - sticky only
     int64_t     age_at_rx_ms = 0; // envelope "age" at receipt (sender ms)
     int64_t     rx_mono_ms = 0;   // our monotonic ms at receipt
-    int64_t     fq = 0;           // P4F-03: the author's fact sequence
-                                  // (0 = none / legacy path)
+    int64_t     fact_sequence = 0;  // P4F-03: the author's fact sequence
+                                  // (wire "fq"; 0 = none / legacy path)
     bool        sticky = false;
     bool        detection = false;
     bool        age_unknown = false;
@@ -93,12 +93,12 @@ class CSvEvidence
         /// signal entries keep the (name,src) presence only.
         AddResult add (const SvFact& f);
 
-        void clear () { m_seen.clear(); m_sticky_n = 0; m_sticky_bytes = 0; }
+        void clear () { m_facts_by_name.clear(); m_sticky_count = 0; m_sticky_payload_bytes = 0; }
 
         /// Phase-2 semantic, unchanged: the event was seen this run.
         bool isLatched (const std::string& name) const
         {
-            return m_seen.find(name) != m_seen.end();
+            return m_facts_by_name.find(name) != m_facts_by_name.end();
         }
 
         /// P4F-01/02: is a fact fresh enough to count? True when any
@@ -144,8 +144,8 @@ class CSvEvidence
                                const int64_t now_mono_ms) const;
 
         /// 1087 status: {n, bytes} of the sticky entries (payload bytes)
-        inline size_t stickyCount () const { return m_sticky_n; }
-        inline size_t stickyBytes () const { return m_sticky_bytes; }
+        inline size_t stickyCount () const { return m_sticky_count; }
+        inline size_t stickyBytes () const { return m_sticky_payload_bytes; }
 
         // ---------------- persistence (run file "evidence" block)
 
@@ -155,7 +155,7 @@ class CSvEvidence
         Json_de serializeFacts (const std::string& boot_id,
                                 const int64_t now_mono_ms) const;
 
-        struct RestoreResult { int n = 0; int unknown_age = 0; };
+        struct RestoreResult { int restored_count = 0; int unknown_age_count = 0; };
         /// load the "evidence" block of the saved run. `same_boot` false
         /// (a different boot_id, or a missing block) marks every fact
         /// age_unknown with its last-known age frozen. A run mismatch or
@@ -192,9 +192,9 @@ class CSvEvidence
         }
 
         /// the per-name source maps
-        std::map<std::string, std::map<std::string, SvFact>> m_seen;
-        size_t m_sticky_n = 0;      // non-detection sticky entries
-        size_t m_sticky_bytes = 0;  // their payload_json bytes
+        std::map<std::string, std::map<std::string, SvFact>> m_facts_by_name;
+        size_t m_sticky_count = 0;          // non-detection sticky entries
+        size_t m_sticky_payload_bytes = 0;  // their payload_json bytes
 };
 
 }

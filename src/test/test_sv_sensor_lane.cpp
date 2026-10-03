@@ -64,7 +64,7 @@ static SvSensorStep doStep (const std::string& id, const std::string& act,
 {
     SvSensorStep s;
     s.id = id;
-    s.k = SvSensorStepKind::DO;
+    s.kind = SvSensorStepKind::DO;
     s.action = act;
     s.timeout_s = timeout_s;
     s.on_error = on_error;
@@ -77,7 +77,7 @@ static SvSensorStep gateStep (const std::string& id, const std::string& ev,
 {
     SvSensorStep s;
     s.id = id;
-    s.k = SvSensorStepKind::GATE;
+    s.kind = SvSensorStepKind::GATE;
     s.event = ev;
     s.timeout_s = timeout_s;
     s.on_timeout = on_timeout;
@@ -91,7 +91,7 @@ static SvSensorStep branchStep (const std::string& id, const std::string& ev,
 {
     SvSensorStep s;
     s.id = id;
-    s.k = SvSensorStepKind::BRANCH;
+    s.kind = SvSensorStepKind::BRANCH;
     s.event = ev;
     s.timeout_s = timeout_s;
     s.then_mission = then_m;
@@ -105,7 +105,7 @@ static SvSensorStep emitStep (const std::string& id, const std::string& ev,
 {
     SvSensorStep s;
     s.id = id;
-    s.k = SvSensorStepKind::EMIT;
+    s.kind = SvSensorStepKind::EMIT;
     s.event = ev;
     s.payload_from = from;
     if (!payload.is_null()) s.payload = payload;
@@ -897,7 +897,7 @@ bool test_p4f02_fact_release ()
     {
         CSvEvidence ev;
         SvFact f;
-        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.name = "ev.x"; f.source_party = "u2"; f.id = "i1"; f.fleet_time_ms = 100;
         f.sticky = true; f.payload_json = "{\"a\":1}";
         f.age_at_rx_ms = 2000; f.rx_mono_ms = 500;
         ev.add(f);
@@ -924,7 +924,7 @@ bool test_p4f02_fact_release ()
     {
         CSvEvidence ev;
         SvFact f;
-        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.name = "ev.x"; f.source_party = "u2"; f.id = "i1"; f.fleet_time_ms = 100;
         f.sticky = false;
         ev.add(f);
 
@@ -945,7 +945,7 @@ bool test_p4f02_fact_release ()
     {
         CSvEvidence ev;
         SvFact f;
-        f.name = "ev.x"; f.src = "u2"; f.id = "i1"; f.t = 100;
+        f.name = "ev.x"; f.source_party = "u2"; f.id = "i1"; f.fleet_time_ms = 100;
         f.sticky = true; f.payload_json = "{}";
         f.age_at_rx_ms = 30000; f.rx_mono_ms = 500;   // ~33 s old at t=4000
         ev.add(f);
@@ -986,13 +986,13 @@ bool test_p4f02_fact_release ()
 class FakeGatePeers final : public ISvGatePeers
 {
     public:
-        std::map<std::string, std::string> bind;   // party -> role
+        std::map<std::string, std::string> party_roles; // party -> role
         std::set<std::string> lost_parties;
         std::vector<std::string> partiesOfRole (
             const std::string& role) const override
         {
             std::vector<std::string> out;
-            for (const auto& kv : bind)
+            for (const auto& kv : party_roles)
                 if (kv.second == role) out.push_back(kv.first);
             return out;
         }
@@ -1007,7 +1007,7 @@ static SvSensorStep condGateStep (const std::string& id, const Json& cond,
 {
     SvSensorStep s;
     s.id = id;
-    s.k = SvSensorStepKind::GATE;
+    s.kind = SvSensorStepKind::GATE;
     s.cond = cond;
     s.timeout_s = timeout_s;
     s.on_timeout = on_timeout;
@@ -1019,11 +1019,11 @@ static SvFact factAt (const std::string& name, const std::string& src,
                       const int64_t rx_mono)
 {
     SvFact f;
-    f.name = name; f.src = src; f.id = src + std::to_string(rx_mono);
+    f.name = name; f.source_party = src; f.id = src + std::to_string(rx_mono);
     f.sticky = true; f.rx_mono_ms = rx_mono;
     // add() keeps only the (t,id)-newer entry per (name,src): a later
     // arrival needs a larger t or it is silently refused
-    f.t = rx_mono;
+    f.fleet_time_ms = rx_mono;
     return f;
 }
 
@@ -1091,7 +1091,7 @@ bool test_p4a10_cond_gates ()
         lane.bindPackage(&pkg);
         lane.bindEvidence(&ev);
         FakeGatePeers peers;
-        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.party_roles = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
         lane.bindGatePeers(&peers);
         lane.onRunStart("run1", 0);
         lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
@@ -1116,7 +1116,7 @@ bool test_p4a10_cond_gates ()
         lane.bindPackage(&pkg);
         lane.bindEvidence(&ev);
         FakeGatePeers peers;
-        peers.bind = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
+        peers.party_roles = {{"u1","searcher"},{"u2","searcher"},{"u3","searcher"}};
         peers.lost_parties.insert("u3");
         lane.bindGatePeers(&peers);
         lane.onRunStart("run1", 0);
@@ -1189,6 +1189,118 @@ bool test_p4a10_cond_gates ()
 }
 
 
+// P4A-11 (S4): a local sys.op_end drains every slot's on_exit once and
+// ends the lane for the run; a remote sys.op_end is just an event
+bool test_p4a11_op_end ()
+{
+    std::cout << "Testing: P4A-11 sys.op_end drains the lane once..." << std::endl;
+
+    // two live slots: every on_exit dispatches exactly once
+    {
+        SvMission m1 = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+        SvExitAction xa1; xa1.action = "sdr.stop";
+        m1.on_exit.push_back(xa1);
+        SvMission m2 = sensorMission("m2", 5, {gateStep("g", "ev.y", 600)}, {"cap2"});
+        SvExitAction xa2; xa2.action = "cap2.off";
+        m2.on_exit.push_back(xa2);
+        SvPackage pkg = makePkg({m1, m2});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+        lane.onActivate(pkg.missions.at("m2"), "manual", Json::object(), 1);
+        ASSERT_EQ(lane.slotCount(), 2);
+
+        std::vector<SvCommand> cmds =
+            lane.onEvent("sys.op_end", Json::object(), "self", 100);
+        ASSERT_TRUE(lane.ended());
+        ASSERT_TRUE(hasJournalContaining(cmds, "S: op ended"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 2);
+        ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 on_exit sdr.stop"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "S: m2 on_exit cap2.off"));
+        ASSERT_EQ(lane.slotCount(), 0);
+
+        // idempotent: a second local sys.op_end re-dispatches nothing;
+        // the terminal onRunStop finds no slots left either
+        cmds = lane.onEvent("sys.op_end", Json::object(), "self", 200);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        cmds = lane.onRunStop("operator");
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    }
+
+    // a remote/peer sys.op_end does NOT end the lane - each unit
+    // applies its own end rule (the local event is src "self")
+    {
+        SvMission m1 = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+        SvExitAction xa1; xa1.action = "sdr.stop";
+        m1.on_exit.push_back(xa1);
+        SvPackage pkg = makePkg({m1});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+        std::vector<SvCommand> cmds =
+            lane.onEvent("sys.op_end", Json::object(), "peer1", 100);
+        ASSERT_FALSE(lane.ended());
+        ASSERT_EQ(lane.slotCount(), 1);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    }
+
+    // after the end: no activation, no trigger - until a fresh run
+    {
+        SvMission m1 = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+        m1.trigger.type = SvTriggerType::EVENT;
+        m1.trigger.event = "rf.hit";
+        SvPackage pkg = makePkg({m1});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onEvent("sys.op_end", Json::object(), "self", 100);
+
+        std::vector<SvCommand> cmds =
+            lane.onEvent("rf.hit", Json::object(), "test", 200);
+        ASSERT_TRUE(hasJournalContaining(cmds, "refused - op ended"));
+        ASSERT_EQ(lane.slotCount(), 0);
+        cmds = lane.onActivate(pkg.missions.at("m1"), "manual",
+                               Json::object(), 300);
+        ASSERT_TRUE(hasJournalContaining(cmds, "refused - op ended"));
+
+        // a fresh run clears the ended flag - the trigger works again
+        cmds = lane.onRunStart("run2", 400);
+        ASSERT_FALSE(lane.ended());
+        cmds = lane.onEvent("rf.hit", Json::object(), "test", 500);
+        ASSERT_EQ(lane.slotCount(), 1);
+    }
+
+    // the local end drains a suspended/waiting slot's on_exit too (it
+    // ran at suspension - exit_done - so nothing double-dispatches)
+    {
+        SvMission lo = sensorMission("lo", 1, {gateStep("g", "e", 600)}, {"sdr"});
+        SvExitAction x3; x3.action = "sdr.stop"; lo.on_exit.push_back(x3);
+        SvMission hi = sensorMission("hi", 9, {gateStep("g", "e2", 600)}, {"sdr"});
+        SvExitAction x4; x4.action = "sdr.off"; hi.on_exit.push_back(x4);
+        SvPackage pkg = makePkg({lo, hi});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+        lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 1);
+        ASSERT_EQ(lane.slotCount(), 2);           // lo suspended (exit ran)
+
+        std::vector<SvCommand> cmds =
+            lane.onEvent("sys.op_end", Json::object(), "self", 100);
+        // lo's on_exit already ran at suspension - only hi's dispatches
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "S: hi on_exit sdr.off"));
+        ASSERT_FALSE(hasJournalContaining(cmds, "S: lo on_exit"));
+        ASSERT_EQ(lane.slotCount(), 0);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -1214,6 +1326,7 @@ int main ()
     if (!test_already_active_edge())    return 1;
     if (!test_p4f02_fact_release())     return 1;
     if (!test_p4a10_cond_gates())       return 1;
+    if (!test_p4a11_op_end())           return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

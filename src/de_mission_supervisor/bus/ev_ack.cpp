@@ -54,49 +54,49 @@ bool de::mission_supervisor::bus::evAckParse (const Json_de& ms,
 void CEvAckOut::note (const std::string& to, const std::string& run,
                       const std::string& id, const int64_t now_mono)
 {
-    BatchState& b = m_open[{to, run}];
-    if (b.ids.empty()) b.first_mono = now_mono;
-    if (!b.dedup.insert(id).second) return;    // already queued
+    BatchState& b = m_open_batches[{to, run}];
+    if (b.event_ids.empty()) b.first_event_mono_ms = now_mono;
+    if (!b.deduplicated_ids.insert(id).second) return; // already queued
     // the backlog cap drops the OLDEST queued id - the newest copy is the
     // one the sender still needs (both name the same event anyway)
-    if (b.ids.size() >= EV_ACK_BACKLOG)
+    if (b.event_ids.size() >= EV_ACK_BACKLOG)
     {
-        b.dedup.erase(b.ids.front());
-        b.ids.pop_front();
+        b.deduplicated_ids.erase(b.event_ids.front());
+        b.event_ids.pop_front();
     }
-    b.ids.push_back(id);
+    b.event_ids.push_back(id);
 }
 
 
 std::vector<CEvAckOut::Batch> CEvAckOut::poll (const int64_t now_mono)
 {
     std::vector<Batch> out;
-    for (auto it = m_open.begin(); it != m_open.end(); )
+    for (auto it = m_open_batches.begin(); it != m_open_batches.end(); )
     {
         BatchState& b = it->second;
-        const bool due = b.ids.size() >= EV_ACK_MAX_IDS ||
-                         now_mono - b.first_mono >= EV_ACK_FLUSH_MS;
+        const bool due = b.event_ids.size() >= EV_ACK_MAX_IDS ||
+                         now_mono - b.first_event_mono_ms >= EV_ACK_FLUSH_MS;
         if (!due)
         {
             ++it;
             continue;
         }
         Batch batch;
-        batch.to  = it->first.to;
-        batch.run = it->first.run;
-        const size_t n = std::min(b.ids.size(), EV_ACK_MAX_IDS);
+        batch.target_party = it->first.target_party;
+        batch.run_id       = it->first.run_id;
+        const size_t n = std::min(b.event_ids.size(), EV_ACK_MAX_IDS);
         for (size_t i = 0; i < n; ++i)
         {
-            b.dedup.erase(b.ids.front());
-            batch.ids.push_back(std::move(b.ids.front()));
-            b.ids.pop_front();
+            b.deduplicated_ids.erase(b.event_ids.front());
+            batch.event_ids.push_back(std::move(b.event_ids.front()));
+            b.event_ids.pop_front();
         }
         out.push_back(std::move(batch));
-        if (b.ids.empty())
-            it = m_open.erase(it);
+        if (b.event_ids.empty())
+            it = m_open_batches.erase(it);
         else
         {
-            b.first_mono = now_mono;           // remainder waits again
+            b.first_event_mono_ms = now_mono;  // remainder waits again
             ++it;
         }
     }
@@ -107,12 +107,12 @@ std::vector<CEvAckOut::Batch> CEvAckOut::poll (const int64_t now_mono)
 size_t CEvAckOut::size () const
 {
     size_t n = 0;
-    for (const auto& kv : m_open) n += kv.second.ids.size();
+    for (const auto& kv : m_open_batches) n += kv.second.event_ids.size();
     return n;
 }
 
 
 void CEvAckOut::reset ()
 {
-    m_open.clear();
+    m_open_batches.clear();
 }

@@ -55,7 +55,7 @@ enum class EvPeerState { ALIVE = 0, STALE = 1, LOST = 2 };
 /// journaling and the sys.peer_* events stay in the supervisor
 struct EvRosterTransition
 {
-    std::string  party;
+    std::string  party_id;
     std::string  role;
     EvPeerState  from;
     EvPeerState  to;
@@ -76,7 +76,7 @@ class CEvRoster : public IEvRecipients
         /// lost is clamped to at least 2x the stale threshold
         void setRates (const double roster_hz, const int64_t lost_ms);
         /// lost threshold for a peer sending at our own rate
-        int64_t lostMs () const { return lostMsFor(m_hz); }
+        int64_t lostMs () const { return lostMsFor(m_own_roster_hz); }
         /// P4A-09 binding: once known, peers outside it are ignored;
         /// an empty set means "no binding yet" (everyone counts)
         void setBinding (const std::set<std::string>& parties);
@@ -95,6 +95,10 @@ class CEvRoster : public IEvRecipients
         /// the stored wire entry (nullptr when unknown)
         const Json_de* entry (const std::string& party) const;
         EvPeerState    state (const std::string& party) const;
+        /// P4A-11: the newest rx stamp across every known peer (any
+        /// state - a beacon counts as a roster message); -1 = none
+        /// heard. Fleet comm_lost's "no bound peer heard" half.
+        int64_t lastHeardMs () const;
         /// peers that are not LOST (a stale peer may still ack)
         std::vector<std::string> alive (const std::string& role = "") const;
         /// P4A-10: every known peer of `role`, any state - the "bound
@@ -115,7 +119,7 @@ class CEvRoster : public IEvRecipients
         struct Peer
         {
             Json_de      entry;     // the wire ms, kept verbatim
-            int64_t      rx_mono = 0;
+            int64_t      rx_mono_ms = 0;
             EvPeerState  state = EvPeerState::ALIVE;
         };
 
@@ -131,11 +135,11 @@ class CEvRoster : public IEvRecipients
         { return std::max(m_lost_ms, 2 * staleMsFor(hz)); }
         double  peerHz (const Peer& p) const;
 
-        std::string m_oh;               // own op hash ("" = nothing valid)
-        std::string m_run;
-        std::string m_self;
-        bool        m_ready = false;    // our engine is READY (any run ok)
-        double      m_hz = EV_ROSTER_HZ_DEFAULT;   // sv_roster_hz
+        std::string m_operation_hash;   // own op hash ("" = nothing valid)
+        std::string m_run_id;
+        std::string m_self_party_id;
+        bool        m_engine_ready = false; // READY: any peer run ok
+        double      m_own_roster_hz = EV_ROSTER_HZ_DEFAULT; // sv_roster_hz
         int64_t     m_lost_ms = 15000;  // sv_peer_lost_s
         std::set<std::string> m_binding;
         std::map<std::string, Peer> m_peers;

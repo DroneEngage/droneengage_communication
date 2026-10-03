@@ -129,7 +129,7 @@ bool test_bridge_actions ()
     std::cout << "Testing: legacy action bridge builders..." << std::endl;
 
     SvRow row;
-    row.seq = -1; row.at_seq = 2; row.on = "start"; row.mission = "m"; row.step = "w";
+    row.seq = -1; row.at_seq = 2; row.anchor_on = "start"; row.mission = "m"; row.step = "w";
 
     // camera.capture
     row.extra = {{"do", "camera.capture"}};
@@ -387,7 +387,7 @@ bool test_sensor_package ()
     std::cout << "Testing: de.package/2.1 sensor missions load..." << std::endl;
 
     SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_SENSOR));
-    ASSERT_EQ(pkg.op, "rf_watch");
+    ASSERT_EQ(pkg.operation_name, "rf_watch");
     ASSERT_EQ(pkg.vehicle_type, "static");
     ASSERT_EQ(pkg.fc_items.size(), 0u);
     ASSERT_EQ(pkg.missions.size(), 2u);
@@ -403,17 +403,17 @@ bool test_sensor_package ()
     ASSERT_EQ(w.on_exit.size(), 1u);
     ASSERT_EQ(w.on_exit[0].action, "sdr.stop");
     ASSERT_EQ(w.steps.size(), 4u);
-    ASSERT_TRUE(w.steps[0].k == SvSensorStepKind::DO);
+    ASSERT_TRUE(w.steps[0].kind == SvSensorStepKind::DO);
     ASSERT_EQ(w.steps[0].action, "sdr.scan");
     ASSERT_EQ(w.steps[0].timeout_s, 10);
     ASSERT_EQ(w.steps[0].on_error, "end");
-    ASSERT_TRUE(w.steps[1].k == SvSensorStepKind::GATE);
+    ASSERT_TRUE(w.steps[1].kind == SvSensorStepKind::GATE);
     ASSERT_EQ(w.steps[1].event, "sdr.signal");
     ASSERT_EQ(w.steps[1].on_timeout, "end");
-    ASSERT_TRUE(w.steps[2].k == SvSensorStepKind::BRANCH);
+    ASSERT_TRUE(w.steps[2].kind == SvSensorStepKind::BRANCH);
     ASSERT_EQ(w.steps[2].then_mission, "report");
     ASSERT_EQ(w.steps[2].else_mission, "standby");
-    ASSERT_TRUE(w.steps[3].k == SvSensorStepKind::EMIT);
+    ASSERT_TRUE(w.steps[3].kind == SvSensorStepKind::EMIT);
     ASSERT_EQ(w.steps[3].payload_from, "listen");
 
     const SvMission& r = pkg.missions.at("report");
@@ -460,7 +460,7 @@ bool test_persisted_shape ()
     const Json s = Json::parse(stored.dump());
     ASSERT_EQ(s["hash"].get<std::string>(), svSha256Hex(s["pkg"].get<std::string>()));
     SvPackage pkg = svPackageFromJson(Json::parse(s["pkg"].get<std::string>()));
-    ASSERT_EQ(pkg.op, "op1");
+    ASSERT_EQ(pkg.operation_name, "op1");
     ASSERT_EQ(pkg.fc_items.size(), 1u);
 
     std::cout << "passed" << std::endl;

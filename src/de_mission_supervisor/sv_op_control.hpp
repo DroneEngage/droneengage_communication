@@ -50,12 +50,12 @@ struct SvOpPrepare
 {
     bool        ok = false;
     std::string why;                                // parse failure reason
-    std::string op;
-    std::string oh;                                 // operation hash
-    std::string run;
-    std::map<std::string, std::string> bind;        // party -> role
-    std::string pkg;                                // canonical package string
-    std::string hash;                               // "sha256:<hex>"
+    std::string operation_name;                     // wire "op"
+    std::string operation_hash;                     // wire "oh"
+    std::string run_id;                             // wire "run"
+    std::map<std::string, std::string> party_roles; // wire "bind": party -> role
+    std::string package_json;                       // wire "pkg": canonical package string
+    std::string package_hash;                       // wire "hash": "sha256:<hex>"
 };
 
 /**
@@ -80,15 +80,15 @@ inline SvOpPrepare svOpParsePrepare (const Json_de& cmd)
         p.why = "prepare needs op, oh, run, bind, pkg, hash";
         return p;
     }
-    p.op   = cmd["op"].get<std::string>();
-    p.oh   = cmd["oh"].get<std::string>();
-    p.run  = cmd["run"].get<std::string>();
-    p.pkg  = cmd["pkg"].get<std::string>();
-    p.hash = cmd["hash"].get<std::string>();
+    p.operation_name = cmd["op"].get<std::string>();
+    p.operation_hash = cmd["oh"].get<std::string>();
+    p.run_id         = cmd["run"].get<std::string>();
+    p.package_json   = cmd["pkg"].get<std::string>();
+    p.package_hash   = cmd["hash"].get<std::string>();
     for (auto it = cmd["bind"].begin(); it != cmd["bind"].end(); ++it)
         if (it.value().is_string())
-            p.bind[it.key()] = it.value().get<std::string>();
-    if (p.bind.empty())
+            p.party_roles[it.key()] = it.value().get<std::string>();
+    if (p.party_roles.empty())
     {
         p.why = "prepare bind map is empty";
         return p;
@@ -111,12 +111,12 @@ inline std::string svOpCheckPrepare (
 {
     if (!pkg_has_fleet)
         return "not a fleet package";
-    const auto it = p.bind.find(our_party);
-    if (it == p.bind.end())
+    const auto it = p.party_roles.find(our_party);
+    if (it == p.party_roles.end())
         return "not bound";
     if (it->second != pkg_role)
         return "wrong role";
-    if (!pkg_op_hash.empty() && pkg_op_hash != p.oh)
+    if (!pkg_op_hash.empty() && pkg_op_hash != p.operation_hash)
         return "operation hash mismatch";
     return "";
 }
@@ -129,11 +129,11 @@ struct SvOpStart
 {
     bool        ok = false;
     std::string why;
-    std::string run;
-    bool        has_t_start = false;
-    int64_t     t_start = 0;          // fleet ms
-    int64_t     start_in_ms = -1;     // -1 = absent
-    std::map<std::string, std::string> start;   // role -> mission (A6)
+    std::string run_id;                           // wire "run"
+    bool        has_start_fleet_ms = false;       // wire "t_start" present
+    int64_t     start_fleet_ms = 0;               // wire "t_start" (fleet ms)
+    int64_t     start_in_ms = -1;                 // -1 = absent
+    std::map<std::string, std::string> role_missions; // wire "start": role -> mission (A6)
 };
 
 inline SvOpStart svOpParseStart (const Json_de& cmd)
@@ -144,18 +144,18 @@ inline SvOpStart svOpParseStart (const Json_de& cmd)
         s.why = "start needs run";
         return s;
     }
-    s.run = cmd["run"].get<std::string>();
+    s.run_id = cmd["run"].get<std::string>();
     if (cmd.contains("t_start") && cmd["t_start"].is_number())
     {
-        s.has_t_start = true;
-        s.t_start = cmd["t_start"].get<int64_t>();
+        s.has_start_fleet_ms = true;
+        s.start_fleet_ms = cmd["t_start"].get<int64_t>();
     }
     if (cmd.contains("start_in_ms") && cmd["start_in_ms"].is_number())
         s.start_in_ms = cmd["start_in_ms"].get<int64_t>();
     if (cmd.contains("start") && cmd["start"].is_object())
         for (auto it = cmd["start"].begin(); it != cmd["start"].end(); ++it)
             if (it.value().is_string())
-                s.start[it.key()] = it.value().get<std::string>();
+                s.role_missions[it.key()] = it.value().get<std::string>();
     s.ok = true;
     return s;
 }
@@ -163,8 +163,8 @@ inline SvOpStart svOpParseStart (const Json_de& cmd)
 /** A6: our role's mission from the start map; "" = the package default. */
 inline std::string svOpStartMission (const SvOpStart& s, const std::string& my_role)
 {
-    const auto it = s.start.find(my_role);
-    return (it == s.start.end()) ? std::string() : it->second;
+    const auto it = s.role_missions.find(my_role);
+    return (it == s.role_missions.end()) ? std::string() : it->second;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,9 +194,9 @@ inline SvOpStartDecision svOpScheduleStart (
     const SvOpStart& s)
 {
     SvOpStartDecision d;
-    if (tq >= 1 && s.has_t_start)
+    if (tq >= 1 && s.has_start_fleet_ms)
     {
-        const int64_t wait = s.t_start - now_fleet_ms;
+        const int64_t wait = s.start_fleet_ms - now_fleet_ms;
         if (wait < -SV_OP_START_MAX_PAST_MS)
         {
             d.why = "t_start in the past";

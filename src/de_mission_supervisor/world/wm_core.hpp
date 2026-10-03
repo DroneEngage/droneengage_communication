@@ -68,20 +68,20 @@ struct WmDetection
 {
     std::string id;         // envelope id - the dedupe key; the target id
                             // is one of these
-    std::string cls;        // target class from the declaration
-    double      t = 0;      // event fleet ms - data only, never expiry;
+    std::string target_class; // target class from the declaration
+    double      fleet_ms = 0; // event fleet ms - data only, never expiry;
                             // 0 (sender had no fleet time) orders LAST so
                             // an unsynced unit never takes over a tid
     double      lat = 0;    // degrees
     double      lng = 0;
-    double      unc_m = WM_DEFAULT_UNC_M;
-    double      conf = WM_DEFAULT_CONF;
-    std::string src;        // envelope src (detecting unit's party id)
+    double      uncertainty_m = WM_DEFAULT_UNC_M;
+    double      confidence = WM_DEFAULT_CONF;
+    std::string source_party; // envelope src (detecting unit's party id)
     // P4F-03: the fields a fact replay needs to rebuild the original
     // 1090 envelope - this store owns detection payloads for serving
-    int64_t     fq = 0;     // the author's fact sequence
-    std::string n;          // the event name
-    Json_de     p;          // the original payload (replay copy)
+    int64_t     fact_sequence = 0; // the author's fact sequence
+    std::string event_name;   // the event name
+    Json_de     payload;      // the original payload (replay copy)
 };
 
 /// one operator decision (1093 op "state"; 'candidate' un-confirms).
@@ -90,27 +90,29 @@ struct WmDetection
 /// always apply in the order it made them.
 struct WmDecision
 {
-    std::string tid_ref;    // target id OR a member detection id
-    WmState     st = WmState::Candidate;
-    double      t = 0;      // decision fleet ms (0 = none); latest wins
-    std::string by;         // the authoring GCS party (kept on resends by
-                            // other GCSs - the permission gate is the
+    std::string target_ref; // target id OR a member detection id
+    WmState     state = WmState::Candidate;
+    double      fleet_ms = 0; // decision fleet ms (0 = none); latest wins
+    std::string author_party; // the authoring GCS party (kept on resends
+                            // by other GCSs - the permission gate is the
                             // trust boundary, owner decision 2026-10-01)
-    int64_t     q = 0;      // per-author sequence (tie-break)
+    int64_t     author_sequence = 0; // per-author sequence (tie-break)
 };
 
 /// one fused cluster in the world-model table
 struct WmTarget
 {
-    std::string tid;        // the earliest member's (t, id)
-    std::string cls;
+    std::string target_id;  // the earliest member's (t, id)
+    std::string target_class;
     double      lat = 0;    // fused position (inverse-variance weighted)
     double      lng = 0;
-    double      unc_m = 0;  // >= WM_MIN_UNC_M
-    double      conf = 0;   // <= WM_CONF_MAX
-    WmState     st = WmState::Candidate;
-    std::vector<std::string> members;   // detection ids sorted by (t, id)
-    std::vector<std::string> srcs;      // distinct member sources, sorted
+    double      uncertainty_m = 0;  // >= WM_MIN_UNC_M
+    double      confidence = 0;     // <= WM_CONF_MAX
+    WmState     state = WmState::Candidate;
+    std::vector<std::string> member_detection_ids; // detection ids
+                                                   // sorted by (t, id)
+    std::vector<std::string> member_sources; // distinct member sources,
+                                             // sorted
 };
 
 struct WmConfig
@@ -122,7 +124,7 @@ struct WmConfig
 /// the diff two consecutive tables produce (P4A-08 outputs)
 /// Clusters are matched old -> new by shared MEMBERS, not by tid: a
 /// late detection with an earlier (t, id) re-keys a target and a merge
-/// absorbs one - both are updates of an existing target (prev_tids names
+/// absorbs one - both are updates of an existing target (previous_target_ids names
 /// the old ids), never a second sys.target_new.
 struct WmDiff
 {
@@ -134,7 +136,7 @@ struct WmDiff
                                             // (merged / re-keyed / capped)
     /// updated tid -> the previous tids it continues (re-key or merge);
     /// absent when the tid is unchanged
-    std::map<std::string, std::vector<std::string>> prev_tids;
+    std::map<std::string, std::vector<std::string>> previous_target_ids;
 };
 
 /// equirectangular distance, metres - symmetric, identical op order to

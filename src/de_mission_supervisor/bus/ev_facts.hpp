@@ -79,7 +79,10 @@ class CEvFacts
         /// the payload resolves through the world-model store
         const std::string* detIdOf (const std::string& src,
                                     const int64_t fq) const;
-        size_t size () const { return m_by_fq.size() + m_det_keys.size(); }
+        size_t size () const
+        {
+            return m_replay_by_src_fq.size() + m_detection_fact_ids.size();
+        }
         void clear ();
 
         /// run-file persist: cover + the non-detection replay copies
@@ -91,24 +94,27 @@ class CEvFacts
         void evictOverflow ();
 
         /// (src, fq) -> the replay copy (non-detection facts only)
-        std::map<std::pair<std::string, int64_t>, SvEvEnvelope> m_by_fq;
+        std::map<std::pair<std::string, int64_t>, SvEvEnvelope>
+            m_replay_by_src_fq;
         /// (src, fq) -> the envelope id for detection facts - payloads
         /// stay in the world-model store (detections + tombstones)
-        std::map<std::pair<std::string, int64_t>, std::string>  m_det_keys;
-        std::map<std::string, std::pair<std::string, int64_t>>  m_by_id;
+        std::map<std::pair<std::string, int64_t>, std::string>
+            m_detection_fact_ids;
+        std::map<std::string, std::pair<std::string, int64_t>>
+            m_fact_key_by_id;
         CEvCover m_cover;
-        size_t   m_nondet = 0;
-        size_t   m_det    = 0;
+        size_t   m_nondetection_count = 0;
+        size_t   m_detection_count    = 0;
 };
 
 
 /// a peer as the planner sees it (built from roster entries / binding)
 struct EvFactPeer
 {
-    std::string party;
-    std::string fx;                 // advertised digest ("" = none)
-    int64_t     fn = 0;             // advertised fact count
-    bool        gcs = false;        // a bound GCS party (never live)
+    std::string party_id;
+    std::string fact_digest;        // advertised digest fx ("" = none)
+    int64_t     fact_count = 0;     // advertised fact count fn
+    bool        is_ground_station = false; // a bound GCS (never live)
 };
 
 class CEvFactSync
@@ -168,22 +174,23 @@ class CEvFactSync
         void clear ();
 
     private:
-        struct Asked { int64_t at = 0; std::string fx; };
-        struct Serve { std::deque<SvEvEnvelope> q; int64_t sent = 0;
-                       int64_t last = 0; };
+        struct Asked { int64_t asked_at_ms = 0; std::string fact_digest; };
+        struct Serve { std::deque<SvEvEnvelope> replay_queue;
+                       int64_t sent_count = 0; int64_t last_sent_ms = 0; };
 
-        std::map<std::string, Asked>      m_asked;    // per responder
+        std::map<std::string, Asked>      m_asked_by_responder;
         /// responder -> the fx it advertised when it last answered us;
         /// sent:0 makes it ineligible while the digest stands
-        std::map<std::string, std::string> m_done_fx;
-        std::string  m_current;                     // request in flight
+        std::map<std::string, std::string> m_done_digest_by_responder;
+        std::string  m_current_responder;         // request in flight
         /// responders asked and unanswered this round - a timeout moves
         /// to the next candidate instead of re-asking the silent one
-        std::set<std::string>               m_tried;
-        int64_t      m_asked_at = 0;
-        int64_t      m_round_wait = 0;              // pause until
-        std::map<std::string, Serve>   m_serve;
-        std::map<std::string, int64_t> m_req_seen;  // requester -> last rx
+        std::set<std::string>               m_tried_this_round;
+        int64_t      m_current_asked_at_ms = 0;
+        int64_t      m_round_pause_until_ms = 0;
+        std::map<std::string, Serve>   m_serve_by_requester;
+        std::map<std::string, int64_t> m_last_request_ms; // requester ->
+                                                        // last rx
 };
 
 } // namespace bus

@@ -20,17 +20,17 @@ void CEvRoster::setScope (const std::string& oh, const std::string& run,
     // run, and the recipient set must not start empty. expected()
     // filters by each entry's own run, and a peer's rosters for the
     // new run refresh it as soon as it starts too.
-    if (oh != m_oh) m_peers.clear();
-    m_oh    = oh;
-    m_run   = run;
-    m_self  = self;
-    m_ready = ready;
+    if (oh != m_operation_hash) m_peers.clear();
+    m_operation_hash    = oh;
+    m_run_id   = run;
+    m_self_party_id  = self;
+    m_engine_ready = ready;
 }
 
 
 void CEvRoster::setRates (const double roster_hz, const int64_t lost_ms)
 {
-    if (roster_hz > 0.0) m_hz = roster_hz;
+    if (roster_hz > 0.0) m_own_roster_hz = roster_hz;
     // the configured floor; lostMsFor() lifts it to 2x stale per sender
     // rate (at 0.2 Hz stale is 15 s - a fixed 15 s lost would swallow
     // the stale state entirely)
@@ -71,9 +71,9 @@ CEvRoster::note (const Json_de& ms, const std::string& sd,
     const std::string run = str("run");
     if (src.empty()) return out;
     if (!sd.empty() && src != sd) return out;      // sender mismatch
-    if (src == m_self) return out;                 // own echo
-    if (!evOhMatches(oh, m_oh)) return out;        // other operation
-    if (!m_ready && run != m_run) return out;      // other run
+    if (src == m_self_party_id) return out;                 // own echo
+    if (!evOhMatches(oh, m_operation_hash)) return out;        // other operation
+    if (!m_engine_ready && run != m_run_id) return out;      // other run
     if (!m_binding.empty() && !m_binding.count(src)) return out;
 
     Peer& p = m_peers[src];
@@ -86,7 +86,7 @@ CEvRoster::note (const Json_de& ms, const std::string& sd,
     // stale->alive->stale and spam the journal every beacon period
     const bool beacon = !ms.contains("st");
     p.entry   = ms;
-    p.rx_mono = rx_mono;
+    p.rx_mono_ms = rx_mono;
     p.state   = (beacon && (was == EvPeerState::STALE || !known))
               ? EvPeerState::STALE : EvPeerState::ALIVE;
     // LOST -> ALIVE is "back"; STALE -> ALIVE is reported too so the
@@ -104,7 +104,7 @@ std::vector<EvRosterTransition> CEvRoster::tick (const int64_t now_mono)
     for (auto& kv : m_peers)
     {
         Peer& p = kv.second;
-        const int64_t age = now_mono - p.rx_mono;
+        const int64_t age = now_mono - p.rx_mono_ms;
         const double hz = peerHz(p);
         if (p.state != EvPeerState::LOST && age >= lostMsFor(hz))
         {
@@ -132,7 +132,7 @@ double CEvRoster::peerHz (const Peer& p) const
         const double hz = p.entry["hz"].get<double>();
         if (hz > 0.0) return hz;
     }
-    return m_hz;
+    return m_own_roster_hz;
 }
 
 
@@ -150,13 +150,22 @@ EvPeerState CEvRoster::state (const std::string& party) const
 }
 
 
+int64_t CEvRoster::lastHeardMs () const
+{
+    int64_t out = -1;
+    for (const auto& kv : m_peers)
+        out = std::max(out, kv.second.rx_mono_ms);
+    return out;
+}
+
+
 bool CEvRoster::inRun (const Peer& p) const
 {
     // READY (or no run yet): every peer of the operation counts; in a
     // run only the peers that report it - one kept from before START
     // still ages to LOST but is not "alive in the run"
-    return m_ready || m_run.empty() ||
-           p.entry.value("run", std::string()) == m_run;
+    return m_engine_ready || m_run_id.empty() ||
+           p.entry.value("run", std::string()) == m_run_id;
 }
 
 

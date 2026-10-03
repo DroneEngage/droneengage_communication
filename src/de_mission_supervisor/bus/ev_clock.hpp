@@ -18,16 +18,16 @@
  *      ping); inside a burst only the best round trip so far is a
  *      candidate ("keeps the one with the smallest round trip").
  *
- * While freshly synced (tq 2) a sample whose round trip is far worse
+ * While freshly synced (quality 2) a sample whose round trip is far worse
  * than the reference (the previous burst's best, so a path that got
  * slower is accepted from the next burst on) is a queueing spike, not a
  * clock shift - it is rejected and the clock just keeps running (50 ppm
- * drift is 6 ms per 2 min, negligible). In holdover (tq 1) every sample
+ * drift is 6 ms per 2 min, negligible). In holdover (quality 1) every sample
  * is welcome. A connect push does not override a fresh precise sync.
  *
- * nowFleet() = mono + offset; tq(): 2 = synced in the last 10 min,
- * 1 = older (holdover), 0 = never synced since boot. Callers gate on
- * tq (envelope/roster t = 0 when tq is 0).
+ * nowFleet() = mono + offset; clockQuality(): 2 = synced in the last
+ * 10 min, 1 = older (holdover), 0 = never synced since boot. Callers
+ * gate on it (envelope/roster t = 0 when the quality is 0).
  */
 
 #include <algorithm>
@@ -43,7 +43,7 @@ namespace bus
 class CEvClock
 {
     public:
-        /// tq 2 while the last sync is this fresh (CLOCK.md T3)
+        /// quality 2 while the last sync is this fresh (CLOCK.md T3)
         static constexpr int64_t EV_CLOCK_FRESH_MS    = 600000;  // 10 min
         /// a sample much worse than this is a spike, not a shift
         static constexpr int64_t EV_CLOCK_SPIKE_FLOOR_MS = 100;
@@ -65,31 +65,32 @@ class CEvClock
         bool    onPong (const int64_t tx_mono_ms, const int64_t rx_mono_ms,
                         const int64_t ts_ms, const int64_t bid = 0);
 
-        /// fleet ms = now_mono + offset (meaningful only when tq >= 1;
+        /// fleet ms = now_mono + offset (meaningful only when clockQuality >= 1;
         /// callers write 0 otherwise - CLOCK.md T4)
         int64_t nowFleet (const int64_t now_mono_ms) const
-        { return now_mono_ms + m_offset_ms; }
-        /// 0 never synced / 1 holdover / 2 synced in the last 10 min
-        int     tq (const int64_t now_mono_ms) const;
+        { return now_mono_ms + m_clock_offset_ms; }
+        /// clock quality (wire "tq"): 0 never synced / 1 holdover /
+        /// 2 synced in the last 10 min
+        int     clockQuality (const int64_t now_mono_ms) const;
         /// ms uncertainty: the last sync's half-RTT plus 50 ppm drift in
         /// holdover (CLOCK.md T3)
         int64_t errMs (const int64_t now_mono_ms) const;
-        bool    synced () const { return m_synced; }
-        int64_t offset () const { return m_offset_ms; }
-        int64_t lastSyncMono () const { return m_last_sync_ms; }
-        /// boot semantics: forget everything (tq 0)
+        bool    synced () const { return m_is_synced; }
+        int64_t offset () const { return m_clock_offset_ms; }
+        int64_t lastSyncMono () const { return m_last_sync_mono_ms; }
+        /// boot semantics: forget everything (quality 0)
         void    reset ();
 
     private:
-        int64_t m_offset_ms     = 0;    // fleet = mono + offset
-        int64_t m_err_ms        = 0;    // last adopted sample's rtt/2
-        int64_t m_last_sync_ms  = -1;   // mono of the last adopted sample
-        int64_t m_ref_rtt_ms    = -1;   // spike-gate reference: the last
+        int64_t m_clock_offset_ms = 0;    // fleet = mono + offset
+        int64_t m_clock_error_ms  = 0;    // last adopted sample's rtt/2
+        int64_t m_last_sync_mono_ms = -1; // mono of the last adopted sample
+        int64_t m_reference_rtt_ms = -1;  // spike-gate reference: the last
                                         // burst's best rtt (or lower)
-        bool    m_synced        = false;
+        bool    m_is_synced     = false;
         /// the burst being collected: id + its best rtt so far
-        int64_t m_burst_id      = -1;
-        int64_t m_burst_best    = -1;
+        int64_t m_clock_burst_id = -1;
+        int64_t m_burst_best_rtt_ms = -1;
 };
 
 } // namespace bus

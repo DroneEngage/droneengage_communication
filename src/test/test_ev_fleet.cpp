@@ -40,10 +40,10 @@ using Json = nlohmann::json;
 static bool test_clock_connect_push ()
 {
     CEvClock c;
-    ASSERT_EQ(c.tq(0), 0);
+    ASSERT_EQ(c.clockQuality(0), 0);
     c.onConnectPush(1000000, 1000);          // server says t=1e6 at rx 1000
     ASSERT_TRUE(c.synced());
-    ASSERT_EQ(c.tq(1000), 2);
+    ASSERT_EQ(c.clockQuality(1000), 2);
     ASSERT_EQ(c.nowFleet(2000), 1000000 + 1000);
     ASSERT_EQ(c.errMs(1000), CEvClock::EV_CLOCK_COARSE_ERR_MS);
     return true;
@@ -91,14 +91,14 @@ static bool test_clock_spike_rejection ()
 static bool test_clock_tq_transitions ()
 {
     CEvClock c;
-    ASSERT_EQ(c.tq(0), 0);
+    ASSERT_EQ(c.clockQuality(0), 0);
     c.onConnectPush(1000000, 0);
-    ASSERT_EQ(c.tq(0), 2);
-    ASSERT_EQ(c.tq(599999), 2);
-    ASSERT_EQ(c.tq(600001), 1);                       // holdover
+    ASSERT_EQ(c.clockQuality(0), 2);
+    ASSERT_EQ(c.clockQuality(599999), 2);
+    ASSERT_EQ(c.clockQuality(600001), 1);                       // holdover
     // in holdover a fresh sample re-syncs (no spike gate there)
     ASSERT_TRUE(c.onPong(700000, 700100, 2000000 + 100, 9));
-    ASSERT_EQ(c.tq(700100), 2);
+    ASSERT_EQ(c.clockQuality(700100), 2);
     return true;
 }
 
@@ -111,7 +111,7 @@ static bool test_clock_holdover_drift ()
     ASSERT_EQ(c.errMs(1020), 10);
     // 200000 ms into holdover: +50 ppm = +10 ms
     const int64_t t = 1020 + 600001 + 200000;
-    ASSERT_EQ(c.tq(t), 1);
+    ASSERT_EQ(c.clockQuality(t), 1);
     ASSERT_EQ(c.errMs(t), 10 + (t - 1020) / 20000);   // 50ppm = 1/20000
     return true;
 }
@@ -120,7 +120,7 @@ static bool test_clock_holdover_drift ()
 static bool test_clock_never_synced ()
 {
     CEvClock c;
-    ASSERT_EQ(c.tq(12345), 0);
+    ASSERT_EQ(c.clockQuality(12345), 0);
     ASSERT_FALSE(c.synced());
     return true;
 }
@@ -133,7 +133,7 @@ static bool test_clock_burst_interleave ()
     c.onPong(1000, 1010, 1001005, 1);                 // ref rtt 10
     ASSERT_TRUE (c.onPong(2000, 2080, 1002040, 5));   // burst 5 rtt 80 - adopted? spike gate: 80 > max(40, 100+40)=140? no -> adopt, err 40
     ASSERT_TRUE (c.onPong(2100, 2110, 1002110, 0));   // lone rtt 10 -> adopt, err 5
-    ASSERT_TRUE (c.onPong(2200, 2240, 1002220, 5));   // burst 5 rtt 40: burst best resets? m_burst_id was 0 -> new bid -> candidate; rtt 40 vs ref 10: gate max(40,40+100)=140 -> adopt err 20
+    ASSERT_TRUE (c.onPong(2200, 2240, 1002220, 5));   // burst 5 rtt 40: burst best resets? m_clock_burst_id was 0 -> new bid -> candidate; rtt 40 vs ref 10: gate max(40,40+100)=140 -> adopt err 20
     ASSERT_EQ(c.errMs(2240), 20);
     return true;
 }
@@ -161,7 +161,7 @@ static bool test_clock_path_slows ()
     ASSERT_FALSE(c.onPong(3000, 3410, 1003205, 2));
     ASSERT_TRUE (c.onPong(9000, 9400, 1009200, 3));   // burst 3: ref = 400
     ASSERT_EQ(c.errMs(9400), 200);
-    ASSERT_EQ(c.tq(9400), 2);
+    ASSERT_EQ(c.clockQuality(9400), 2);
     return true;
 }
 
@@ -200,7 +200,7 @@ static bool hasTransition (const std::vector<EvRosterTransition>& ts,
                            const EvPeerState to)
 {
     for (const auto& t : ts)
-        if (t.party == party && t.to == to) return true;
+        if (t.party_id == party && t.to == to) return true;
     return false;
 }
 
@@ -379,7 +379,7 @@ static bool test_roster_lost_across_start ()
     std::vector<EvRosterTransition> tr = r.tick(15000);
     bool u3_lost = false;
     for (const auto& t : tr)
-        if (t.party == "u3" && t.to == EvPeerState::LOST) u3_lost = true;
+        if (t.party_id == "u3" && t.to == EvPeerState::LOST) u3_lost = true;
     ASSERT_TRUE(u3_lost);
     ASSERT_EQ(r.count("", EvPeerState::LOST), 1u);
     // another operation does wipe the table

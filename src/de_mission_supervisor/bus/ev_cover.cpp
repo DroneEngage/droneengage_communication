@@ -11,7 +11,7 @@ using namespace de::mission_supervisor::bus;
 bool CEvCover::add (const std::string& src, const int64_t fq)
 {
     if (src.empty() || fq < 1) return false;
-    std::vector<EvRange>& v = m_ranges[src];
+    std::vector<EvRange>& v = m_coverage_ranges[src];
     // ranges are sorted by lo and disjoint; v[i] is the first range that
     // could cover or touch fq
     size_t i = 0;
@@ -36,15 +36,15 @@ bool CEvCover::add (const std::string& src, const int64_t fq)
     {
         v.insert(v.begin() + (long) i, {fq, fq});
     }
-    ++m_gen;
+    ++m_generation;
     return true;
 }
 
 
 bool CEvCover::contains (const std::string& src, const int64_t fq) const
 {
-    const auto it = m_ranges.find(src);
-    if (it == m_ranges.end()) return false;
+    const auto it = m_coverage_ranges.find(src);
+    if (it == m_coverage_ranges.end()) return false;
     for (const EvRange& r : it->second)
     {
         if (fq < r.first) return false;         // ranges are sorted
@@ -57,7 +57,7 @@ bool CEvCover::contains (const std::string& src, const int64_t fq) const
 int64_t CEvCover::count () const
 {
     int64_t n = 0;
-    for (const auto& kv : m_ranges)
+    for (const auto& kv : m_coverage_ranges)
         for (const EvRange& r : kv.second)
             n += r.second - r.first + 1;
     return n;
@@ -93,26 +93,26 @@ std::string CEvCover::encodeMap (const EvCoverMap& m)
 
 std::string CEvCover::encode () const
 {
-    return encodeMap(m_ranges);
+    return encodeMap(m_coverage_ranges);
 }
 
 
 std::string CEvCover::digest () const
 {
-    if (m_digest_gen != m_gen || m_digest_cache.empty())
+    if (m_digest_generation != m_generation || m_cached_digest.empty())
     {
         const std::string text = encode();
-        m_digest_cache = digest_fn ? digest_fn(text) : text;
-        m_digest_gen   = m_gen;
+        m_cached_digest = digest_fn ? digest_fn(text) : text;
+        m_digest_generation = m_generation;
     }
-    return m_digest_cache;
+    return m_cached_digest;
 }
 
 
 Json_de CEvCover::haveJson () const
 {
     Json_de have = Json_de::object();
-    for (const auto& kv : m_ranges)
+    for (const auto& kv : m_coverage_ranges)
     {
         Json_de ranges = Json_de::array();
         for (const EvRange& r : kv.second)
@@ -127,8 +127,8 @@ std::vector<int64_t> CEvCover::missing (const std::string& src,
     const std::vector<EvRange>& have_ranges) const
 {
     std::vector<int64_t> out;
-    const auto it = m_ranges.find(src);
-    if (it == m_ranges.end()) return out;
+    const auto it = m_coverage_ranges.find(src);
+    if (it == m_coverage_ranges.end()) return out;
     size_t h = 0;
     for (const EvRange& r : it->second)
         for (int64_t fq = r.first; fq <= r.second; ++fq)

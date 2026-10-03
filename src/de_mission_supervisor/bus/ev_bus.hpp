@@ -51,25 +51,25 @@ namespace bus
 
 struct EvBusContext
 {
-    bool        active  = false;    // a fleet (schema 2.2) package is up
-    std::string op;                 // pkg.op  (journal context)
-    std::string op_hash;            // pkg.op_hash (P4A-02)
-    std::string run;                // core run id
-    std::string src;                // own party id (the wire "sd")
+    bool        fleet_active = false; // a fleet (schema 2.2) package is up
+    std::string operation_name;     // pkg.op  (journal context)
+    std::string operation_hash;      // pkg op_hash (P4A-02)
+    std::string run_id;             // core run id
+    std::string self_party_id;      // own party id (the wire "sd")
     std::string role;               // own op role
-    bool        started = false;    // m_started (pre-START buffering)
+    bool        run_started = false; // m_started (pre-START buffering)
     /// P4A-07: the full roster sender runs at sv_roster_hz and covers
     /// presence - the minimal 5 s beacon stays silent while it is on
     bool        presence_covered = false;
-    std::map<std::string, int64_t> event_ttl;
+    std::map<std::string, int64_t> event_ttl_s;
     /// P4F-03: the package's sticky event names (fleet.event_sticky,
     /// target-declared included) - the receiver trusts ITS OWN list, not
     /// the sender's "st" flag; names absent here are normal events even
     /// when the wire says st:1
-    std::set<std::string> event_sticky;
+    std::set<std::string> sticky_events;
     /// P4A-09: the PREPARE binding's parties (incl. self); empty = no
     /// binding. A relayed fact is accepted only for a bound `src`.
-    std::set<std::string> bound;
+    std::set<std::string> bound_parties;
 };
 
 class CEventBus
@@ -179,8 +179,8 @@ class CEventBus
         // persisted per-run sequence (sv run_state "bus_seq")
         void            setBusSeq (const int64_t s);
         /// P4F-03: per-(src,run) fact sequence (bus block "fq")
-        void            setFactSeq (const int64_t s) { m_fact_seq = s; }
-        int64_t         factSeq () const { return m_fact_seq; }
+        void            setFactSeq (const int64_t s) { m_fact_sequence = s; }
+        int64_t         factSeq () const { return m_fact_sequence; }
         /// receiver state for the run file: per-source ordering + recent
         /// ids, so a restarted unit neither holds every peer's next event
         /// as a false gap nor re-delivers what it already delivered
@@ -191,23 +191,23 @@ class CEventBus
         bool            consumeDirty ();
 
         // 1087 "bus" status counters
-        int64_t m_out  = 0;
-        int64_t m_in   = 0;
-        int64_t m_dup  = 0;
-        int64_t m_drop = 0;
-        int64_t m_gap  = 0;
+        int64_t m_events_out = 0;
+        int64_t m_events_in  = 0;
+        int64_t m_duplicates = 0;
+        int64_t m_drops      = 0;
+        int64_t m_gaps       = 0;
         /// received envelopes per transport path (1087 "via")
-        std::map<std::string, int64_t> m_via;
+        std::map<std::string, int64_t> m_received_via;
 
         // P4A-05 delivery status (the 1087 "bus" block)
-        int64_t pendingEvents () const   { return m_delivery.pendingEvents(); }
-        int64_t undeliveredTotal () const { return m_delivery.undeliveredTotal(); }
-        int64_t avgDeliveryMs () const   { return m_delivery.avgDeliveryMs(); }
-        Json_de undeliveredJson () const { return m_delivery.undeliveredJson(); }
+        int64_t pendingEvents () const   { return m_delivery_tracker.pendingEvents(); }
+        int64_t undeliveredTotal () const { return m_delivery_tracker.undeliveredTotal(); }
+        int64_t avgDeliveryMs () const   { return m_delivery_tracker.avgDeliveryMs(); }
+        Json_de undeliveredJson () const { return m_delivery_tracker.undeliveredJson(); }
 
         /// P4A-05: extra recipient sources (the P4A-09 PREPARE binding
         /// plugs in here; the learned set is always registered)
-        void addRecipients (IEvRecipients* r) { m_recipients.push_back(r); }
+        void addRecipients (IEvRecipients* r) { m_recipient_sources.push_back(r); }
 
     private:
         static constexpr int64_t DROP_LOG_MIN_MS = 1000; // <=1 line/s
@@ -257,29 +257,29 @@ class CEventBus
         /// P4A-05: the 1092 presence beacon (EV_BEACON_MS)
         void sendBeacon (const int64_t now_mono, const EvBusContext& ctx);
 
-        CEvDedupe   m_dedupe;
-        CEvDelivery m_delivery;
-        CEvAckOut   m_acks;
-        CEvLearnedRecipients m_learned;
+        CEvDedupe   m_dedupe_store;
+        CEvDelivery m_delivery_tracker;
+        CEvAckOut   m_ack_sender;
+        CEvLearnedRecipients m_learned_recipients;
         /// consulted by expectedFor in registration order; the learned
         /// set is always in it (fallback), the PREPARE binding joins in
         /// P4A-09
-        std::vector<IEvRecipients*> m_recipients;
+        std::vector<IEvRecipients*> m_recipient_sources;
         /// P4A-05: last authenticated traffic per party (back detection)
-        std::map<std::string, int64_t> m_last_heard;
+        std::map<std::string, int64_t> m_last_heard_mono_ms;
         int64_t m_back_silence_ms = CEvDelivery::EV_BACK_SILENCE_MS;
-        int64_t m_last_beacon = 0;
+        int64_t m_last_beacon_mono_ms = 0;
         bool    m_beacon_sent = false;
 
-        struct PreStart { SvEvEnvelope env; int64_t rx_mono; };
-        std::deque<PreStart> m_pre_start;
+        struct PreStart { SvEvEnvelope envelope; int64_t received_mono_ms; };
+        std::deque<PreStart> m_pre_start_events;
 
-        int64_t     m_bus_seq   = 0;    // per-run seq, persisted
-        int64_t     m_fact_seq  = 0;    // P4F-03: per-run fact seq (fq)
-        bool        m_dirty     = false;
+        int64_t     m_event_sequence = 0; // per-run seq, persisted
+        int64_t     m_fact_sequence  = 0; // P4F-03: per-run fact seq (fq)
+        bool        m_state_dirty    = false;
 
-        EvBusContext m_ctx;             // last synced context
-        std::map<std::string, int64_t> m_drop_last;
+        EvBusContext m_bus_context;     // last synced context
+        std::map<std::string, int64_t> m_last_drop_mono_ms;
 };
 
 } // namespace bus

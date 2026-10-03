@@ -30,7 +30,7 @@ struct EvEmitLegs
 {
     bool to_modules;        // Sync_EventFire to this unit's modules
     bool to_units;          // Sync_EventFire to _AGN_
-    bool tag_eid;           // the _AGN_ copy carries the 1090 twin's id
+    bool tag_event_id;      // the _AGN_ copy carries the 1090 twin's id
 };
 
 /// fleet packages replace only the inter-unit leg with 1090; a v1-named
@@ -88,20 +88,20 @@ class CEvDrainQueue
     public:
         void push (T v)
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_q.push_back(std::move(v));
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_queue.push_back(std::move(v));
         }
 
         bool empty () const
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            return m_q.empty();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_queue.empty();
         }
 
         void clear ()
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_q.clear();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_queue.clear();
         }
 
         /// returns how many items this call delivered (0 if another
@@ -110,18 +110,18 @@ class CEvDrainQueue
         size_t drain (F&& fn)
         {
             {
-                std::lock_guard<std::mutex> lock(m_mtx);
+                std::lock_guard<std::mutex> lock(m_mutex);
                 if (m_draining) return 0;
                 m_draining = true;
             }
             struct Guard
             {
-                CEvDrainQueue* q; bool armed = true;
+                CEvDrainQueue* queue; bool armed = true;
                 ~Guard ()
                 {
                     if (!armed) return;
-                    std::lock_guard<std::mutex> lock(q->m_mtx);
-                    q->m_draining = false;
+                    std::lock_guard<std::mutex> lock(queue->m_mutex);
+                    queue->m_draining = false;
                 }
             } guard{this};
             size_t n = 0;
@@ -129,8 +129,8 @@ class CEvDrainQueue
             {
                 T v;
                 {
-                    std::lock_guard<std::mutex> lock(m_mtx);
-                    if (m_q.empty())
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_queue.empty())
                     {
                         // released under the same lock a pusher takes:
                         // a later push finds no drainer and drains itself
@@ -138,8 +138,8 @@ class CEvDrainQueue
                         guard.armed = false;
                         return n;
                     }
-                    v = std::move(m_q.front());
-                    m_q.pop_front();
+                    v = std::move(m_queue.front());
+                    m_queue.pop_front();
                 }
                 fn(v);
                 ++n;
@@ -147,8 +147,8 @@ class CEvDrainQueue
         }
 
     private:
-        mutable std::mutex m_mtx;
-        std::deque<T>      m_q;
+        mutable std::mutex m_mutex;
+        std::deque<T>      m_queue;
         bool               m_draining = false;
 };
 
@@ -227,13 +227,13 @@ class CEvSendQueue
         void push (const EvSendPrio prio, Json_de msg)
         {
             {
-                std::lock_guard<std::mutex> lock(m_mtx);
-                if (m_stop) return;
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_stopped) return;
                 const bool ack = prio == EvSendPrio::ACK;
-                std::deque<Item>& q = ack ? m_acks : m_events;
+                std::deque<Item>& q = ack ? m_ack_queue : m_event_queue;
                 Item it;
                 it.key = ack ? std::string() : keyOf(msg);
-                if (!it.key.empty() && !m_keys.insert(it.key).second)
+                if (!it.key.empty() && !m_queued_keys.insert(it.key).second)
                 {
                     // P4A-07: a queued roster is "latest wins" - replace
                     // its payload (freshest state) instead of dropping
@@ -247,25 +247,25 @@ class CEvSendQueue
                 if (q.size() >= (ack ? EV_SENDQ_MAX_ACKS
                                      : EV_SENDQ_MAX_EVENTS))
                 {
-                    if (!q.front().key.empty()) m_keys.erase(q.front().key);
+                    if (!q.front().key.empty()) m_queued_keys.erase(q.front().key);
                     q.pop_front();
-                    ++m_dropped;
+                    ++m_dropped_count;
                 }
                 it.msg = std::move(msg);
                 q.push_back(std::move(it));
             }
-            m_cv.notify_one();
+            m_items_cv.notify_one();
         }
 
         /// false -> stopped and drained; the caller's loop exits
         bool pop (Json_de& out)
         {
-            std::unique_lock<std::mutex> lock(m_mtx);
-            m_cv.wait(lock, [this]
-            { return m_stop || !m_acks.empty() || !m_events.empty(); });
-            std::deque<Item>& q = m_acks.empty() ? m_events : m_acks;
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_items_cv.wait(lock, [this]
+            { return m_stopped || !m_ack_queue.empty() || !m_event_queue.empty(); });
+            std::deque<Item>& q = m_ack_queue.empty() ? m_event_queue : m_ack_queue;
             if (q.empty()) return false;    // stopped + drained
-            if (!q.front().key.empty()) m_keys.erase(q.front().key);
+            if (!q.front().key.empty()) m_queued_keys.erase(q.front().key);
             out = std::move(q.front().msg);
             q.pop_front();
             return true;
@@ -277,44 +277,44 @@ class CEvSendQueue
         void stop (const bool discard = false)
         {
             {
-                std::lock_guard<std::mutex> lock(m_mtx);
-                m_stop = true;
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stopped = true;
                 if (discard)
                 {
-                    m_acks.clear();
-                    m_events.clear();
-                    m_keys.clear();
+                    m_ack_queue.clear();
+                    m_event_queue.clear();
+                    m_queued_keys.clear();
                 }
             }
-            m_cv.notify_all();
+            m_items_cv.notify_all();
         }
 
         void clear ()
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_acks.clear();
-            m_events.clear();
-            m_keys.clear();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_ack_queue.clear();
+            m_event_queue.clear();
+            m_queued_keys.clear();
         }
 
         /// undo a stop() - init() calls it so a re-init reopens the queue
         void reset ()
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_stop = false;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopped = false;
         }
 
         size_t size () const
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            return m_acks.size() + m_events.size();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_ack_queue.size() + m_event_queue.size();
         }
 
         /// items dropped by the bound (status)
         int64_t dropped () const
         {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            return m_dropped;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_dropped_count;
         }
 
     private:
@@ -336,13 +336,13 @@ class CEvSendQueue
                    ms["id"].get<std::string>();
         }
 
-        mutable std::mutex      m_mtx;
-        std::condition_variable m_cv;
-        std::deque<Item>        m_acks;
-        std::deque<Item>        m_events;
-        std::set<std::string>   m_keys;
-        int64_t                 m_dropped = 0;
-        bool                    m_stop = false;
+        mutable std::mutex      m_mutex;
+        std::condition_variable m_items_cv;
+        std::deque<Item>        m_ack_queue;
+        std::deque<Item>        m_event_queue;
+        std::set<std::string>   m_queued_keys;
+        int64_t                 m_dropped_count = 0;
+        bool                    m_stopped = false;
 };
 
 } // namespace bus

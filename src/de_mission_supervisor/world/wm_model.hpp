@@ -37,8 +37,8 @@ class CWorldModel
 public:
     void reset ();
 
-    void configure (const WmConfig& cfg) { m_cfg = cfg; }
-    const WmConfig& config () const { return m_cfg; }
+    void configure (const WmConfig& cfg) { m_config = cfg; }
+    const WmConfig& config () const { return m_config; }
 
     /// store a detection (dedupe key: envelope id); false = duplicate
     /// or a capped-away id (its tombstone rejects a late resend)
@@ -71,7 +71,7 @@ public:
     size_t detectionCount () const { return m_detections.size(); }
     size_t tombstoneCount () const { return m_tombstones.size(); }
     /// test hook: the cap in force (default WM_MAX_DETECTIONS)
-    void setCap (const size_t max) { m_cap = max; }
+    void setCap (const size_t max) { m_detection_cap = max; }
 
     /// roster "wm" digest input (hash with svSha256Hex, first 16 hex)
     std::string digestInput () const { return wmDigestInput(m_targets); }
@@ -99,12 +99,12 @@ public:
     void restoreJson (const Json_de& j);
 
 private:
-    WmConfig m_cfg;
+    WmConfig m_config;
     std::map<std::string, WmDetection> m_detections;    // by envelope id
     /// capped-away detections: reject resends, anchor decisions
     std::map<std::string, WmDetection> m_tombstones;
-    std::deque<std::string>            m_tomb_order;    // bound (FIFO)
-    size_t                             m_cap = WM_MAX_DETECTIONS;
+    std::deque<std::string>            m_tombstone_order; // bound (FIFO)
+    size_t                             m_detection_cap = WM_MAX_DETECTIONS;
     uint64_t                           m_generation = 0;
     std::vector<WmDecision>          m_decisions;
     std::set<std::string>            m_decision_keys;   // tuple dedupe

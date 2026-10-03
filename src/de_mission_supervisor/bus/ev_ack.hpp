@@ -57,9 +57,9 @@ class CEvAckOut
         /// a flushed batch - build {v,run,ids,from} and send to `to`
         struct Batch
         {
-            std::string              to;    // tg = the event's src
-            std::string              run;
-            std::vector<std::string> ids;
+            std::string              target_party; // tg = the event's src
+            std::string              run_id;
+            std::vector<std::string> event_ids;
         };
 
         /// queue `id` for an ack to `to` (`run` scopes the batch);
@@ -78,17 +78,18 @@ class CEvAckOut
     private:
         struct Key
         {
-            std::string to, run;
+            std::string target_party, run_id;
             bool operator< (const Key& o) const
-            { return to < o.to || (to == o.to && run < o.run); }
+            { return target_party < o.target_party ||
+                     (target_party == o.target_party && run_id < o.run_id); }
         };
         struct BatchState
         {
-            std::deque<std::string>  ids;      // queued order
-            std::set<std::string>    dedup;
-            int64_t                  first_mono = 0;
+            std::deque<std::string>  event_ids;      // queued order
+            std::set<std::string>    deduplicated_ids;
+            int64_t                  first_event_mono_ms = 0;
         };
-        std::map<Key, BatchState> m_open;
+        std::map<Key, BatchState> m_open_batches;
 };
 
 } // namespace bus

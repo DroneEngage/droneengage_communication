@@ -136,6 +136,9 @@ static const char* svJournalKind (const std::string& l)
     // P4A-07: clock quality + roster peer-state lines (CLOCK.md T4, X5)
     if (pre("CLOCK"))                                     return "CLOCK";
     if (pre("ROSTER"))                                    return "ROSTER";
+    // P4A-11: the phase tracker + operation end
+    if (pre("PHASE"))                                     return "PHASE";
+    if (pre("OP_END"))                                    return "OP_END";
     if (pre("FAULT"))                                     return "FAULT";
     if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";
@@ -186,10 +189,10 @@ std::vector<std::string> CSvGatePeers::partiesOfRole (
     const std::string& role) const
 {
     std::set<std::string> out;
-    if (bind != nullptr && !bind->empty())
+    if (party_roles != nullptr && !party_roles->empty())
     {
         // the deploy binding: a bound-but-never-heard peer still counts
-        for (const auto& kv : *bind)
+        for (const auto& kv : *party_roles)
             if (kv.second == role) out.insert(kv.first);
     }
     else
@@ -201,8 +204,8 @@ std::vector<std::string> CSvGatePeers::partiesOfRole (
         const std::string self_role =
             (core != nullptr && core->hasPackage())
             ? core->package().role : "";
-        if (!self_party.empty() && self_role == role)
-            out.insert(self_party);
+        if (!self_party_id.empty() && self_role == role)
+            out.insert(self_party_id);
     }
     return std::vector<std::string>(out.begin(), out.end());
 }
@@ -264,7 +267,7 @@ void CSupervisor::init ()
         // then events) so a stalled socket never blocks the caller; the
         // rest of de_comm keeps the direct path. If global TASK-07
         // lands, this becomes a "critical" enqueue there instead.
-        m_bus_sendq.push(msg.value("mt", 0) ==
+        m_bus_send_queue.push(msg.value("mt", 0) ==
                              TYPE_AndruavMessage_DE_EVENT_ACK
                          ? bus::EvSendPrio::ACK : bus::EvSendPrio::EVENT,
                          msg);
@@ -301,7 +304,7 @@ void CSupervisor::init ()
     m_bus.now_fleet_ms = [this] ()
     {
         const int64_t n = nowMs();
-        return m_clock.tq(n) >= 1 ? m_clock.nowFleet(n) : 0;
+        return m_clock.clockQuality(n) >= 1 ? m_clock.nowFleet(n) : 0;
     };
     // P4F-03: sticky dedupe consults the held-fact index (and the
     // world-model detection store - a capped-away id stays a duplicate
@@ -309,7 +312,7 @@ void CSupervisor::init ()
     m_bus.fact_known = [this] (const std::string& id)
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        return m_facts.known(id) || m_wm.hasDetection(id);
+        return m_facts.known(id) || m_world_model.hasDetection(id);
     };
     // P4A-07: the roster is a recipients source - it contributes the
     // non-lost peers it knows and keeps LOST parties out of pending
@@ -318,7 +321,7 @@ void CSupervisor::init ()
 
     // P4A-10: the gate-peers view both cond evaluators share (deploy
     // binding + roster + self) and the arrive_at accel allowance
-    m_gate_peers.bind   = &m_op_bind;
+    m_gate_peers.party_roles   = &m_op_party_roles;
     m_gate_peers.roster = &m_roster;
     m_gate_peers.core   = &m_core;
     m_core.setGatePeers(&m_gate_peers);
@@ -347,18 +350,18 @@ void CSupervisor::init ()
     // threshold) + the lost timeout
     if (jsonConfig.contains("sv_roster_hz") &&
         jsonConfig["sv_roster_hz"].is_number())
-        m_cfg_roster_hz = jsonConfig["sv_roster_hz"].get<double>();
+        m_cfg_roster_rate_hz = jsonConfig["sv_roster_hz"].get<double>();
     if (jsonConfig.contains("sv_peer_lost_s") &&
         jsonConfig["sv_peer_lost_s"].is_number())
         m_cfg_peer_lost_ms =
             (int64_t) (jsonConfig["sv_peer_lost_s"].get<double>() * 1000);
-    m_roster.setRates(m_cfg_roster_hz, m_cfg_peer_lost_ms);
+    m_roster.setRates(m_cfg_roster_rate_hz, m_cfg_peer_lost_ms);
     // the bus's "heard again after silence" fallback must outlast a
     // roster period with margin (4 periods), never below its 12 s default
-    if (m_cfg_roster_hz > 0.0)
+    if (m_cfg_roster_rate_hz > 0.0)
         m_bus.setBackSilenceMs(std::max<int64_t>(
             bus::CEvDelivery::EV_BACK_SILENCE_MS,
-            (int64_t) (4000.0 / m_cfg_roster_hz)));
+            (int64_t) (4000.0 / m_cfg_roster_rate_hz)));
     // first sync burst right away (a 9007 ts push also kicks one);
     // when the server is offline the pings simply never leave
     m_ping_next_burst = nowMs();
@@ -367,11 +370,11 @@ void CSupervisor::init ()
 
     // P4A-05: the bus sender thread - drains the priority queue into
     // API_sendCMD; exits only once the queue is stopped AND empty
-    m_bus_sendq.reset();                // unlatch a previous stop()
+    m_bus_send_queue.reset();                // unlatch a previous stop()
     m_bus_send_thread = std::thread([this] ()
     {
         Json_de msg;
-        while (m_bus_sendq.pop(msg))
+        while (m_bus_send_queue.pop(msg))
         {
             // the age is stamped as the copy leaves (same steady clock
             // as the bus); an event that expired while queued is dropped
@@ -414,7 +417,7 @@ void CSupervisor::uninit ()
     if (m_tick_thread.joinable()) m_tick_thread.join();
     // discard what is left: a stalled socket must not hang shutdown; the
     // run file's pending table resumes the retries after a restart
-    m_bus_sendq.stop(true);
+    m_bus_send_queue.stop(true);
     if (m_bus_send_thread.joinable()) m_bus_send_thread.join();
     m_initialized = false;
     {
@@ -478,7 +481,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             if (m_force_paged)
             {
                 m_paged = true;
-                m_loaded = SvLoadedSegment();
+                m_loaded_segment = SvLoadedSegment();
                 m_core.setPagedUploads(true);
             }
             cmds = m_core.onPackageLoaded(pkg);
@@ -497,13 +500,13 @@ void CSupervisor::loadPackageFileAtBoot ()
                 for (auto it = stored["bind"].begin();
                      it != stored["bind"].end(); ++it)
                     if (it.value().is_string())
-                        m_op_bind[it.key()] = it.value().get<std::string>();
-                m_op_run   = stored.value("op_run", "");
-                m_op_bound = !m_op_bind.empty() && !m_op_run.empty();
+                        m_op_party_roles[it.key()] = it.value().get<std::string>();
+                m_op_run_id   = stored.value("op_run", "");
+                m_op_bound = !m_op_party_roles.empty() && !m_op_run_id.empty();
                 if (m_op_bound)
                 {
                     std::set<std::string> parties;
-                    for (const auto& kv : m_op_bind) parties.insert(kv.first);
+                    for (const auto& kv : m_op_party_roles) parties.insert(kv.first);
                     parties.insert(
                         de::CAndruavUnitMe::getInstance()
                             .getUnitInfo().party_id);
@@ -521,7 +524,7 @@ void CSupervisor::loadPackageFileAtBoot ()
                 // finalized/older run file may carry a "wm" snapshot; the
                 // live sets ride the append log next to the run file.
                 if (saved_run.contains("wm"))
-                    m_wm.restoreJson(saved_run["wm"]);
+                    m_world_model.restoreJson(saved_run["wm"]);
                 wmReplayLogLocked(saved_run.value("run", std::string()));
                 // P4F-03: the fact coverage + non-detection replay copies
                 // survive; detection envelopes rebuild from the restored
@@ -667,7 +670,7 @@ void CSupervisor::packageLoadFail (const std::string& text)
         if (m_op_prepare.active)
         {
             sender = m_op_prepare.sender;
-            run    = m_op_prepare.run;
+            run    = m_op_prepare.run_id;
             m_op_prepare = decltype(m_op_prepare){};
         }
     }
@@ -812,10 +815,10 @@ Json_de CSupervisor::fcItemsJson (const SvPackage& pkg, const int first_seq,
     for (int s = first_seq; s <= last_seq && s <= (int) pkg.fc_items.size(); ++s)
     {
         const SvFcItem& it = pkg.fc_items[s - 1];
-        items.push_back({{"c", it.c},
-                         {"ft", it.ft},
-                         {"mv", Json_de::array({it.mv[0], it.mv[1], it.mv[2], it.mv[3],
-                                                it.mv[4], it.mv[5], it.mv[6]})}});
+        items.push_back({{"c", it.command},
+                         {"ft", it.frame},
+                         {"mv", Json_de::array({it.params[0], it.params[1], it.params[2], it.params[3],
+                                                it.params[4], it.params[5], it.params[6]})}});
     }
     return items;
 }
@@ -949,8 +952,8 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             const SvPackage& pkg = m_core.package();
             if (!m_paged)
                 items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
-            else if (m_loaded.valid)
-                items = fcItemsJson(pkg, m_loaded.start, m_loaded.end);
+            else if (m_loaded_segment.valid)
+                items = fcItemsJson(pkg, m_loaded_segment.start, m_loaded_segment.end);
         }
         if (items.is_null())
         {
@@ -1171,8 +1174,8 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
                 // pre-START events re-enter below and seed it fresh
                 wmResetLocked();
                 factsResetLocked();         // P4F-03 too
-                m_wm_diverge_since.clear();
-                m_wm_diverged.clear();
+                m_world_model_diverge_since.clear();
+                m_world_model_diverged.clear();
                 m_persist_dirty = true; // bus_seq in the next run write
             }
         }
@@ -1214,8 +1217,8 @@ void CSupervisor::opResetLocked ()
     m_op_prepare = decltype(m_op_prepare){};
     m_op_sched   = decltype(m_op_sched){};
     m_op_bound   = false;
-    m_op_run.clear();
-    m_op_bind.clear();
+    m_op_run_id.clear();
+    m_op_party_roles.clear();
     m_roster.setBinding({});
 }
 
@@ -1227,20 +1230,20 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_op_prepare.active) return;
         sender = m_op_prepare.sender;
-        run    = m_op_prepare.run;
+        run    = m_op_prepare.run_id;
         if (ok)
         {
             // P4F-03: parties dropped by the new binding owe their
-            // pending events no more (captured before m_op_bind moves)
+            // pending events no more (captured before m_op_party_roles moves)
             const std::set<std::string> prev_bound =
-                busContextLocked().bound;
+                busContextLocked().bound_parties;
             m_op_bound = true;
-            m_op_run   = run;
-            m_op_bind  = m_op_prepare.bind;
+            m_op_run_id   = run;
+            m_op_party_roles  = m_op_prepare.party_roles;
             // P4A-09: scope the roster to the bound fleet - the set
             // includes ourselves so our own beacons stay counted
             std::set<std::string> parties;
-            for (const auto& kv : m_op_bind) parties.insert(kv.first);
+            for (const auto& kv : m_op_party_roles) parties.insert(kv.first);
             parties.insert(
                 de::CAndruavUnitMe::getInstance().getUnitInfo().party_id);
             m_roster.setBinding(parties);
@@ -1248,13 +1251,13 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
                 if (!parties.count(p))
                 {
                     m_bus.onPartyRemoved(p);
-                    m_fsync.dropPeer(p);
+                    m_fact_sync.dropPeer(p);
                 }
             hash = m_core.hasPackage() ? m_core.package().hash : "";
             m_status_dirty = true;
             journalAppend("PREPARE " + run + " - bound as " +
                           m_core.package().role + " (" +
-                          std::to_string(m_op_bind.size()) +
+                          std::to_string(m_op_party_roles.size()) +
                           " units), READY");
         }
         else
@@ -1277,45 +1280,45 @@ void CSupervisor::opPrepare (const std::string& sender, const Json_de& cmd)
         opReply(sender, svOpReplyFail("", p.why));
         return;
     }
-    if (svSha256Hex(p.pkg) != p.hash)
+    if (svSha256Hex(p.package_json) != p.package_hash)
     {
-        opReply(sender, svOpReplyFail(p.run, "package hash mismatch"));
+        opReply(sender, svOpReplyFail(p.run_id, "package hash mismatch"));
         return;
     }
     SvPackage pkg;
     try
     {
-        pkg = svPackageFromJson(Json_de::parse(p.pkg));
+        pkg = svPackageFromJson(Json_de::parse(p.package_json));
     }
     catch (const std::exception& e)
     {
         // the deploy dialog renders exactly "bad package" as the
         // "unit software too old" hint - keep the wire reason short
-        journalAppend(std::string("PREPARE ") + p.run +
+        journalAppend(std::string("PREPARE ") + p.run_id +
                       " bad package: " + e.what());
-        opReply(sender, svOpReplyFail(p.run, "bad package"));
+        opReply(sender, svOpReplyFail(p.run_id, "bad package"));
         return;
     }
-    pkg.hash = p.hash;
+    pkg.hash = p.package_hash;
 
     const std::string our =
         de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
     std::string why =
-        svOpCheckPrepare(p, our, pkg.role, pkg.op_hash, pkg.has_fleet);
+        svOpCheckPrepare(p, our, pkg.role, pkg.operation_hash, pkg.has_fleet);
     if (!why.empty())
     {
-        opReply(sender, svOpReplyFail(p.run, why));
+        opReply(sender, svOpReplyFail(p.run_id, why));
         return;
     }
     const std::string cls = vehicleClassNow();
     if (cls.empty())
     {
-        opReply(sender, svOpReplyFail(p.run, "vehicle type not known yet, retry"));
+        opReply(sender, svOpReplyFail(p.run_id, "vehicle type not known yet, retry"));
         return;
     }
     if (cls != pkg.vehicle_type)
     {
-        opReply(sender, svOpReplyFail(p.run,
+        opReply(sender, svOpReplyFail(p.run_id,
             "package is for " + pkg.vehicle_type + ", this unit is " + cls));
         return;
     }
@@ -1326,12 +1329,12 @@ void CSupervisor::opPrepare (const std::string& sender, const Json_de& cmd)
         opResetLocked();
         m_op_prepare.active = true;
         m_op_prepare.sender = sender;
-        m_op_prepare.run    = p.run;
-        m_op_prepare.bind   = p.bind;
+        m_op_prepare.run_id    = p.run_id;
+        m_op_prepare.party_roles   = p.party_roles;
     }
-    journalAppend("PREPARE " + p.run + " op=" + p.op + " role=" +
+    journalAppend("PREPARE " + p.run_id + " op=" + p.operation_name + " role=" +
                   pkg.role + " - loading package");
-    loadPackageValidated(pkg, p.pkg, p.hash);   // answers via opPrepareDone
+    loadPackageValidated(pkg, p.package_json, p.package_hash);   // answers via opPrepareDone
 }
 
 
@@ -1340,7 +1343,7 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
     const SvOpStart s = svOpParseStart(cmd);
     if (!s.ok)
     {
-        opReply(sender, svOpReplyFail(s.run, s.why));
+        opReply(sender, svOpReplyFail(s.run_id, s.why));
         return;
     }
 
@@ -1353,19 +1356,19 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
         if (!m_op_bound || !m_core.hasPackage() ||
             !m_core.package().has_fleet)
         {
-            opReply(sender, svOpReplyFail(s.run, "not prepared"));
+            opReply(sender, svOpReplyFail(s.run_id, "not prepared"));
             return;
         }
-        if (s.run != m_op_run)
+        if (s.run_id != m_op_run_id)
         {
-            opReply(sender, svOpReplyFail(s.run, "wrong run"));
+            opReply(sender, svOpReplyFail(s.run_id, "wrong run"));
             return;
         }
         const SvPackage& pkg = m_core.package();
         const SvEngineState st = m_core.engineState();
         if (st != SvEngineState::READY)
         {
-            opReply(sender, svOpReplyFail(s.run,
+            opReply(sender, svOpReplyFail(s.run_id,
                 "engine is " + std::string(svEngineStateName(st))));
             return;
         }
@@ -1374,14 +1377,14 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
         mission = svOpStartMission(s, pkg.role);
         if (!mission.empty() && pkg.missions.count(mission) == 0)
         {
-            opReply(sender, svOpReplyFail(s.run,
+            opReply(sender, svOpReplyFail(s.run_id,
                 "unknown mission '" + mission + "'"));
             return;
         }
         const std::vector<std::string> missing = missingCapabilities(pkg);
         if (!missing.empty())
         {
-            opReply(sender, svOpReplyFail(s.run,
+            opReply(sender, svOpReplyFail(s.run_id,
                 "missing capability: " + missing.front()));
             return;
         }
@@ -1396,29 +1399,29 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
         }
         if (needs_fcb && !m_last_armed)
         {
-            opReply(sender, svOpReplyFail(s.run, "not armed"));
+            opReply(sender, svOpReplyFail(s.run_id, "not armed"));
             return;
         }
         if (m_start_check.active || m_load_pending.active)
         {
-            opReply(sender, svOpReplyFail(s.run, "busy"));
+            opReply(sender, svOpReplyFail(s.run_id, "busy"));
             return;
         }
 
         const SvOpStartDecision d =
-            svOpScheduleStart(m_clock.tq(now), m_clock.nowFleet(now), s);
+            svOpScheduleStart(m_clock.clockQuality(now), m_clock.nowFleet(now), s);
         if (d.kind == SvOpStartKind::FAIL)
         {
-            opReply(sender, svOpReplyFail(s.run, d.why));
+            opReply(sender, svOpReplyFail(s.run_id, d.why));
             return;
         }
         const int64_t fire_fleet = (d.kind == SvOpStartKind::LATER &&
-                                    s.has_t_start && m_clock.tq(now) >= 1)
-                                   ? s.t_start : 0;
+                                    s.has_start_fleet_ms && m_clock.clockQuality(now) >= 1)
+                                   ? s.start_fleet_ms : 0;
         const int64_t fire_mono  = (fire_fleet == 0)
                                    ? now + d.wait_ms : 0;
         if (!d.why.empty())
-            journalAppend("START " + s.run + ": " + d.why);
+            journalAppend("START " + s.run_id + ": " + d.why);
 
         if (needs_fcb)
         {
@@ -1429,15 +1432,15 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
             Json_de items;
             if (!m_paged)
                 items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
-            else if (m_loaded.valid)
-                items = fcItemsJson(pkg, m_loaded.start, m_loaded.end);
+            else if (m_loaded_segment.valid)
+                items = fcItemsJson(pkg, m_loaded_segment.start, m_loaded_segment.end);
             if (!items.is_null())
             {
                 const int nav_id = ++m_io_nav_counter;
                 m_start_check = {true, nav_id, now + SV_RESYNC_CHECK_MS,
-                                 sender, mission, s.run,
+                                 sender, mission, s.run_id,
                                  true, fire_fleet, fire_mono};
-                journalAppend("fleet START " + s.run +
+                journalAppend("fleet START " + s.run_id +
                               ": checking the FC mission against the package (nav id=" +
                               std::to_string(nav_id) + ")");
                 check_ms = {{"a", "check"}, {"id", nav_id},
@@ -1448,8 +1451,8 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
         else if (check_ms.is_null())
         {
             m_op_sched = {true, fire_fleet == 0, fire_fleet, fire_mono,
-                          s.run, mission, sender};
-            journalAppend("fleet START " + s.run + " scheduled" +
+                          s.run_id, mission, sender};
+            journalAppend("fleet START " + s.run_id + " scheduled" +
                           (fire_fleet > 0
                            ? " at fleet " + std::to_string(fire_fleet)
                            : " in " + std::to_string(d.wait_ms) + " ms"));
@@ -1462,14 +1465,14 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
     }
     if (fire_now)
     {
-        startRunNow(sender, mission, s.run);
+        startRunNow(sender, mission, s.run_id);
         bool running = false;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             running = m_core.engineState() == SvEngineState::RUNNING;
         }
-        opReply(sender, running ? svOpReplyStarted(s.run)
-                                : svOpReplyFail(s.run, "start refused"));
+        opReply(sender, running ? svOpReplyStarted(s.run_id)
+                                : svOpReplyFail(s.run_id, "start refused"));
     }
 }
 
@@ -1483,8 +1486,8 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const std::string cur =
-            !m_op_run.empty() ? m_op_run :
-            (m_op_prepare.active ? m_op_prepare.run : m_op_sched.run);
+            !m_op_run_id.empty() ? m_op_run_id :
+            (m_op_prepare.active ? m_op_prepare.run_id : m_op_sched.run_id);
         matched = (!m_op_bound && !m_op_prepare.active &&
                    !m_op_sched.active) ? false
                   : (run.empty() || run == cur ||
@@ -1504,8 +1507,8 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
             }
             // READY-or-idle: back to the loaded/no-run state
             m_op_bound = false;
-            m_op_run.clear();
-            m_op_bind.clear();
+            m_op_run_id.clear();
+            m_op_party_roles.clear();
             m_roster.setBinding({});
             m_persist_dirty = true;
             m_status_dirty = true;
@@ -1526,7 +1529,7 @@ void CSupervisor::opStatus (const std::string& sender)
         // the live run id first (a started op), else the prepared one;
         // "" when this unit is in neither
         const std::string run = !m_core.runId().empty() ? m_core.runId()
-                                : (m_op_bound ? m_op_run : std::string());
+                                : (m_op_bound ? m_op_run_id : std::string());
         r = svOpReplyStatus(run,
                 svEngineStateName(m_core.engineState()),
                 m_core.hasPackage() ? m_core.package().role : "",
@@ -1637,10 +1640,10 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     hit = true;
                     who = m_start_check.sender;
                     first_mission = m_start_check.mission;
-                    run_id = m_start_check.run;
+                    run_id = m_start_check.run_id;
                     op_reply = m_start_check.op_reply;
-                    sched_fleet = m_start_check.sched_fleet_ms;
-                    sched_fire  = m_start_check.sched_fire_ms;
+                    sched_fleet = m_start_check.scheduled_fleet_ms;
+                    sched_fire  = m_start_check.scheduled_fire_ms;
                     m_start_check.active = false;
                 }
             }
@@ -1713,20 +1716,20 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             pending_hit = m_load_pending.active && nav_id == m_load_pending.nav_id;
             if (pending_hit)
             {
-                pkg = m_load_pending.pkg;
-                pkg_text = m_load_pending.pkg_text;
+                pkg = m_load_pending.package;
+                pkg_text = m_load_pending.package_text;
                 hash = m_load_pending.hash;
                 pending_paged = m_load_pending.paged;
                 if (ok && pending_paged)
                 {
                     m_paged = true;
-                    m_loaded = m_load_pending.seg;
+                    m_loaded_segment = m_load_pending.segment;
                     m_core.setPagedUploads(true);
                 }
                 else if (ok)
                 {
                     m_paged = false;
-                    m_loaded = SvLoadedSegment();
+                    m_loaded_segment = SvLoadedSegment();
                     m_core.setPagedUploads(false);
                 }
                 m_load_pending.active = false;
@@ -1755,7 +1758,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
                 journalAppend(std::string("package READY - engine v2") +
                               (m_paged ? " (paged: loaded segment " +
-                                         m_loaded.mission + ")" : ""));
+                                         m_loaded_segment.mission + ")" : ""));
                 execCommands(cmds);
                 opPrepareDone(true, "");    // P4A-09: READY answers 1094
             }
@@ -1787,7 +1790,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         }
 
         // P2-08: an in-flight paged segment upload owns its nav id. On
-        // success the new segment becomes m_loaded; the core then gets the
+        // success the new segment becomes m_loaded_segment; the core then gets the
         // result plus a synthetic current == activation target (the real
         // FC report may already have passed while the old segment offset
         // was still in force).
@@ -1798,17 +1801,17 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             if (m_upload_pending.active && nav_id == m_upload_pending.nav_id)
             {
                 upload_hit = true;
-                upload_target = m_upload_pending.target_pkg_seq;
+                upload_target = m_upload_pending.target_package_seq;
                 if (ok)
                 {
-                    m_loaded = m_upload_pending.seg;
+                    m_loaded_segment = m_upload_pending.segment;
                     std::string t;
                     if (ms.contains("hold_ms"))   t += " hold_ms=" + ms["hold_ms"].dump();
                     if (ms.contains("upload_ms")) t += " upload_ms=" + ms["upload_ms"].dump();
                     if (ms.contains("start_ms"))  t += " start_ms=" + ms["start_ms"].dump();
-                    journalAppend("segment " + m_loaded.mission + " uploaded, seqs " +
-                                  std::to_string(m_loaded.start) + "-" +
-                                  std::to_string(m_loaded.end) + " (paged)" + t);
+                    journalAppend("segment " + m_loaded_segment.mission + " uploaded, seqs " +
+                                  std::to_string(m_loaded_segment.start) + "-" +
+                                  std::to_string(m_loaded_segment.end) + " (paged)" + t);
                 }
                 m_upload_pending.active = false;
             }
@@ -1898,21 +1901,21 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 // the activation target (P2-08)
                 drop = true;
             }
-            else if (m_paged && m_loaded.valid && seq > 0)
+            else if (m_paged && m_loaded_segment.valid && seq > 0)
             {
-                const int pkg_seq = svFcSeqToPkgSeq(seq, m_loaded);
+                const int pkg_seq = svFcSeqToPkgSeq(seq, m_loaded_segment);
                 if (pkg_seq < 0)
                 {
                     // an FC seq outside the loaded segment is a desync bug
                     journalAppend("fc " + std::string(e == "current" ? "current" : "reached") +
                                   " seq " + std::to_string(seq) +
-                                  " outside loaded segment " + m_loaded.mission);
+                                  " outside loaded segment " + m_loaded_segment.mission);
                     if (m_core.engineState() == SvEngineState::RUNNING ||
                         m_core.engineState() == SvEngineState::PAUSED)
                     {
                         cmds = m_core.onAdapterFault(
                             "fc seq " + std::to_string(seq) +
-                            " outside loaded segment " + m_loaded.mission);
+                            " outside loaded segment " + m_loaded_segment.mission);
                     }
                     drop = true;
                 }
@@ -1925,8 +1928,8 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 // rebase armed, so the seq lands on the right package row
                 if (m_resync.active && m_resync.stage == 3 && e == "current")
                 {
-                    m_resync.have_cur = true;
-                    m_resync.cur_seq = seq;
+                    m_resync.have_current_seq = true;
+                    m_resync.current_seq = seq;
                 }
                 if (e == "current")
                     cmds = m_core.onFcCurrent(seq, now);
@@ -1956,7 +1959,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             // P2-11: a waiting re-sync collects the FC mode/arm/flying
             if (m_resync.active)
             {
-                m_resync.have_mode = true;
+                m_resync.have_fc_mode = true;
                 m_resync.fc_mode = svModeName(mode);
                 m_resync.armed = armed;
                 m_resync.flying = flying;
@@ -1987,7 +1990,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            m_health_bat    = ms.value("bat", -1);
+            m_health_battery_pct    = ms.value("bat", -1);
             m_health_gps_ms = ms.value("tg", (int64_t) 0);
             cmds = m_core.onHealth(ms.value("bat", -1), ms.value("gps", -1), now);
             // P4A-10: "spd" refreshes the arrive_at default speed (a
@@ -2037,8 +2040,8 @@ void CSupervisor::onCapabilityResult (const std::string& module_id,
         SvActionResult res;
         res.id = id; res.ok = ok; res.err = err;
         if (ms.contains("data")) res.data = ms["data"];
-        m_results.push_back(res);
-        while (m_results.size() > 100) m_results.pop_front();
+        m_action_results.push_back(res);
+        while (m_action_results.size() > 100) m_action_results.pop_front();
     }
 
     if (found)
@@ -2100,14 +2103,14 @@ void CSupervisor::onModuleState (const std::string& module_id,
         for (auto it = ms["s"].begin(); it != ms["s"].end(); ++it)
         {
             const std::string key = ns + "." + it.key();
-            auto seen = m_state_seen.find(key);
-            if (seen != m_state_seen.end() && seen->second == it.value())
+            auto seen = m_module_state_seen.find(key);
+            if (seen != m_module_state_seen.end() && seen->second == it.value())
                 continue;   // unchanged
-            m_state_seen[key] = it.value();
+            m_module_state_seen[key] = it.value();
             // at most one journal line per second per key
-            const int64_t last = m_state_journal_ms[key];
+            const int64_t last = m_module_state_journal_ms[key];
             if (now - last < 1000) continue;
-            m_state_journal_ms[key] = now;
+            m_module_state_journal_ms[key] = now;
             journalAppend("state " + key + " = " + it.value().dump());
         }
     }
@@ -2139,7 +2142,7 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         SvEventMeta meta;
-        meta.src = src;
+        meta.source_party = src;
         cmds = m_core.onEvent(name, payload, src, nowMs(), meta);
         // SU-02: the same edge feeds the sensor lane - event-triggered
         // missions activate, waiting gates/branches release
@@ -2165,20 +2168,20 @@ bus::EvBusContext CSupervisor::busContextLocked () const
     bus::EvBusContext ctx;
     if (!m_core.hasPackage()) return ctx;
     const SvPackage& pkg = m_core.package();
-    ctx.active  = pkg.has_fleet;
-    ctx.op      = pkg.op;
+    ctx.fleet_active  = pkg.has_fleet;
+    ctx.operation_name = pkg.operation_name;
     // a 2.2 package without op_hash falls back to the package hash so
     // hand-written packages still form a consistent (if weak) scope
-    ctx.op_hash = !pkg.op_hash.empty() ? pkg.op_hash : pkg.hash;
-    ctx.run     = m_core.runId();
-    ctx.src     = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+    ctx.operation_hash = !pkg.operation_hash.empty() ? pkg.operation_hash : pkg.hash;
+    ctx.run_id     = m_core.runId();
+    ctx.self_party_id     = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
     ctx.role    = pkg.role;
     const SvEngineState st = m_core.engineState();
-    ctx.started = (st == SvEngineState::RUNNING ||
+    ctx.run_started = (st == SvEngineState::RUNNING ||
                    st == SvEngineState::PAUSED);
     // P4A-07: while the roster broadcasts (READY/RUNNING/PAUSED) it
     // covers presence - the bus's slow 1092 beacon stays silent
-    ctx.presence_covered = ctx.active &&
+    ctx.presence_covered = ctx.fleet_active &&
         (st == SvEngineState::READY || st == SvEngineState::RUNNING ||
          st == SvEngineState::PAUSED);
     if (pkg.fleet.is_object() && pkg.fleet.contains("event_ttl") &&
@@ -2186,7 +2189,7 @@ bus::EvBusContext CSupervisor::busContextLocked () const
         for (auto it = pkg.fleet["event_ttl"].begin();
              it != pkg.fleet["event_ttl"].end(); ++it)
             if (it.value().is_number())
-                ctx.event_ttl[it.key()] = it.value().get<int64_t>();
+                ctx.event_ttl_s[it.key()] = it.value().get<int64_t>();
     // P4F-03: the sticky list the RECEIVER trusts - the declared set
     // plus every target event (a detection is implicitly a fact, X1)
     if (pkg.fleet.is_object())
@@ -2195,19 +2198,19 @@ bus::EvBusContext CSupervisor::busContextLocked () const
             pkg.fleet["event_sticky"].is_array())
             for (const Json_de& n : pkg.fleet["event_sticky"])
                 if (n.is_string())
-                    ctx.event_sticky.insert(n.get<std::string>());
+                    ctx.sticky_events.insert(n.get<std::string>());
         if (pkg.fleet.contains("event_targets") &&
             pkg.fleet["event_targets"].is_object())
             for (auto it = pkg.fleet["event_targets"].begin();
                  it != pkg.fleet["event_targets"].end(); ++it)
-                ctx.event_sticky.insert(it.key());
+                ctx.sticky_events.insert(it.key());
     }
     // P4A-09: the bound parties (incl. self) - the relay rule's "src is
     // a bound party of this run"
     if (m_op_bound)
     {
-        for (const auto& kv : m_op_bind) ctx.bound.insert(kv.first);
-        ctx.bound.insert(ctx.src);
+        for (const auto& kv : m_op_party_roles) ctx.bound_parties.insert(kv.first);
+        ctx.bound_parties.insert(ctx.self_party_id);
     }
     return ctx;
 }
@@ -2224,7 +2227,7 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
         if (e.n == "sys.facts.req")
             factServeRequestLocked(e, now);
         else
-            m_fsync.noteDone(e.src,
+            m_fact_sync.noteDone(e.src,
                              (e.p.is_object() ? e.p.value("sent", (int64_t) 0)
                                               : (int64_t) 0), now);
         return;
@@ -2234,13 +2237,13 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
     // Sync_EventFire takes - both lanes, one lock
     const std::string name = svEventLatchName(e.n);
     SvEventMeta meta;
-    meta.src    = e.src;
+    meta.source_party    = e.src;
     meta.role   = e.role;
-    meta.t      = e.t;
-    meta.tgt    = e.tgt;
+    meta.fleet_time_ms      = e.t;
+    meta.target_id    = e.tgt;
     meta.id     = e.id;      // P4F-02: fact ordering key
     meta.age_ms = e.age;     // P4F-02: freshness at receipt
-    meta.fq     = e.fq;      // P4F-03: the author's fact sequence
+    meta.fact_sequence     = e.fq;      // P4F-03: the author's fact sequence
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -2364,15 +2367,15 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
         cfg.merge_min_m = pkg.fleet.value("wm_merge_min_m", world::WM_MERGE_MIN_M);
         cfg.min_unc_m   = pkg.fleet.value("wm_min_unc_m", world::WM_MIN_UNC_M);
     }
-    m_wm.configure(cfg);
+    m_world_model.configure(cfg);
 
     world::WmDetection d;
     if (!world::wmDetectionFromEvent(e.p, e.id, e.src, (double) e.t,
                                    cls, d))
         return;
-    d.fq = e.fq;                            // P4F-03: replay metadata
-    d.n  = e.n;
-    if (!m_wm.noteDetection(d)) return;         // dedupe by envelope id
+    d.fact_sequence = e.fq;                 // P4F-03: replay metadata
+    d.event_name    = e.n;
+    if (!m_world_model.noteDetection(d)) return;         // dedupe by envelope id
     (void) now; (void) cmds;
     // W8: one append-log line (not a full run-file rewrite), and the
     // recompute is batched to the next tick (a catch-up burst of
@@ -2380,7 +2383,7 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
     Json_de rec = world::CWorldModel::detectionJson(d);
     rec["k"] = "d";
     wmLogLocked(rec);
-    m_wm_dirty = true;
+    m_world_model_dirty = true;
 }
 
 
@@ -2388,7 +2391,7 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
                                      std::vector<SvCommand>& cmds)
 {
     std::vector<std::string> dropped;
-    const world::WmDiff diff = m_wm.recompute(&dropped);
+    const world::WmDiff diff = m_world_model.recompute(&dropped);
     for (const std::string& id : dropped)
     {
         journalAppend("WM_CAP " + id + " dropped");
@@ -2397,15 +2400,18 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
 
     const auto tpayload = [] (const world::WmTarget& t)
     {
-        return Json_de{{"tid", t.tid}, {"cls", t.cls},
-                       {"pos", {t.lat, t.lng}}, {"unc_m", t.unc_m},
-                       {"conf", t.conf}, {"st", world::wmStateName(t.st)},
-                       {"n", t.members.size()}, {"srcs", t.srcs}};
+        return Json_de{{"tid", t.target_id}, {"cls", t.target_class},
+                       {"pos", {t.lat, t.lng}},
+                       {"unc_m", t.uncertainty_m},
+                       {"conf", t.confidence},
+                       {"st", world::wmStateName(t.state)},
+                       {"n", t.member_detection_ids.size()},
+                       {"srcs", t.member_sources}};
     };
 
     for (const world::WmTarget& t : diff.added)
     {
-        journalAppend("WM_NEW " + t.tid + " cls=" + t.cls +
+        journalAppend("WM_NEW " + t.target_id + " cls=" + t.target_class +
                       " pos=" + std::to_string(t.lat) + "," +
                       std::to_string(t.lng));
         std::vector<SvCommand> tc =
@@ -2418,17 +2424,17 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
         // continues existing targets under another tid: always reported
         // (not rate-limited) with the old tids, so whatever keyed on them
         // - missions, the event tgt, the GCS selection - can follow
-        const auto pv = diff.prev_tids.find(t.tid);
-        const bool rekey = pv != diff.prev_tids.end();
-        if (!m_wm.updateEmitDue(t.tid, now) && !rekey)
+        const auto pv = diff.previous_target_ids.find(t.target_id);
+        const bool rekey = pv != diff.previous_target_ids.end();
+        if (!m_world_model.updateEmitDue(t.target_id, now) && !rekey)
         {
             // 1/s per target: held, not dropped - the tick sends the
             // latest state once the window passes (the last change of a
             // burst must reach the missions)
-            m_wm_update_held.insert(t.tid);
+            m_world_model_update_held.insert(t.target_id);
             continue;
         }
-        m_wm_update_held.erase(t.tid);
+        m_world_model_update_held.erase(t.target_id);
         Json_de p = tpayload(t);
         std::string prev_line;
         if (rekey)
@@ -2437,16 +2443,17 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
             for (const std::string& old : pv->second)
                 prev_line += (prev_line.empty() ? " prev=" : ",") + old;
         }
-        journalAppend("WM_UPDATE " + t.tid + " pos=" +
+        journalAppend("WM_UPDATE " + t.target_id + " pos=" +
                       std::to_string(t.lat) + "," + std::to_string(t.lng) +
-                      " n=" + std::to_string(t.members.size()) + prev_line);
+                      " n=" + std::to_string(t.member_detection_ids.size()) +
+                      prev_line);
         std::vector<SvCommand> tc =
             onLocalEvent("sys.target_update", p, now);
         cmds.insert(cmds.end(), tc.begin(), tc.end());
     }
     for (const world::WmDiff::StateChange& sc : diff.stateChanged)
     {
-        journalAppend(std::string("WM_STATE ") + sc.target.tid + " " +
+        journalAppend(std::string("WM_STATE ") + sc.target.target_id + " " +
                       world::wmStateName(sc.to) + " by operator");
         Json_de p = tpayload(sc.target);
         p["from"] = world::wmStateName(sc.from);
@@ -2486,21 +2493,21 @@ void CSupervisor::onWorldDecision (const Json_de& ms, const std::string& sd)
             world::WmState st;
             if (tid.empty() || !world::wmStateParse(sts, st)) continue;
             world::WmDecision d;
-            d.tid_ref = tid;
-            d.st  = st;
-            d.t   = op.value("t", 0.0);
+            d.target_ref = tid;
+            d.state    = st;
+            d.fleet_ms = op.value("t", 0.0);
             // "by" = the author, kept when another GCS resends it (the
             // permission gate is the trust boundary); q its sequence
-            d.by  = op.value("by", sd);
-            d.q   = (op.contains("q") && op["q"].is_number())
-                  ? op["q"].get<int64_t>() : 0;
-            if (!m_wm.noteDecision(d)) continue;    // dedupes resends
+            d.author_party = op.value("by", sd);
+            d.author_sequence = (op.contains("q") && op["q"].is_number())
+                              ? op["q"].get<int64_t>() : 0;
+            if (!m_world_model.noteDecision(d)) continue;    // dedupes resends
             Json_de rec = world::CWorldModel::decisionJson(d);
             rec["k"] = "o";
             wmLogLocked(rec);
             changed = true;
         }
-        if (changed) m_wm_dirty = true;         // recompute on the tick
+        if (changed) m_world_model_dirty = true;         // recompute on the tick
     }
     execCommands(cmds);
 }
@@ -2511,23 +2518,27 @@ void CSupervisor::wmHeldUpdatesLocked (const int64_t now,
 {
     // rate-limited sys.target_update: emit the target's CURRENT state
     // once its 1/s window has passed (a merged-away tid just drops out)
-    for (auto it = m_wm_update_held.begin(); it != m_wm_update_held.end(); )
+    for (auto it = m_world_model_update_held.begin(); it != m_world_model_update_held.end(); )
     {
         const world::WmTarget* t = nullptr;
-        for (const world::WmTarget& x : m_wm.targets())
-            if (x.tid == *it) { t = &x; break; }
-        if (t == nullptr) { it = m_wm_update_held.erase(it); continue; }
-        if (!m_wm.updateEmitDue(t->tid, now)) { ++it; continue; }
-        journalAppend("WM_UPDATE " + t->tid + " pos=" +
-                      std::to_string(t->lat) + "," + std::to_string(t->lng) +
-                      " n=" + std::to_string(t->members.size()));
-        const Json_de p = {{"tid", t->tid}, {"cls", t->cls},
-                           {"pos", {t->lat, t->lng}}, {"unc_m", t->unc_m},
-                           {"conf", t->conf}, {"st", world::wmStateName(t->st)},
-                           {"n", t->members.size()}, {"srcs", t->srcs}};
+        for (const world::WmTarget& x : m_world_model.targets())
+            if (x.target_id == *it) { t = &x; break; }
+        if (t == nullptr) { it = m_world_model_update_held.erase(it); continue; }
+        if (!m_world_model.updateEmitDue(t->target_id, now)) { ++it; continue; }
+        journalAppend("WM_UPDATE " + t->target_id + " pos=" +
+                      std::to_string(t->lat) + "," +
+                      std::to_string(t->lng) +
+                      " n=" + std::to_string(t->member_detection_ids.size()));
+        const Json_de p = {{"tid", t->target_id}, {"cls", t->target_class},
+                           {"pos", {t->lat, t->lng}},
+                           {"unc_m", t->uncertainty_m},
+                           {"conf", t->confidence},
+                           {"st", world::wmStateName(t->state)},
+                           {"n", t->member_detection_ids.size()},
+                           {"srcs", t->member_sources}};
         std::vector<SvCommand> tc = onLocalEvent("sys.target_update", p, now);
         cmds.insert(cmds.end(), tc.begin(), tc.end());
-        it = m_wm_update_held.erase(it);
+        it = m_world_model_update_held.erase(it);
     }
 }
 
@@ -2547,24 +2558,71 @@ void CSupervisor::wmDivergenceLocked (const int64_t now)
         seen.insert(party);
         if (peer_wm == own)
         {
-            if (m_wm_diverged.erase(party))
+            if (m_world_model_diverged.erase(party))
                 journalAppend("WM_DIVERGE " + party + " cleared");
-            m_wm_diverge_since.erase(party);
+            m_world_model_diverge_since.erase(party);
             continue;
         }
         const int64_t since =
-            m_wm_diverge_since.emplace(party, now).first->second;
-        if (now - since >= 10000 && m_wm_diverged.insert(party).second)
+            m_world_model_diverge_since.emplace(party, now).first->second;
+        if (now - since >= 10000 && m_world_model_diverged.insert(party).second)
             journalAppend("WM_DIVERGE " + party);
     }
     // a peer that left the roster (lost) restarts its 10 s window when it
     // is back; a peer already reported diverged STAYS diverged until its
     // digest matches again - so the journal shows "WM_DIVERGE x cleared"
     // after the catch-up that fixed it (P4A-08 scenario 4)
-    for (auto it = m_wm_diverge_since.begin(); it != m_wm_diverge_since.end(); )
+    for (auto it = m_world_model_diverge_since.begin(); it != m_world_model_diverge_since.end(); )
     {
-        if (!seen.count(it->first)) it = m_wm_diverge_since.erase(it);
+        if (!seen.count(it->first)) it = m_world_model_diverge_since.erase(it);
         else ++it;
+    }
+}
+
+
+void CSupervisor::phaseDivergenceLocked (const int64_t now,
+                                         const bus::EvBusContext& ctx)
+{
+    // P4A-11: majority "ph" over the alive peers. A pre-P4A-11 peer
+    // sends none and does not vote; no votes = no majority = nothing to
+    // diverge from. Ties resolve deterministically (the smallest id -
+    // the diagnostic only needs stability, not fairness).
+    std::map<std::string, int> votes;
+    for (const std::string& party : m_roster.alive())
+    {
+        const Json_de* e = m_roster.entry(party);
+        if (e == nullptr || !e->is_object() ||
+            !e->contains("ph") || !(*e)["ph"].is_string())
+            continue;
+        ++votes[(*e)["ph"].get<std::string>()];
+    }
+    std::string majority;
+    int best = 0;
+    for (const auto& kv : votes)
+        if (kv.second > best) { best = kv.second; majority = kv.first; }
+
+    if (best == 0 || majority == m_core.phaseId())
+    {
+        // matching (or nobody reports a phase): the episode is over -
+        // a later mismatch starts a fresh 10 s window
+        m_phase_diverge_since = -1;
+        m_phase_diverged = false;
+        m_phase_diverge_majority.clear();
+        return;
+    }
+    if (majority != m_phase_diverge_majority)
+    {
+        // the majority itself moved (a peer entered a phase or left the
+        // considered set): restart the window on the new value
+        m_phase_diverge_majority = majority;
+        m_phase_diverge_since = now;
+        m_phase_diverged = false;
+    }
+    if (m_phase_diverge_since < 0) m_phase_diverge_since = now;
+    if (now - m_phase_diverge_since >= 10000 && !m_phase_diverged)
+    {
+        m_phase_diverged = true;
+        journalAppend("PHASE_DIVERGE " + ctx.self_party_id);
     }
 }
 
@@ -2576,12 +2634,12 @@ const std::string& CSupervisor::factDigestLocked ()
     // same convention as the "wm" digest: 16 hex of the SHA-256 over
     // the canonical coverage text (svSha256Hex returns "sha256:..." -
     // substr(7) drops the prefix)
-    if (m_fx_gen != m_facts.cover().generation() || m_fx_digest.empty())
+    if (m_fact_digest_generation != m_facts.cover().generation() || m_fact_digest.empty())
     {
-        m_fx_digest = svSha256Hex(m_facts.cover().encode()).substr(7, 16);
-        m_fx_gen    = m_facts.cover().generation();
+        m_fact_digest = svSha256Hex(m_facts.cover().encode()).substr(7, 16);
+        m_fact_digest_generation    = m_facts.cover().generation();
     }
-    return m_fx_digest;
+    return m_fact_digest;
 }
 
 
@@ -2628,25 +2686,25 @@ std::vector<bus::EvFactPeer> CSupervisor::factPeersLocked (
     {
         const Json_de* e = m_roster.entry(party);
         bus::EvFactPeer p;
-        p.party = party;
+        p.party_id = party;
         if (e && e->is_object())
         {
             if (e->contains("fx") && (*e)["fx"].is_string())
-                p.fx = (*e)["fx"].get<std::string>();
+                p.fact_digest = (*e)["fx"].get<std::string>();
             if (e->contains("fn") && (*e)["fn"].is_number())
-                p.fn = (*e)["fn"].get<int64_t>();
+                p.fact_count = (*e)["fn"].get<int64_t>();
         }
         listed.insert(party);
         out.push_back(std::move(p));
     }
     // known GCS parties: bound to the run but never roster-live (the GCS
     // does not send rosters) - asked after every vehicle
-    for (const std::string& party : ctx.bound)
-        if (!listed.count(party) && party != ctx.src)
+    for (const std::string& party : ctx.bound_parties)
+        if (!listed.count(party) && party != ctx.self_party_id)
         {
             bus::EvFactPeer p;
-            p.party = party;
-            p.gcs   = true;
+            p.party_id = party;
+            p.is_ground_station = true;
             out.push_back(std::move(p));
         }
     return out;
@@ -2656,19 +2714,19 @@ std::vector<bus::EvFactPeer> CSupervisor::factPeersLocked (
 void CSupervisor::factSyncTickLocked (const int64_t now,
                                       const bus::EvBusContext& ctx)
 {
-    if (!ctx.active || ctx.src.empty()) return;
+    if (!ctx.fleet_active || ctx.self_party_id.empty()) return;
 
     // responder side first: the paced replay queue (10/s per requester)
     // drains here; a queue that empties ends with sys.facts.done
     {
         std::string party;
         bus::SvEvEnvelope env;
-        while (m_fsync.pollServe(now, party, env))
+        while (m_fact_sync.pollServe(now, party, env))
             m_bus.sendFactReplay(env, party);
     }
-    for (const std::string& party : m_fsync.serveParties())
+    for (const std::string& party : m_fact_sync.serveParties())
     {
-        const int64_t sent = m_fsync.serveDone(party);
+        const int64_t sent = m_fact_sync.serveDone(party);
         if (sent >= 0)
         {
             m_bus.sendSys("sys.facts.done",
@@ -2687,14 +2745,14 @@ void CSupervisor::factSyncTickLocked (const int64_t now,
     const std::string my_fx = m_facts.cover().count() > 0
                               ? factDigestLocked() : "";
     const std::vector<bus::EvFactPeer> peers = factPeersLocked(ctx);
-    const std::string resp = m_fsync.nextResponder(peers, my_fx, now);
+    const std::string resp = m_fact_sync.nextResponder(peers, my_fx, now);
     if (resp.empty()) return;
     std::string resp_fx;
     for (const bus::EvFactPeer& p : peers)
-        if (p.party == resp) { resp_fx = p.fx; break; }
+        if (p.party_id == resp) { resp_fx = p.fact_digest; break; }
     m_bus.sendSys("sys.facts.req",
                   Json_de{{"have", m_facts.haveJson()}}, resp);
-    m_fsync.noteRequested(resp, resp_fx, now);
+    m_fact_sync.noteRequested(resp, resp_fx, now);
     journalAppend("FACT_REQ " + resp);
 }
 
@@ -2707,7 +2765,7 @@ void CSupervisor::factServeRequestLocked (const bus::SvEvEnvelope& e,
     if (st == SvEngineState::FAULT || st == SvEngineState::STOPPED)
         return;
     // at most one request per requester per 3 s
-    if (m_fsync.requestSpam(e.src, now))
+    if (m_fact_sync.requestSpam(e.src, now))
     {
         journalAppend("BUS_DROP rate sys.facts.req from " + e.src);
         return;
@@ -2738,16 +2796,16 @@ void CSupervisor::factServeRequestLocked (const bus::SvEvEnvelope& e,
         const world::WmDetection* d = wmDetection(*did);
         if (d != nullptr) envs.push_back(factEnvelopeFor(*d, ctx));
     }
-    m_fsync.queueServe(e.src, std::move(envs));
+    m_fact_sync.queueServe(e.src, std::move(envs));
 }
 
 
 const world::WmDetection* CSupervisor::wmDetection (const std::string& id) const
 {
-    const auto it = m_wm.detections().find(id);
-    if (it != m_wm.detections().end()) return &it->second;
-    const auto tt = m_wm.tombstones().find(id);
-    return tt == m_wm.tombstones().end() ? nullptr : &tt->second;
+    const auto it = m_world_model.detections().find(id);
+    if (it != m_world_model.detections().end()) return &it->second;
+    const auto tt = m_world_model.tombstones().find(id);
+    return tt == m_world_model.tombstones().end() ? nullptr : &tt->second;
 }
 
 
@@ -2756,20 +2814,21 @@ bus::SvEvEnvelope CSupervisor::factEnvelopeFor (const world::WmDetection& d,
 {
     bus::SvEvEnvelope e;
     e.v     = 1;
-    e.op    = ctx.op;
-    e.oh    = ctx.op_hash;
-    e.run   = ctx.run;
+    e.op    = ctx.operation_name;
+    e.oh    = ctx.operation_hash;
+    e.run   = ctx.run_id;
     e.id    = d.id;
-    e.src   = d.src;
-    e.seq   = d.fq > 0 ? d.fq : 1;    // replayed seq is not consumed
-    e.t     = (int64_t) d.t;
+    e.src   = d.source_party;
+    e.seq   = d.fact_sequence > 0 ? d.fact_sequence : 1; // replayed seq is
+                                                       // not consumed
+    e.t     = (int64_t) d.fleet_ms;
     e.age   = 0;
     e.ttl_s = 86400;
-    e.n     = d.n;
-    e.p     = d.p.is_object() ? d.p : Json_de::object();
-    e.tgt   = d.cls;
+    e.n     = d.event_name;
+    e.p     = d.payload.is_object() ? d.payload : Json_de::object();
+    e.tgt   = d.target_class;
     e.st    = 1;
-    e.fq    = d.fq;
+    e.fq    = d.fact_sequence;
     e.ack   = true;
     return e;
 }
@@ -2780,14 +2839,14 @@ bus::SvEvEnvelope CSupervisor::factEnvelopeFor (const SvFact& f,
 {
     bus::SvEvEnvelope e;
     e.v     = 1;
-    e.op    = ctx.op;
-    e.oh    = ctx.op_hash;
-    e.run   = ctx.run;
+    e.op    = ctx.operation_name;
+    e.oh    = ctx.operation_hash;
+    e.run   = ctx.run_id;
     e.id    = f.id.empty() ? bus::evMakeUuid4() : f.id;
-    e.src   = f.src;
+    e.src   = f.source_party;
     e.role  = f.role;
-    e.seq   = f.fq > 0 ? f.fq : 1;
-    e.t     = f.t;
+    e.seq   = f.fact_sequence > 0 ? f.fact_sequence : 1;
+    e.t     = f.fleet_time_ms;
     e.age   = 0;
     e.ttl_s = 86400;
     e.n     = f.name;
@@ -2799,7 +2858,7 @@ bus::SvEvEnvelope CSupervisor::factEnvelopeFor (const SvFact& f,
     else
         e.p = Json_de::object();
     e.st    = 1;
-    e.fq    = f.fq;
+    e.fq    = f.fact_sequence;
     e.ack   = true;
     return e;
 }
@@ -2814,20 +2873,20 @@ void CSupervisor::factsRebuildLocked ()
     const bus::EvBusContext ctx = busContextLocked();
     for (const SvFact& f : m_core.evidence().stickyFacts())
         m_facts.note(factEnvelopeFor(f, ctx));
-    for (const auto& kv : m_wm.detections())
+    for (const auto& kv : m_world_model.detections())
         m_facts.note(factEnvelopeFor(kv.second, ctx));
-    m_fx_digest.clear();                // the cover may have grown
+    m_fact_digest.clear();                // the cover may have grown
 }
 
 
 void CSupervisor::factsResetLocked ()
 {
     m_facts.clear();
-    m_fsync.clear();
+    m_fact_sync.clear();
     m_fact_diverge_since.clear();
     m_fact_diverged.clear();
-    m_fx_digest.clear();
-    m_fx_gen = 0;
+    m_fact_digest.clear();
+    m_fact_digest_generation = 0;
 }
 
 
@@ -2842,29 +2901,29 @@ std::string CSupervisor::wmLogPath () const
 const std::string& CSupervisor::wmDigestLocked ()
 {
     // the table changes far less often than the roster/status read it
-    if (m_wm_digest_gen != m_wm.generation() || m_wm_digest.empty())
+    if (m_world_model_digest_generation != m_world_model.generation() || m_world_model_digest.empty())
     {
-        m_wm_digest     = svSha256Hex(m_wm.digestInput()).substr(7, 16);
-        m_wm_digest_gen = m_wm.generation();
+        m_world_model_digest     = svSha256Hex(m_world_model.digestInput()).substr(7, 16);
+        m_world_model_digest_generation = m_world_model.generation();
     }
-    return m_wm_digest;
+    return m_world_model_digest;
 }
 
 
 void CSupervisor::wmResetLocked ()
 {
-    m_wm.reset();
-    m_wm_dirty = false;
-    m_wm_update_held.clear();
-    m_wm_log_pending.clear();
-    m_wm_log_reset = true;          // next flush starts a fresh log
-    m_wm_log_lines = 0;
+    m_world_model.reset();
+    m_world_model_dirty = false;
+    m_world_model_update_held.clear();
+    m_world_model_log_pending.clear();
+    m_world_model_log_reset = true;          // next flush starts a fresh log
+    m_world_model_log_lines = 0;
 }
 
 
 void CSupervisor::wmLogLocked (const Json_de& rec)
 {
-    m_wm_log_pending.push_back(rec.dump());
+    m_world_model_log_pending.push_back(rec.dump());
 }
 
 
@@ -2872,35 +2931,35 @@ CSupervisor::WmLogFlush CSupervisor::wmTakeLogLocked ()
 {
     WmLogFlush f;
     const std::string run = m_core.hasPackage() ? m_core.runId() : "";
-    if (m_wm_log_reset)
+    if (m_world_model_log_reset)
     {
         // a new world: truncate to the header (or drop the file when
         // there is no run to log)
-        m_wm_log_reset = false;
+        m_world_model_log_reset = false;
         f.mode  = run.empty() ? WmLogFlush::REMOVE : WmLogFlush::REWRITE;
         f.lines.push_back(Json_de{{"k", "h"}, {"v", 1}, {"run", run}}.dump());
-        m_wm_log_lines = 1;
+        m_world_model_log_lines = 1;
     }
-    else if (m_wm_log_lines > SV_WM_LOG_COMPACT_MIN &&
-             m_wm_log_lines + m_wm_log_pending.size() >
-                 2 * (m_wm.detectionCount() + m_wm.tombstoneCount() +
-                      m_wm.decisionCount()) + 1)
+    else if (m_world_model_log_lines > SV_WM_LOG_COMPACT_MIN &&
+             m_world_model_log_lines + m_world_model_log_pending.size() >
+                 2 * (m_world_model.detectionCount() + m_world_model.tombstoneCount() +
+                      m_world_model.decisionCount()) + 1)
     {
         // compaction: the log grew past twice the live state - rewrite
         // it as one snapshot (atomic tmp + rename)
         f.mode = WmLogFlush::REWRITE;
         f.lines.push_back(Json_de{{"k", "h"}, {"v", 1}, {"run", run}}.dump());
-        for (const Json_de& r : m_wm.logRecords()) f.lines.push_back(r.dump());
-        m_wm_log_pending.clear();
-        m_wm_log_lines = f.lines.size();
+        for (const Json_de& r : m_world_model.logRecords()) f.lines.push_back(r.dump());
+        m_world_model_log_pending.clear();
+        m_world_model_log_lines = f.lines.size();
         return f;
     }
-    if (f.mode == WmLogFlush::REMOVE) { m_wm_log_pending.clear(); return f; }
-    if (m_wm_log_pending.empty()) return f;
+    if (f.mode == WmLogFlush::REMOVE) { m_world_model_log_pending.clear(); return f; }
+    if (m_world_model_log_pending.empty()) return f;
     if (f.mode == WmLogFlush::NONE) f.mode = WmLogFlush::APPEND;
-    m_wm_log_lines += m_wm_log_pending.size();
-    for (std::string& l : m_wm_log_pending) f.lines.push_back(std::move(l));
-    m_wm_log_pending.clear();
+    m_world_model_log_lines += m_world_model_log_pending.size();
+    for (std::string& l : m_world_model_log_pending) f.lines.push_back(std::move(l));
+    m_world_model_log_pending.clear();
     return f;
 }
 
@@ -2922,7 +2981,9 @@ void CSupervisor::wmWriteLog (const WmLogFlush& f)
             std::string body;
             for (const std::string& l : f.lines) { body += l; body += '\n'; }
             if (!svAtomicWriteFile(path, body))
+            {
                 PLOG(plog::error) << "CSupervisor: cannot write " << path;
+            }
             return;
         }
         case WmLogFlush::APPEND:
@@ -2930,7 +2991,9 @@ void CSupervisor::wmWriteLog (const WmLogFlush& f)
             std::ofstream out(path, std::ios::app);
             for (const std::string& l : f.lines) out << l << '\n';
             if (!out)
+            {
                 PLOG(plog::error) << "CSupervisor: cannot append " << path;
+            }
             return;
         }
     }
@@ -2954,11 +3017,11 @@ void CSupervisor::wmReplayLogLocked (const std::string& run)
     }
     if (!ok)
     {
-        m_wm_log_reset = true;
-        m_wm_log_lines = 0;
+        m_world_model_log_reset = true;
+        m_world_model_log_lines = 0;
         // a snapshot restored from the run file (older format) must land
         // in the fresh log, or the next reboot would lose it
-        for (const Json_de& r : m_wm.logRecords()) wmLogLocked(r);
+        for (const Json_de& r : m_world_model.logRecords()) wmLogLocked(r);
         return;
     }
     while (std::getline(in, line))
@@ -2970,17 +3033,17 @@ void CSupervisor::wmReplayLogLocked (const std::string& run)
         world::WmDetection d;
         world::WmDecision o;
         if (k == "d" && world::CWorldModel::detectionFromJson(r, d))
-            m_wm.noteDetection(d);
+            m_world_model.noteDetection(d);
         else if (k == "t" && world::CWorldModel::detectionFromJson(r, d))
-            m_wm.restoreTombstone(d);
+            m_world_model.restoreTombstone(d);
         else if (k == "x")
-            m_wm.noteTombstone(r.value("id", ""));
+            m_world_model.noteTombstone(r.value("id", ""));
         else if (k == "o" && world::CWorldModel::decisionFromJson(r, o))
-            m_wm.noteDecision(o);
+            m_world_model.noteDecision(o);
     }
-    m_wm.recompute();               // the restored table: no events
-    m_wm_log_reset = false;
-    m_wm_log_lines = lines;
+    m_world_model.recompute();               // the restored table: no events
+    m_world_model_log_reset = false;
+    m_world_model_log_lines = lines;
 }
 
 
@@ -2994,10 +3057,10 @@ void CSupervisor::onServerTimePush (const int64_t ts_ms)
         ++m_ping_burst_id;
         m_ping_burst_left = SV_PING_BURST_N;
         m_ping_burst_next = now;
-        const int tq = m_clock.tq(now);
-        if (tq != m_clock_tq_last)
+        const int clock_quality = m_clock.clockQuality(now);
+        if (clock_quality != m_clock_quality_last)
         {
-            m_clock_tq_last = tq;
+            m_clock_quality_last = clock_quality;
             clockJournalLocked(now);
         }
     }
@@ -3012,10 +3075,10 @@ void CSupervisor::onServerPong (const int64_t tx_mono_ms,
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const int64_t now = nowMs();
         m_clock.onPong(tx_mono_ms, now, ts_ms, burst_id);
-        const int tq = m_clock.tq(now);
-        if (tq != m_clock_tq_last)
+        const int clock_quality = m_clock.clockQuality(now);
+        if (clock_quality != m_clock_quality_last)
         {
-            m_clock_tq_last = tq;
+            m_clock_quality_last = clock_quality;
             clockJournalLocked(now);
         }
     }
@@ -3034,7 +3097,7 @@ std::vector<SvCommand> CSupervisor::onLocalEvent (const std::string& name,
     // LOCAL events - never republished as 1090 (each vehicle decides
     // for itself).
     SvEventMeta meta;
-    meta.src = "self";
+    meta.source_party = "self";
     std::vector<SvCommand> cmds =
         m_core.onEvent(name, payload, "self", now_ms, meta);
     std::vector<SvCommand> sc =
@@ -3054,23 +3117,29 @@ void CSupervisor::rosterNoteLocked (const Json_de& ms,
                                     std::vector<SvCommand>& cmds)
 {
     const bus::EvBusContext ctx = busContextLocked();
-    m_roster.setScope(ctx.active ? ctx.op_hash : "", ctx.run, ctx.src,
+    m_roster.setScope(ctx.fleet_active ? ctx.operation_hash : "", ctx.run_id, ctx.self_party_id,
                       m_core.engineState() == SvEngineState::READY);
-    for (const bus::EvRosterTransition& tr : m_roster.note(ms, sd, now))
+    const std::vector<bus::EvRosterTransition> transitions =
+        m_roster.note(ms, sd, now);
+    // P4A-11: an accepted roster frame is proof a bound peer is still
+    // reachable - the fleet comm_lost gate needs it (server down AND
+    // peers silent); note() rejects anything out of scope/binding
+    if (m_roster.entry(sd) != nullptr) m_core.setPeerHeardMs(now);
+    for (const bus::EvRosterTransition& tr : transitions)
     {
         // note() emits -> ALIVE only: from STALE a plain recovery (journal
         // line, no event), from LOST a "back" (catch-up + sys.peer_back)
         if (tr.from != bus::EvPeerState::LOST)
         {
-            journalAppend("ROSTER " + tr.party + " alive" +
+            journalAppend("ROSTER " + tr.party_id + " alive" +
                           (tr.role.empty() ? "" : " role=" + tr.role));
             continue;
         }
-        journalAppend("ROSTER " + tr.party + " back" +
+        journalAppend("ROSTER " + tr.party_id + " back" +
                       (tr.role.empty() ? "" : " role=" + tr.role));
-        m_bus.onPartyBack(tr.party);        // P4A-05 catch-up resends
+        m_bus.onPartyBack(tr.party_id);        // P4A-05 catch-up resends
         std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
-            {{"party", tr.party}, {"role", tr.role}}, now);
+            {{"party", tr.party_id}, {"role", tr.role}}, now);
         cmds.insert(cmds.end(), pc.begin(), pc.end());
     }
 }
@@ -3084,14 +3153,14 @@ void CSupervisor::rosterTickLocked (const int64_t now,
     const bool ready = (st == SvEngineState::READY);
     // the peer table is scoped to the operation (oh): a new run keeps
     // the peers so one that vanished before START still turns LOST
-    m_roster.setScope(ctx.active ? ctx.op_hash : "", ctx.run, ctx.src,
+    m_roster.setScope(ctx.fleet_active ? ctx.operation_hash : "", ctx.run_id, ctx.self_party_id,
                       ready);
 
     // peer state sweep: ROSTER journal lines + the local sys.peer_*
     // events on the lost/back edges
     for (const bus::EvRosterTransition& tr : m_roster.tick(now))
     {
-        journalAppend("ROSTER " + tr.party + " " +
+        journalAppend("ROSTER " + tr.party_id + " " +
                       (tr.to == bus::EvPeerState::LOST ? "lost" :
                        tr.to == bus::EvPeerState::STALE ? "stale" :
                        tr.from == bus::EvPeerState::LOST ? "back" :
@@ -3100,15 +3169,15 @@ void CSupervisor::rosterTickLocked (const int64_t now,
         if (tr.to == bus::EvPeerState::LOST)
         {
             std::vector<SvCommand> pc = onLocalEvent("sys.peer_lost",
-                {{"party", tr.party}, {"role", tr.role}}, now);
+                {{"party", tr.party_id}, {"role", tr.role}}, now);
             cmds.insert(cmds.end(), pc.begin(), pc.end());
         }
         else if (tr.to == bus::EvPeerState::ALIVE &&
                  tr.from == bus::EvPeerState::LOST)
         {
-            m_bus.onPartyBack(tr.party);    // P4A-05 catch-up resends
+            m_bus.onPartyBack(tr.party_id);    // P4A-05 catch-up resends
             std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
-                {{"party", tr.party}, {"role", tr.role}}, now);
+                {{"party", tr.party_id}, {"role", tr.role}}, now);
             cmds.insert(cmds.end(), pc.begin(), pc.end());
         }
     }
@@ -3116,37 +3185,51 @@ void CSupervisor::rosterTickLocked (const int64_t now,
     // send side: while READY/RUNNING/PAUSED (a paused unit still
     // announces itself or its peers mark it lost); never before the
     // package or after COMPLETED/STOPPED
-    const bool rostering = ctx.active &&
+    const bool rostering = ctx.fleet_active &&
         (ready || st == SvEngineState::RUNNING ||
          st == SvEngineState::PAUSED);
     if (!rostering)
     {
-        m_roster_sig.clear();
-        m_wm_diverge_since.clear();
-        m_wm_diverged.clear();
+        m_roster_signature.clear();
+        m_world_model_diverge_since.clear();
+        m_world_model_diverged.clear();
         m_fact_diverge_since.clear();
         m_fact_diverged.clear();
+        m_phase_diverge_since = -1;   // P4A-11: no rostering = no majority
+        m_phase_diverged = false;
+        m_phase_diverge_majority.clear();
         return;
     }
     // P4A-08: digest mismatch watch - only in a live run (READY carries
     // the previous run's table and accepts peers of any run)
     if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
+    {
         wmDivergenceLocked(now);
+        // P4A-11: our phase vs the alive-peers majority (diagnostic)
+        phaseDivergenceLocked(now, ctx);
+    }
     else
     {
-        m_wm_diverge_since.clear();
-        m_wm_diverged.clear();
+        m_world_model_diverge_since.clear();
+        m_world_model_diverged.clear();
+        m_phase_diverge_since = -1;
+        m_phase_diverged = false;
+        m_phase_diverge_majority.clear();
     }
     // P4F-03: the fact watch runs in READY too - a late unit starts
     // catching up on peer facts before START commits
     factDivergenceLocked(now);
     factSyncTickLocked(now, ctx);
+    // P4A-11: the phase + op-end ride the signature - entering a phase
+    // or ending the op sends a change-burst roster at once
     const std::string sig = std::string(svEngineStateName(st)) + "|" +
                             m_core.activeMissionId() + "|" +
-                            svMissionStateName(m_core.missionState());
-    const bool changed = sig != m_roster_sig;
-    m_roster_sig = sig;
-    const int64_t period = (int64_t) (1000.0 / m_cfg_roster_hz);
+                            svMissionStateName(m_core.missionState()) +
+                            "|" + m_core.phaseId() +
+                            (m_core.opEnded() ? "|e" : "");
+    const bool changed = sig != m_roster_signature;
+    m_roster_signature = sig;
+    const int64_t period = (int64_t) (1000.0 / m_cfg_roster_rate_hz);
     if (changed && now - m_roster_burst_ms >= SV_ROSTER_CHANGE_MS)
     {
         m_roster_burst_ms = now;
@@ -3175,28 +3258,33 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     const ANDRUAV_UNIT_INFO&     ui  = me.getUnitInfo();
     const ANDRUAV_UNIT_LOCATION& loc = me.getUnitLocationInfo();
 
-    const int tq = m_clock.tq(now);
+    const int clock_quality = m_clock.clockQuality(now);
     // compact on purpose (a heartbeat every 5 s to every peer): the op
     // hash travels short, values are rounded, and fields at their default
     // are left out - receivers read a missing bat as -1, fly/arm as
     // false, mis/mst as none, hz as 0.2, t/terr as "no fleet time"
-    Json_de ms = {{"v", 1}, {"op", ctx.op}, {"oh", bus::evOhShort(ctx.op_hash)},
-                  {"run", ctx.run}, {"src", ctx.src}, {"role", ctx.role},
+    Json_de ms = {{"v", 1}, {"op", ctx.operation_name},
+                  {"oh", bus::evOhShort(ctx.operation_hash)},
+                  {"run", ctx.run_id}, {"src", ctx.self_party_id}, {"role", ctx.role},
                   {"st",  svEngineStateName(m_core.engineState())},
-                  {"tq",  tq}};
+                  {"tq",  clock_quality}};
     const std::string mis = m_core.activeMissionId();
     if (!mis.empty())
     {
         ms["mis"] = mis;
         ms["mst"] = svMissionStateName(m_core.missionState());
     }
-    if (m_health_bat >= 0) ms["bat"] = m_health_bat;
+    // P4A-11: the operation phase + end ride the roster - peers compare
+    // progress (PHASE_DIVERGE) and the GCS shows the phase banner
+    if (!m_core.phaseId().empty()) ms["ph"] = m_core.phaseId();
+    if (m_core.opEnded()) ms["oend"] = true;
+    if (m_health_battery_pct >= 0) ms["bat"] = m_health_battery_pct;
     if (ui.is_flying) ms["fly"] = true;
     if ((ui.armed_status & 0x02) != 0) ms["arm"] = true;
     // our send rate: receivers derive stale/lost from it
-    if (m_cfg_roster_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
-        ms["hz"] = m_cfg_roster_hz;
-    if (tq >= 1)
+    if (m_cfg_roster_rate_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
+        ms["hz"] = m_cfg_roster_rate_hz;
+    if (clock_quality >= 1)
     {
         ms["t"]    = m_clock.nowFleet(now);
         ms["terr"] = m_clock.errMs(now);
@@ -3246,7 +3334,7 @@ void CSupervisor::rosterSendLocked (const int64_t now,
             if (!missions.empty()) ms["sensors"] = missions;
         }
     }
-    m_bus_sendq.push(bus::EvSendPrio::EVENT,
+    m_bus_send_queue.push(bus::EvSendPrio::EVENT,
                      Json_de{{"mt", TYPE_AndruavMessage_DE_ROSTER},
                              {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
                              {"ms", std::move(ms)}});
@@ -3264,7 +3352,7 @@ void CSupervisor::clockJournalLocked (const int64_t now)
     const int64_t unix_ms = (int64_t) std::chrono::duration_cast<
         std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-    std::string line = "CLOCK tq=" + std::to_string(m_clock.tq(now)) +
+    std::string line = "CLOCK tq=" + std::to_string(m_clock.clockQuality(now)) +
         " err_ms=" + std::to_string(m_clock.errMs(now)) +
         " fleet_minus_unix_ms=" + std::to_string(fleet - unix_ms);
     if (m_health_gps_ms > 0)
@@ -3275,10 +3363,10 @@ void CSupervisor::clockJournalLocked (const int64_t now)
 
 void CSupervisor::clockTickLocked (const int64_t now)
 {
-    const int tq = m_clock.tq(now);
-    if (tq != m_clock_tq_last)
+    const int clock_quality = m_clock.clockQuality(now);
+    if (clock_quality != m_clock_quality_last)
     {
-        m_clock_tq_last = tq;
+        m_clock_quality_last = clock_quality;
         clockJournalLocked(now);            // every tq change (T4)
         m_clock_log_ms = now;
         return;
@@ -3334,7 +3422,7 @@ bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
             allow_fleet, m_bus.isActive(),
             st == SvEngineState::RUNNING || st == SvEngineState::PAUSED,
             m_core.package().declaresEvent(name));
-        op = m_core.package().op;
+        op = m_core.package().operation_name;
     }
     if (!republish)
     {
@@ -3520,10 +3608,13 @@ void CSupervisor::onTick ()
         // P4A-10: fresh cond inputs - the fleet clock snapshot both
         // lanes evaluate time_at/at_ms against, and our party id for
         // the peers view's no-binding fallback
-        m_gate_peers.self_party = de::CAndruavUnitMe::getInstance()
+        m_gate_peers.self_party_id = de::CAndruavUnitMe::getInstance()
                                     .getUnitInfo().party_id;
-        m_core.setFleetClock(m_clock.tq(now), m_clock.offset());
-        m_sensor_lane.setFleetClock(m_clock.tq(now), m_clock.offset());
+        m_core.setFleetClock(m_clock.clockQuality(now), m_clock.offset());
+        m_sensor_lane.setFleetClock(m_clock.clockQuality(now), m_clock.offset());
+        // P4A-11: fleet comm_lost = server down AND silent peers - the
+        // core's tick reads the roster's freshest rx stamp
+        m_core.setPeerHeardMs(m_roster.lastHeardMs());
         cmds = m_core.onTick(now);
         // SU-02: the sensor lane ticks with the engine - step deadlines,
         // repeat pacing, suspended-slot rechecks. Runs in PAUSED too:
@@ -3546,7 +3637,7 @@ void CSupervisor::onTick ()
         // P2-08: an upload_start whose result never arrives (the adapter
         // itself bounds the action at 20 s, so past the deadline the
         // result was lost) must not leave the seq-report drop gate stuck
-        // forever - release it so the FC's reports flow again. m_loaded
+        // forever - release it so the FC's reports flow again. m_loaded_segment
         // may be stale now; the desync check on the next report decides.
         if (m_upload_pending.active && now > m_upload_pending.deadline_ms)
         {
@@ -3585,7 +3676,7 @@ void CSupervisor::onTick ()
                                       : "resync:no_fc_report";
                 std::vector<SvCommand> rc = m_core.onRestoreRun(
                     m_resync.saved, m_resync.fc_mode, m_resync.armed,
-                    m_resync.flying, m_resync.cur_seq, why, now);
+                    m_resync.flying, m_resync.current_seq, why, now);
                 cmds.insert(cmds.end(), rc.begin(), rc.end());
             }
             resync_saved = m_resync.saved;
@@ -3597,7 +3688,7 @@ void CSupervisor::onTick ()
         {
             const bool op_reply = m_start_check.op_reply;
             const std::string who = m_start_check.sender;
-            const std::string run = m_start_check.run;
+            const std::string run = m_start_check.run_id;
             m_start_check.active = false;
             if (op_reply)
                 opReply(who, svOpReplyFail(run, "FC mission check timed out"));
@@ -3608,12 +3699,12 @@ void CSupervisor::onTick ()
         // on the local clock for the start_in_ms fallback, tq 0)
         if (m_op_sched.active)
         {
-            const bool due = m_op_sched.rel
-                ? (now >= m_op_sched.fire_at_ms)
-                : (m_clock.nowFleet(now) >= m_op_sched.fleet_ms);
+            const bool due = m_op_sched.relative
+                ? (now >= m_op_sched.fire_at_mono_ms)
+                : (m_clock.nowFleet(now) >= m_op_sched.start_fleet_ms);
             if (due)
             {
-                op_fire_run     = m_op_sched.run;
+                op_fire_run     = m_op_sched.run_id;
                 op_fire_mission = m_op_sched.mission;
                 op_fire_sender  = m_op_sched.sender;
                 m_op_sched.active = false;
@@ -3653,11 +3744,11 @@ void CSupervisor::onTick ()
         // P3-03: capability dispatch state is package-scoped - drop it
         // lazily once the package goes away (unload paths all lead here)
         if (!m_core.hasPackage() &&
-            (!m_invokes.empty() || !m_state_seen.empty()))
+            (!m_invokes.empty() || !m_module_state_seen.empty()))
         {
             m_invokes.clear();
-            m_state_seen.clear();
-            m_state_journal_ms.clear();
+            m_module_state_seen.clear();
+            m_module_state_journal_ms.clear();
         }
 
         // P4A-04: bus housekeeping - flush held events past the 2 s gap
@@ -3667,9 +3758,9 @@ void CSupervisor::onTick ()
         if (m_bus.consumeDirty()) m_persist_dirty = true;
 
         // P4A-08 W8: one recompute per tick for whatever arrived since
-        if (m_wm_dirty)
+        if (m_world_model_dirty)
         {
-            m_wm_dirty = false;
+            m_world_model_dirty = false;
             wmRecomputeLocked(now, cmds);
         }
         wmHeldUpdatesLocked(now, cmds);
@@ -3784,11 +3875,11 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
             {
                 Json_de items = Json_de::array();
                 for (const SvFcItem& it : c.items)
-                    items.push_back({{"c", it.c},
-                                     {"ft", it.ft},
-                                     {"mv", Json_de::array({it.mv[0], it.mv[1], it.mv[2],
-                                                            it.mv[3], it.mv[4], it.mv[5],
-                                                            it.mv[6]})}});
+                    items.push_back({{"c", it.command},
+                                     {"ft", it.frame},
+                                     {"mv", Json_de::array({it.params[0], it.params[1], it.params[2],
+                                                            it.params[3], it.params[4], it.params[5],
+                                                            it.params[6]})}});
                 sendNavAction({{"a", "load"}, {"id", c.nav_id},
                                {"hash", c.hash}, {"items", items}});
             }
@@ -3806,7 +3897,7 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     const SvNavPlan plan = svNavPlanForSeq(
-                        m_core.package(), m_paged, m_loaded, c.seq);
+                        m_core.package(), m_paged, m_loaded_segment, c.seq);
                     if (plan.upload)
                     {
                         m_upload_pending = {true, c.nav_id,
@@ -3865,10 +3956,10 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     m_paged = false;
-                    m_loaded = SvLoadedSegment();
+                    m_loaded_segment = SvLoadedSegment();
                     m_upload_pending.active = false;
                     m_core.setPagedUploads(false);
-                    needs_fcb = m_pkg_needs_fcb;
+                    needs_fcb = m_package_needs_fc;
                 }
                 // SU-02: a static package has no nav adapter to unload
                 if (needs_fcb)
@@ -3896,7 +3987,7 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     std::string note;
                     Json_de on_end = svGuidedOnEnd(m_core.package(), m_paged,
-                                                   m_loaded, c.on_end_seq, note);
+                                                   m_loaded_segment, c.on_end_seq, note);
                     if (!note.empty())
                         journalAppend("guided on_end: " + note);
                     if (!on_end.is_object())
@@ -4166,6 +4257,31 @@ void CSupervisor::dispatchLegacyAction (const SvRow& row, const SvActionDispatch
 
 void CSupervisor::emitEvent (const SvCommand& c)
 {
+    // P4A-11: reserved sys.* emits (sys.phase_entered, sys.op_end) are
+    // LOCAL signals - they feed both lanes like a delivered envelope but
+    // never ride a wire (each vehicle computes its own; the roster's
+    // "ph"/"oend" carry the state to peers instead)
+    if (c.name.rfind("sys.", 0) == 0)
+    {
+        std::vector<SvCommand> cmds;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = onLocalEvent(c.name, c.payload, nowMs());
+            if (c.name == "sys.op_end")
+            {
+                // the lane just ran its on_exit drain (onLocalEvent);
+                // A2 completion may now apply: a static package ends
+                // here, a hybrid already disarmed ends here too
+                m_sensor_stopped = true;
+                std::vector<SvCommand> dc =
+                    m_core.onOpEndLaneDrained(nowMs());
+                cmds.insert(cmds.end(), dc.begin(), dc.end());
+            }
+        }
+        execCommands(cmds);
+        return;
+    }
+
     const std::string wire_name = svEventWireName(c.name);
     const bool v1_wire = (wire_name != c.name);   // "v1.<int>" -> "<int>"
 
@@ -4211,7 +4327,7 @@ void CSupervisor::emitEvent (const SvCommand& c)
     std::string op;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        op = m_core.package().op;
+        op = m_core.package().operation_name;
     }
     Json_de ms = {{"d", wire_name}, {"n", c.nonce}, {"sc", op}, {"ed", c.payload}};
 
@@ -4228,7 +4344,7 @@ void CSupervisor::emitEvent (const SvCommand& c)
     //    tagged with the envelope id so fleet peers skip the twin
     if (legs.to_units)
         sendLegacyEventTwin(wire_name, c.nonce, op, c.payload,
-                            legs.tag_eid ? eid : std::string());
+                            legs.tag_event_id ? eid : std::string());
 }
 
 
@@ -4243,7 +4359,7 @@ void CSupervisor::sendStatus ()
         if (m_core.hasPackage())
         {
             j["pkg_hash"] = pkg.hash;
-            j["op"] = pkg.op;
+            j["op"] = pkg.operation_name;
             j["role"] = pkg.role;
             // the activate-able mission ids - the GCS dropdown must not
             // depend on a locally loaded op doc (home page vs planning)
@@ -4260,10 +4376,10 @@ void CSupervisor::sendStatus ()
             if (pkg.has_fleet)
             {
                 Json_de via = Json_de::object();
-                for (const auto& kv : m_bus.m_via) via[kv.first] = kv.second;
-                j["bus"] = {{"out", m_bus.m_out}, {"in", m_bus.m_in},
-                            {"dup", m_bus.m_dup}, {"drop", m_bus.m_drop},
-                            {"gap", m_bus.m_gap}, {"via", via},
+                for (const auto& kv : m_bus.m_received_via) via[kv.first] = kv.second;
+                j["bus"] = {{"out", m_bus.m_events_out}, {"in", m_bus.m_events_in},
+                            {"dup", m_bus.m_duplicates}, {"drop", m_bus.m_drops},
+                            {"gap", m_bus.m_gaps}, {"via", via},
                             // P4A-05: delivery tracking; "sq" documents
                             // the active send path (private queue until
                             // global TASK-07 lands)
@@ -4272,14 +4388,14 @@ void CSupervisor::sendStatus ()
                             {"undel", m_bus.undeliveredJson()},
                             {"avg_delivery_ms", m_bus.avgDeliveryMs()},
                             {"sq", "bus"},
-                            {"sq_len", (int64_t) m_bus_sendq.size()},
-                            {"sq_drop", m_bus_sendq.dropped()}};
+                            {"sq_len", (int64_t) m_bus_send_queue.size()},
+                            {"sq_drop", m_bus_send_queue.dropped()}};
                 // P4A-08 W9: the world model as this vehicle sees it -
                 // the GCS warns on a vehicle-vs-vehicle divergence
                 Json_de div = Json_de::array();
-                for (const std::string& p : m_wm_diverged) div.push_back(p);
-                j["wm"] = {{"n", (int64_t) m_wm.targets().size()},
-                           {"det", (int64_t) m_wm.detectionCount()},
+                for (const std::string& p : m_world_model_diverged) div.push_back(p);
+                j["wm"] = {{"n", (int64_t) m_world_model.targets().size()},
+                           {"det", (int64_t) m_world_model.detectionCount()},
                            {"dg", wmDigestLocked()},
                            {"div", div}};
                 // P4F-02: the sticky evidence this unit holds
@@ -4293,9 +4409,15 @@ void CSupervisor::sendStatus ()
         // P4A-09: a bound-but-not-started unit still reports its
         // prepared run so a second deploy marks it busy
         if (j["run"].get<std::string>().empty() && m_op_bound)
-            j["run"] = m_op_run;
+            j["run"] = m_op_run_id;
         j["mis"] = m_core.activeMissionId();
         j["mst"] = svMissionStateName(m_core.missionState());
+        // P4A-11: the operation phase, the ended flag and the majority
+        // comparison for the fleet banner (compact: absent at default)
+        if (!m_core.phaseId().empty()) j["ph"] = m_core.phaseId();
+        if (m_core.opEnded()) j["oend"] = true;
+        if (m_phase_diverged)
+            j["ph_div"] = {{"maj", m_phase_diverge_majority}};
         j["step"] = m_core.currentStep();
         j["seq"] = m_core.currentSeq();
         // SU-02: sensor-lane slots for the GCS - absent on a flight-only
@@ -4374,9 +4496,9 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
         {
             const SvFcItem& it = pkg.fc_items[seq - 1];
             const SvRow* row = pkg.rowBySeq(seq);
-            items.push_back({{"s", seq}, {"c", it.c}, {"ft", it.ft},
-                             {"mv", Json_de::array({it.mv[0], it.mv[1], it.mv[2], it.mv[3],
-                                                    it.mv[4], it.mv[5], it.mv[6]})},
+            items.push_back({{"s", seq}, {"c", it.command}, {"ft", it.frame},
+                             {"mv", Json_de::array({it.params[0], it.params[1], it.params[2], it.params[3],
+                                                    it.params[4], it.params[5], it.params[6]})},
                              {"k", row != nullptr ? row->kind : std::string()},
                              {"st", row != nullptr ? row->step : std::string()}});
         }
@@ -4479,9 +4601,13 @@ void CSupervisor::journalFileWrite (const std::string& formatted)
         m_journal_fd = ::open(path.c_str(),
                               O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (m_journal_fd < 0)
+        {
             PLOG(plog::error) << "CSupervisor: cannot open journal " << path;
+        }
         else
+        {
             journalFileRotate();
+        }
     }
     if (m_journal_fd < 0) return;
     const std::string out = formatted + "\n";
@@ -4571,15 +4697,15 @@ void CSupervisor::persistPackage (const std::string& pkg_text, const std::string
         // P4A-09: the fleet binding rides the package file - a reboot
         // mid-deploy restores it so a GCS STATUS rebuilds its matrix
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        if (m_op_prepare.active && !m_op_prepare.bind.empty())
+        if (m_op_prepare.active && !m_op_prepare.party_roles.empty())
         {
-            stored["bind"]   = m_op_prepare.bind;
-            stored["op_run"] = m_op_prepare.run;
+            stored["bind"]   = m_op_prepare.party_roles;
+            stored["op_run"] = m_op_prepare.run_id;
         }
         else if (m_op_bound)
         {
-            stored["bind"]   = m_op_bind;
-            stored["op_run"] = m_op_run;
+            stored["bind"]   = m_op_party_roles;
+            stored["op_run"] = m_op_run_id;
         }
     }
     const std::string tmp = m_package_file_path + ".tmp";
@@ -4590,8 +4716,10 @@ void CSupervisor::persistPackage (const std::string& pkg_text, const std::string
     std::error_code ec;
     std::filesystem::rename(tmp, m_package_file_path, ec);
     if (ec)
+    {
         PLOG(plog::error) << "CSupervisor: cannot persist " << m_package_file_path
                           << ": " << ec.message();
+    }
 }
 
 
@@ -4707,13 +4835,13 @@ void CSupervisor::bootResync (const Json_de& saved)
             if (it != m_core.package().missions.end())
             {
                 m_resync.paged = true;
-                m_resync.seg = svSegmentFor(it->second);
+                m_resync.segment = svSegmentFor(it->second);
             }
         }
     }
     journalAppend("run " + saved.value("run", "") +
                   " saved mid-flight - waiting for de_mavlink hello to resync" +
-                  (m_resync.paged ? " [paged: " + m_resync.seg.mission + "]" : ""));
+                  (m_resync.paged ? " [paged: " + m_resync.segment.mission + "]" : ""));
 }
 
 
@@ -4730,7 +4858,7 @@ void CSupervisor::resyncOnHello ()
         m_resync.check_nav_id = nav_id;
         const SvPackage& pkg = m_core.package();
         items = m_resync.paged
-              ? fcItemsJson(pkg, m_resync.seg.start, m_resync.seg.end)
+              ? fcItemsJson(pkg, m_resync.segment.start, m_resync.segment.end)
               : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
     }
     sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
@@ -4753,7 +4881,7 @@ void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
             if (m_resync.paged)
             {
                 m_paged = true;
-                m_loaded = m_resync.seg;
+                m_loaded_segment = m_resync.segment;
                 m_core.setPagedUploads(true);
             }
             m_resync.stage = 3;
@@ -4765,7 +4893,7 @@ void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
             journalAppend("resync: FC mission mismatch (" + err + ")");
             cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
                                        m_resync.armed, m_resync.flying,
-                                       m_resync.cur_seq,
+                                       m_resync.current_seq,
                                        "resync:fc_mission_mismatch", nowMs());
             saved = m_resync.saved;
             m_resync.active = false;
@@ -4783,13 +4911,13 @@ void CSupervisor::resyncMaybeDecide ()
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_resync.active || m_resync.stage != 3) return;
-        if (!m_resync.have_mode) return;
+        if (!m_resync.have_fc_mode) return;
         // a disarmed vehicle completes on the mode report alone - no
         // current seq is needed (it may never arrive on the ground)
-        if (m_resync.armed && !m_resync.have_cur) return;
+        if (m_resync.armed && !m_resync.have_current_seq) return;
         cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
                                    m_resync.armed, m_resync.flying,
-                                   m_resync.cur_seq, "", nowMs());
+                                   m_resync.current_seq, "", nowMs());
         saved = m_resync.saved;
         m_resync.active = false;
     }
@@ -4834,7 +4962,7 @@ void CSupervisor::persistRunFileNow ()
         // recreate the live file
         if (m_run_finalized) return;
         const SvLoadedSegment* pg =
-            (m_paged && m_loaded.valid) ? &m_loaded : nullptr;
+            (m_paged && m_loaded_segment.valid) ? &m_loaded_segment : nullptr;
         j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr),
                                      nowMs());
         // SU-02: the "sensor" object persists the lane's slots - restored
@@ -4853,7 +4981,7 @@ void CSupervisor::persistRunFileNow ()
             j["facts"] = m_facts.stateJson();
             // P4A-08: the live world-model sets ride the append log
             // (de_run.json.wm); only the terminal snapshot embeds them
-            if (m_persist_wm_snapshot) j["wm"] = m_wm.toJson();
+            if (m_persist_world_model_snapshot) j["wm"] = m_world_model.toJson();
         }
     }
     if (!svAtomicWriteFile(m_run_file_path, j.dump()))
@@ -4889,12 +5017,12 @@ void CSupervisor::finalizeRunFile ()
     }
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        m_persist_wm_snapshot = true;     // de_run.last.json keeps the table
+        m_persist_world_model_snapshot = true;     // de_run.last.json keeps the table
     }
     persistRunFileNow();
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        m_persist_wm_snapshot = false;
+        m_persist_world_model_snapshot = false;
         m_run_finalized = true;
     }
     std::string last = m_run_file_path;
@@ -4904,8 +5032,10 @@ void CSupervisor::finalizeRunFile ()
     std::error_code ec;
     std::filesystem::rename(m_run_file_path, last, ec);
     if (ec)
+    {
         PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
                           << ": " << ec.message();
+    }
     std::filesystem::remove(wmLogPath(), ec);   // the snapshot superseded it
 }
 
@@ -4920,7 +5050,7 @@ void CSupervisor::bindSensorLane ()
     m_sensor_lane.bindPackage(&m_core.package());
     m_sensor_lane.bindEvidence(&m_core.evidence());
     m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
-    m_pkg_needs_fcb = m_core.package().hasFlightMissions();
+    m_package_needs_fc = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;
 }
@@ -4935,7 +5065,7 @@ void CSupervisor::resetSensorLane ()
     m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
     m_sensor_stopped = true;
     m_sensor_restored = false;
-    m_pkg_needs_fcb = true;
+    m_package_needs_fc = true;
 }
 
 
@@ -4983,6 +5113,20 @@ void CSupervisor::restoreSensorLane (const Json_de& saved)
         {
             m_sensor_stopped = false;   // a live run restored its lane
             m_persist_dirty = true;
+        }
+        // P4A-11 (A2): the restored run already ended - the run file may
+        // predate the drain, so restored slots still owe their on_exit;
+        // sys.op_end drains them, then the core applies the post-drain
+        // completion rules (static -> COMPLETED, disarmed hybrid too)
+        if (m_core.opEnded())
+        {
+            std::vector<SvCommand> oc =
+                m_sensor_lane.onEvent("sys.op_end", Json_de::object(),
+                                      "self", nowMs(), SvEventMeta());
+            sc.insert(sc.end(), oc.begin(), oc.end());
+            m_sensor_stopped = true;
+            std::vector<SvCommand> dc = m_core.onOpEndLaneDrained(nowMs());
+            sc.insert(sc.end(), dc.begin(), dc.end());
         }
     }
     execCommands(sc);

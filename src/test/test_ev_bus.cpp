@@ -76,9 +76,9 @@ struct BusFixture
 
     BusFixture ()
     {
-        ctx.active = true;
-        ctx.op = "op1"; ctx.op_hash = "sha256:op"; ctx.run = "run-1";
-        ctx.src = "SELF"; ctx.role = "scout"; ctx.started = true;
+        ctx.fleet_active = true;
+        ctx.operation_name = "op1"; ctx.operation_hash = "sha256:op"; ctx.run_id = "run-1";
+        ctx.self_party_id = "SELF"; ctx.role = "scout"; ctx.run_started = true;
         bus.context = [this] () { return ctx; };
         bus.now_mono = [] () { return g_now; };
         bus.deliver = [this] (const SvEvEnvelope& e) { delivered.push_back(e); };
@@ -278,7 +278,7 @@ static bool test_dedupe_ordering ()
     ASSERT_TRUE(d.ingest(makeEnv("A", 3), g_now) == EvDedupeVerdict::DELIVER);
     auto due = d.popContiguous("A");
     ASSERT_EQ(due.size(), (size_t) 1);
-    ASSERT_EQ(due[0].env.seq, 4);
+    ASSERT_EQ(due[0].envelope.seq, 4);
     ASSERT_EQ(d.nextSeq("A"), 5);
     ASSERT_TRUE(gaps.empty());          // 3 arrived, no missing range
 
@@ -286,7 +286,7 @@ static bool test_dedupe_ordering ()
     ASSERT_TRUE(d.ingest(makeEnv("A", 8), g_now) == EvDedupeVerdict::BUFFERED);
     due = d.popDue(g_now + 2 * CEvDedupe::EV_GAP_TIMEOUT_MS);
     ASSERT_EQ(due.size(), (size_t) 1);
-    ASSERT_EQ(due[0].env.seq, 8);
+    ASSERT_EQ(due[0].envelope.seq, 8);
     ASSERT_EQ(gaps.size(), (size_t) 2);
     ASSERT_EQ(gaps[0], 5);              // BUS_GAP src=A missed 5..7
     ASSERT_EQ(gaps[1], 7);
@@ -317,7 +317,7 @@ static bool test_dedupe_buffer_cap ()
     auto due = d.popDue(g_now);
     ASSERT_EQ(due.size(), CEvDedupe::EV_SEQ_BUFFER + 1);
     for (size_t i = 0; i < due.size(); ++i)
-        ASSERT_EQ(due[i].env.seq, (int64_t) (100 + i));
+        ASSERT_EQ(due[i].envelope.seq, (int64_t) (100 + i));
     ASSERT_EQ(gaps.size(), (size_t) 1);
     ASSERT_EQ(gaps[0].first, 1);
     ASSERT_EQ(gaps[0].second, 99);
@@ -342,8 +342,8 @@ static bool test_dedupe_same_seq_twins ()
     ASSERT_TRUE(d.ingest(makeEnv("A", 2), g_now) == EvDedupeVerdict::DELIVER);
     auto due = d.popContiguous("A");
     ASSERT_EQ(due.size(), (size_t) 2);
-    ASSERT_EQ(due[0].env.id, "twin-a");
-    ASSERT_EQ(due[1].env.id, "twin-b");
+    ASSERT_EQ(due[0].envelope.id, "twin-a");
+    ASSERT_EQ(due[1].envelope.id, "twin-b");
     ASSERT_EQ(late, 1);                 // the second one journals late
     ASSERT_EQ(d.nextSeq("A"), 4);
     return true;
@@ -360,8 +360,8 @@ static bool test_dedupe_gap_timer_earliest ()
     ASSERT_TRUE(d.popDue(g_now + 1999).empty());
     auto due = d.popDue(g_now + CEvDedupe::EV_GAP_TIMEOUT_MS);
     ASSERT_EQ(due.size(), (size_t) 2);
-    ASSERT_EQ(due[0].env.seq, 3);
-    ASSERT_EQ(due[1].env.seq, 5);
+    ASSERT_EQ(due[0].envelope.seq, 3);
+    ASSERT_EQ(due[1].envelope.seq, 5);
     return true;
 }
 
@@ -445,11 +445,11 @@ static bool test_bus_publish ()
     ASSERT_FALSE(ms["id"].get<std::string>().empty());
     ASSERT_EQ(f.delivered.size(), (size_t) 1);       // local delivery
     ASSERT_EQ(f.sent.size(), (size_t) 1);
-    ASSERT_EQ(f.bus.m_out, 1);
+    ASSERT_EQ(f.bus.m_events_out, 1);
     ASSERT_EQ(f.journalCount("BUS_OUT"), 1);
 
     // event_ttl override
-    f.ctx.event_ttl["attack.done"] = 42;
+    f.ctx.event_ttl_s["attack.done"] = 42;
     wire = f.bus.publish("attack.done", Json::object());
     ASSERT_EQ(wire["ms"]["ttl"].get<int64_t>(), 42);
     ASSERT_EQ(wire["ms"]["seq"].get<int64_t>(), 2);   // per-run counter
@@ -464,15 +464,15 @@ static bool test_bus_own_echo ()
     // a server echo carries the same id back -> dup, no second delivery
     f.bus.onWire(Json{{"ms", wire["ms"]}, {"sd", "SELF"}});
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
-    ASSERT_EQ(f.bus.m_dup, 1);
-    ASSERT_EQ(f.bus.m_in, 0);           // `in` counts remote accepts only
+    ASSERT_EQ(f.bus.m_duplicates, 1);
+    ASSERT_EQ(f.bus.m_events_in, 0);           // `in` counts remote accepts only
     return true;
 }
 
 static bool test_bus_inactive ()
 {
     BusFixture f;
-    f.ctx.active = false;
+    f.ctx.fleet_active = false;
     ASSERT_TRUE(f.bus.publish("x", Json::object()).empty());
     ASSERT_TRUE(f.sent.empty());
     ASSERT_TRUE(f.delivered.empty());
@@ -486,7 +486,7 @@ static bool test_bus_receive_pipeline ()
     f.bus.onWire(wireOf(makeEnv("U1", 1), "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
     ASSERT_EQ(f.delivered[0].src, "U1");
-    ASSERT_EQ(f.bus.m_in, 1);
+    ASSERT_EQ(f.bus.m_events_in, 1);
     ASSERT_EQ(f.journalCount("BUS_IN"), 1);
 
     // version rejection
@@ -494,7 +494,7 @@ static bool test_bus_receive_pipeline ()
     bad.v = 9;
     f.bus.onWire(wireOf(bad, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
-    ASSERT_EQ(f.bus.m_drop, 1);
+    ASSERT_EQ(f.bus.m_drops, 1);
     ASSERT_EQ(f.journalCount("BUS_DROP"), 1);
 
     // op hash mismatch -> "other operation"
@@ -528,7 +528,7 @@ static bool test_bus_receive_pipeline ()
     f.bus.onTick();
     ASSERT_EQ(f.delivered.size(), (size_t) 2);
     ASSERT_EQ(f.delivered[1].seq, 5);
-    ASSERT_EQ(f.bus.m_gap, 1);
+    ASSERT_EQ(f.bus.m_gaps, 1);
     ASSERT_EQ(f.journalCount("BUS_GAP"), 1);
     return true;
 }
@@ -536,14 +536,14 @@ static bool test_bus_receive_pipeline ()
 static bool test_bus_prestart ()
 {
     BusFixture f;
-    f.ctx.started = false;          // READY - the run id is still ""
-    f.ctx.run = "";
+    f.ctx.run_started = false;          // READY - the run id is still ""
+    f.ctx.run_id = "";
 
     // correct oh, future run: buffered (no delivery, no drop)
     SvEvEnvelope e = makeEnv("U1", 1, "run-2");
     f.bus.onWire(wireOf(e, "U1"));
     ASSERT_TRUE(f.delivered.empty());
-    ASSERT_EQ(f.bus.m_drop, 0);
+    ASSERT_EQ(f.bus.m_drops, 0);
 
     // 30 s without the matching START -> prestart expired
     g_now += CEvDedupe::EV_PRESTART_TTL_MS + 10;
@@ -555,8 +555,8 @@ static bool test_bus_prestart ()
 static bool test_bus_prestart_flush ()
 {
     BusFixture f;
-    f.ctx.started = false;
-    f.ctx.run = "";
+    f.ctx.run_started = false;
+    f.ctx.run_id = "";
     f.bus.onWire(wireOf(makeEnv("U1", 1, "run-9"), "U1"));
     f.bus.onWire(wireOf(makeEnv("U1", 2, "run-9"), "U1"));
     f.bus.onWire(wireOf(makeEnv("U1", 7, "run-9"), "U1"));   // gap 3..6
@@ -564,8 +564,8 @@ static bool test_bus_prestart_flush ()
 
     // START lands for run-9: buffered events re-enter the pipeline in
     // order - 1 and 2 deliver, 7 holds its gap window (fresh anchor)
-    f.ctx.run = "run-9";
-    f.ctx.started = true;
+    f.ctx.run_id = "run-9";
+    f.ctx.run_started = true;
     f.bus.onStart();
     ASSERT_EQ(f.delivered.size(), (size_t) 2);
     ASSERT_EQ(f.delivered[0].seq, 1);
@@ -575,12 +575,12 @@ static bool test_bus_prestart_flush ()
     f.bus.onTick();
     ASSERT_EQ(f.delivered.size(), (size_t) 3);
     ASSERT_EQ(f.delivered[2].seq, 7);
-    ASSERT_EQ(f.bus.m_gap, 1);
+    ASSERT_EQ(f.bus.m_gaps, 1);
 
     // a buffered event of a DIFFERENT run dies when START commits
-    f.ctx.started = false;
+    f.ctx.run_started = false;
     f.bus.onWire(wireOf(makeEnv("U2", 1, "run-elsewhere"), "U2"));
-    f.ctx.run = "run-9"; f.ctx.started = true;
+    f.ctx.run_id = "run-9"; f.ctx.run_started = true;
     f.bus.onStart();
     ASSERT_EQ(f.delivered.size(), (size_t) 3);
     ASSERT_TRUE(f.journalHas("BUS_DROP", "why", "other run"));
@@ -590,8 +590,8 @@ static bool test_bus_prestart_flush ()
 static bool test_bus_prestart_cap ()
 {
     BusFixture f;
-    f.ctx.started = false;
-    f.ctx.run = "";
+    f.ctx.run_started = false;
+    f.ctx.run_id = "";
     // 72 pre-START arrivals, unique ids: the queue keeps the newest 64
     for (int i = 0; i < (int) CEvDedupe::EV_PRESTART_MAX + 8; ++i)
     {
@@ -599,7 +599,7 @@ static bool test_bus_prestart_cap ()
         e.id = "cap-" + std::to_string(i);
         f.bus.onWire(wireOf(e, "U1"));
     }
-    f.ctx.run = "run-2"; f.ctx.started = true;
+    f.ctx.run_id = "run-2"; f.ctx.run_started = true;
     f.bus.onStart();
     // 64 flush through the pipeline (seq 1 delivers, the rest as late)
     ASSERT_EQ(f.delivered.size(), (size_t) CEvDedupe::EV_PRESTART_MAX);
@@ -635,7 +635,7 @@ static bool test_bus_journal_rate_limit ()
         f.bus.onWire(wireOf(e, "U1"));
     }
     // 5 drops counted, <= 1 journal line per reason per second
-    ASSERT_EQ(f.bus.m_drop, 5);
+    ASSERT_EQ(f.bus.m_drops, 5);
     ASSERT_EQ(f.journalCount("BUS_DROP"), 1);
     // a second later the reason journals again
     g_now += 1100;
@@ -650,14 +650,14 @@ static bool test_bus_journal_rate_limit ()
 static bool test_bus_prestart_sender_check ()
 {
     BusFixture f;
-    f.ctx.started = false;
-    f.ctx.run = "";
+    f.ctx.run_started = false;
+    f.ctx.run_id = "";
     // a forged src arriving before START is rejected right away - the
     // pre-START buffer only ever holds authenticated events
     SvEvEnvelope forged = makeEnv("U2", 1, "run-5");
     f.bus.onWire(wireOf(forged, "EVIL"));
     ASSERT_TRUE(f.journalHas("BUS_DROP", "why", "sender mismatch"));
-    f.ctx.run = "run-5"; f.ctx.started = true;
+    f.ctx.run_id = "run-5"; f.ctx.run_started = true;
     f.bus.onStart();
     ASSERT_TRUE(f.delivered.empty());
     return true;
@@ -666,17 +666,17 @@ static bool test_bus_prestart_sender_check ()
 static bool test_bus_prestart_ttl_at_receive ()
 {
     BusFixture f;
-    f.ctx.started = false;
-    f.ctx.run = "";
+    f.ctx.run_started = false;
+    f.ctx.run_id = "";
     // an event already dead on arrival never takes a pre-START slot
     SvEvEnvelope dead = makeEnv("U1", 1, "run-5");
     dead.age = 5000; dead.ttl_s = 1;
     f.bus.onWire(wireOf(dead, "U1"));
     ASSERT_TRUE(f.journalHas("BUS_DROP", "why", "ttl expired"));
-    f.ctx.run = "run-5"; f.ctx.started = true;
+    f.ctx.run_id = "run-5"; f.ctx.run_started = true;
     f.bus.onStart();
     ASSERT_TRUE(f.delivered.empty());
-    ASSERT_EQ(f.bus.m_drop, 1);
+    ASSERT_EQ(f.bus.m_drops, 1);
     return true;
 }
 
@@ -691,8 +691,8 @@ static bool test_bus_overflow_flush ()
     ASSERT_EQ(f.delivered.front().seq, 10);
     ASSERT_EQ(f.delivered.back().seq,
               (int64_t) (10 + CEvDedupe::EV_SEQ_BUFFER));
-    ASSERT_EQ(f.bus.m_gap, 1);
-    ASSERT_EQ(f.bus.m_drop, 0);
+    ASSERT_EQ(f.bus.m_gaps, 1);
+    ASSERT_EQ(f.bus.m_drops, 0);
     return true;
 }
 
@@ -710,7 +710,7 @@ static bool test_bus_held_expiry_forgets ()
     f.bus.onWire(wireOf(e, "U1"));
     ASSERT_EQ(f.delivered.size(), (size_t) 1);
     ASSERT_EQ(f.delivered[0].id, e.id);
-    ASSERT_EQ(f.bus.m_dup, 0);
+    ASSERT_EQ(f.bus.m_duplicates, 0);
     return true;
 }
 
@@ -745,11 +745,11 @@ static bool test_bus_receiver_restart ()
     // the replay of a delivered event is a dup, the next seq delivers
     // at once (no 2 s false-gap hold)
     g.bus.onWire(wireOf(makeEnv("U1", 2), "U1"));
-    ASSERT_EQ(g.bus.m_dup, 1);
+    ASSERT_EQ(g.bus.m_duplicates, 1);
     g.bus.onWire(wireOf(makeEnv("U1", 3), "U1"));
     ASSERT_EQ(g.delivered.size(), (size_t) 1);
     ASSERT_EQ(g.delivered[0].seq, 3);
-    ASSERT_EQ(g.bus.m_gap, 0);
+    ASSERT_EQ(g.bus.m_gaps, 0);
     return true;
 }
 
@@ -772,8 +772,8 @@ static bool test_bus_via_counters ()
     f.bus.onWire(wireOf(makeEnv("U1", 1), "U1"));
     f.bus.onWire(wireOf(makeEnv("U1", 2), "U1"), "srv");
     f.bus.onWire(wireOf(makeEnv("U1", 3), "U1"), "p2p");
-    ASSERT_EQ(f.bus.m_via["srv"], 2);
-    ASSERT_EQ(f.bus.m_via["p2p"], 1);
+    ASSERT_EQ(f.bus.m_received_via["srv"], 2);
+    ASSERT_EQ(f.bus.m_received_via["p2p"], 1);
     return true;
 }
 
@@ -795,10 +795,10 @@ static bool test_delivery_schedule ()
     ASSERT_TRUE(d.poll(g_now + 999).empty());
     std::vector<EvSend> s = d.poll(g_now + 1000);
     ASSERT_EQ(s.size(), (size_t) 2);
-    ASSERT_EQ(s[0].to, "U2");
-    ASSERT_EQ(s[1].to, "U3");
-    ASSERT_EQ(s[0].env.age, 1000);
-    ASSERT_EQ(s[0].env.id, "dlv-1");
+    ASSERT_EQ(s[0].target_party, "U2");
+    ASSERT_EQ(s[1].target_party, "U3");
+    ASSERT_EQ(s[0].envelope.age, 1000);
+    ASSERT_EQ(s[0].envelope.id, "dlv-1");
 
     // gaps 1, 2, 4, 8 s then every 10 s
     ASSERT_TRUE(d.poll(g_now + 2999).empty());
@@ -808,7 +808,7 @@ static bool test_delivery_schedule ()
     d.ack("U2", {"dlv-1"}, g_now + 3100);
     s = d.poll(g_now + 7000);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].to, "U3");
+    ASSERT_EQ(s[0].target_party, "U3");
 
     // U3 acks -> DELIVERED with the publish->all-acked latency
     d.ack("U3", {"dlv-1"}, g_now + 7200);
@@ -870,17 +870,17 @@ static bool test_delivery_catchup ()
     d.partyBack("U2", b);
     std::vector<EvSend> s = d.poll(b);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].env.id, "c0");
+    ASSERT_EQ(s[0].envelope.id, "c0");
     ASSERT_TRUE(d.poll(b + 199).empty());
     s = d.poll(b + 200);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].env.id, "c1");
+    ASSERT_EQ(s[0].envelope.id, "c1");
     // a second partyBack before c2's turn does not queue twice
     d.partyBack("U2", b + 300);
     s = d.poll(b + 400);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].env.id, "c2");
-    ASSERT_EQ(s[0].env.age, CEvDelivery::EV_ACK_GRACE_MS + 400);
+    ASSERT_EQ(s[0].envelope.id, "c2");
+    ASSERT_EQ(s[0].envelope.age, CEvDelivery::EV_ACK_GRACE_MS + 400);
 
     // an ack before its catch-up turn drops the event from the queue
     CEvDelivery d2;
@@ -952,8 +952,8 @@ static bool test_delivery_persist ()
     ASSERT_TRUE(r.poll(g_now + 2999).empty());
     std::vector<EvSend> s = r.poll(g_now + 3000);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].to, "U2");
-    ASSERT_EQ(s[0].env.age, 3000);            // 500 saved + 1500 + 1000
+    ASSERT_EQ(s[0].target_party, "U2");
+    ASSERT_EQ(s[0].envelope.age, 3000);            // 500 saved + 1500 + 1000
 
     // a new boot: the saved mono is meaningless -> UNDELIVERED "reboot"
     CEvDelivery dead;
@@ -1025,7 +1025,7 @@ static bool test_delivery_late_join ()
     std::vector<EvSend> s =
         d.poll(g_now + 3000 + CEvDelivery::EV_ACK_GRACE_MS);
     ASSERT_EQ(s.size(), (size_t) 1);
-    ASSERT_EQ(s[0].to, "U5");
+    ASSERT_EQ(s[0].target_party, "U5");
     d.poll(g_now + 60000);
     ASSERT_EQ(reps.back().missing.size(), (size_t) 1);
     ASSERT_FALSE(reps.back().delivered);
@@ -1081,10 +1081,10 @@ static bool test_ack_batching ()
     ASSERT_TRUE(q.poll(g_now + 199).empty());
     std::vector<CEvAckOut::Batch> b = q.poll(g_now + 200);
     ASSERT_EQ(b.size(), (size_t) 1);
-    ASSERT_EQ(b[0].to, "U2");
-    ASSERT_EQ(b[0].run, "run-1");
-    ASSERT_EQ(b[0].ids.size(), (size_t) 1);
-    ASSERT_EQ(b[0].ids[0], "e1");
+    ASSERT_EQ(b[0].target_party, "U2");
+    ASSERT_EQ(b[0].run_id, "run-1");
+    ASSERT_EQ(b[0].event_ids.size(), (size_t) 1);
+    ASSERT_EQ(b[0].event_ids[0], "e1");
     ASSERT_EQ(q.size(), (size_t) 0);
 
     // 32 ids flush immediately
@@ -1092,14 +1092,14 @@ static bool test_ack_batching ()
         q.note("U3", "run-1", "x" + std::to_string(i), g_now);
     b = q.poll(g_now);
     ASSERT_EQ(b.size(), (size_t) 1);
-    ASSERT_EQ(b[0].ids.size(), CEvAckOut::EV_ACK_MAX_IDS);
+    ASSERT_EQ(b[0].event_ids.size(), CEvAckOut::EV_ACK_MAX_IDS);
 
     // a repeated id in an open batch stays one ack
     q.note("U2", "run-1", "e9", g_now);
     q.note("U2", "run-1", "e9", g_now);
     b = q.poll(g_now + 200);
     ASSERT_EQ(b.size(), (size_t) 1);
-    ASSERT_EQ(b[0].ids.size(), (size_t) 1);
+    ASSERT_EQ(b[0].event_ids.size(), (size_t) 1);
 
     // batches split per (to, run)
     q.note("U2", "run-1", "a", g_now);
@@ -1257,7 +1257,7 @@ static bool test_bus_undelivered ()
     f.bus.onWire(wireOf(makeEnv("U2", 1), "U2"));   // learn U2
     std::vector<std::string> notes;
     f.bus.notify = [&notes] (const std::string& t) { notes.push_back(t); };
-    f.ctx.event_ttl["quick"] = 3;                  // 3 s ttl
+    f.ctx.event_ttl_s["quick"] = 3;                  // 3 s ttl
     f.bus.publish("quick", Json::object());
     g_now += 3100;                                 // past the ttl
     f.bus.onTick();
@@ -1611,13 +1611,13 @@ static bool test_routing_emit_legs ()
 {
     // no fleet: modules + units, untagged
     EvEmitLegs l = evEmitLegs(false, false);
-    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_FALSE(l.tag_eid);
+    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_FALSE(l.tag_event_id);
     // fleet, named event: modules still get it, units only via 1090
     l = evEmitLegs(true, false);
     ASSERT_TRUE(l.to_modules); ASSERT_FALSE(l.to_units);
     // fleet, v1 event: also Sync_EventFire to units, tagged with the eid
     l = evEmitLegs(true, true);
-    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_TRUE(l.tag_eid);
+    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_TRUE(l.tag_event_id);
     return true;
 }
 

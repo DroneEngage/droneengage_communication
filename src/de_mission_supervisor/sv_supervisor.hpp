@@ -30,7 +30,6 @@
 #include <string>
 #include <thread>
 
-#include "../de_common/helpers/json_nlohmann.hpp"
 #include "sv_types.hpp"
 #include "sv_package_file.hpp"
 #include "sv_commands.hpp"
@@ -60,16 +59,16 @@ namespace mission_supervisor
 class CSvGatePeers final : public ISvGatePeers
 {
     public:
-        const std::map<std::string, std::string>* bind = nullptr;
+        const std::map<std::string, std::string>* party_roles = nullptr;
         const bus::CEvRoster* roster = nullptr;
         const CSupervisorCore* core = nullptr;  // package().role = our role
-        std::string self_party;
+        std::string self_party_id;
 
         std::vector<std::string> partiesOfRole (
             const std::string& role) const override;
         bool lost (const std::string& party) const override
         { return roster != nullptr && roster->lost(party); }
-        std::string selfParty () const override { return self_party; }
+        std::string selfParty () const override { return self_party_id; }
 };
 
 
@@ -259,6 +258,11 @@ class CSupervisor
         /// WM_DIVERGE bookkeeping: a peer roster "wm" differing for
         /// more than 10 s journals once per episode
         void wmDivergenceLocked (const int64_t now);
+        /// P4A-11: our roster "ph" vs the alive-peers majority - a
+        /// >10 s difference journals PHASE_DIVERGE once per episode
+        /// (diagnostic only; it never alters the operation)
+        void phaseDivergenceLocked (const int64_t now,
+                                    const bus::EvBusContext& ctx);
         /// emit held (rate-limited) sys.target_update once their window
         /// passed - with the target's current state
         void wmHeldUpdatesLocked (const int64_t now,
@@ -420,35 +424,41 @@ class CSupervisor
         CSvGatePeers     m_gate_peers;
         // P4A-08: the world model - detections + operator decisions of
         // the live run; its digest rides the roster "wm" field
-        world::CWorldModel m_wm;
+        world::CWorldModel m_world_model;
         // WM_DIVERGE: peer -> first-differing ms; journaled once per
         // episode, cleared on match
-        std::map<std::string, int64_t> m_wm_diverge_since;
-        std::set<std::string>          m_wm_diverged;
+        std::map<std::string, int64_t> m_world_model_diverge_since;
+        std::set<std::string>          m_world_model_diverged;
+        // P4A-11 PHASE_DIVERGE: our phase vs the alive-peers majority -
+        // one episode flag (not per-peer): the window restarts when the
+        // majority value itself changes
+        std::string m_phase_diverge_majority;
+        int64_t     m_phase_diverge_since = -1;
+        bool        m_phase_diverged = false;
         // W8: recompute batched per tick, digest cached by generation,
         // the sets persisted as an append log (not in every run write)
-        bool                     m_wm_dirty = false;
-        std::set<std::string>    m_wm_update_held;   // rate-limited tids
-        std::string              m_wm_digest;
-        uint64_t                 m_wm_digest_gen = 0;
-        std::vector<std::string> m_wm_log_pending;
-        bool                     m_wm_log_reset = true;
-        size_t                   m_wm_log_lines = 0;
-        bool                     m_persist_wm_snapshot = false;
+        bool                     m_world_model_dirty = false;
+        std::set<std::string>    m_world_model_update_held;   // rate-limited tids
+        std::string              m_world_model_digest;
+        uint64_t                 m_world_model_digest_generation = 0;
+        std::vector<std::string> m_world_model_log_pending;
+        bool                     m_world_model_log_reset = true;
+        size_t                   m_world_model_log_lines = 0;
+        bool                     m_persist_world_model_snapshot = false;
         // P4F-03: held sticky envelopes (the replay index) + the sync
         // state machine; the roster "fx" digest caches by cover gen
         bus::CEvFacts            m_facts;
-        bus::CEvFactSync         m_fsync;
+        bus::CEvFactSync         m_fact_sync;
         std::map<std::string, int64_t> m_fact_diverge_since;
         std::set<std::string>          m_fact_diverged;
-        std::string              m_fx_digest;
-        uint64_t                 m_fx_gen = 0;
+        std::string              m_fact_digest;
+        uint64_t                 m_fact_digest_generation = 0;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
         // P4A-05: the bus sender thread - every bus wire message (1090
         // events, 1091 acks) queues here instead of writing on the
         // caller's thread; acks drain before events. Private to the bus
         // until global TASK-07 lands (then send as class "critical").
-        bus::CEvSendQueue m_bus_sendq;
+        bus::CEvSendQueue m_bus_send_queue;
         std::thread       m_bus_send_thread;
 
         CSupervisorCore  m_core;
@@ -461,7 +471,7 @@ class CSupervisor
         bool             m_sensor_restored = false; // run-file "sensor" fed
         // SU-02: the loaded package has FC segments - a static package
         // never produces a nav-adapter message (NAV_UNLOAD included)
-        bool             m_pkg_needs_fcb = true;
+        bool             m_package_needs_fc = true;
 
         std::string      m_package_file_path;   // config de_package_file
         // restores the previous package file when a new load fails
@@ -482,14 +492,14 @@ class CSupervisor
             int64_t         deadline_ms = 0;
             Json_de         saved;
             bool            paged = false;
-            SvLoadedSegment seg;
+            SvLoadedSegment segment;
             int             check_nav_id = 0;
-            bool            have_mode = false;
+            bool            have_fc_mode = false;
             std::string     fc_mode;
             bool            armed = false;
             bool            flying = false;
-            bool            have_cur = false;
-            int             cur_seq = -1;      // package seq
+            bool            have_current_seq = false;
+            int             current_seq = -1;  // package seq
             int64_t         last_probe_ms = 0; // hello probe pacing
         } m_resync;
 
@@ -503,13 +513,13 @@ class CSupervisor
             int64_t     deadline_ms = 0;
             std::string sender;
             std::string mission;   // run starts with this mission ("" = op.start)
-            std::string run;       // P4A-04/09: GCS-supplied run id (""
+            std::string run_id;    // P4A-04/09: GCS-supplied run id (""
                                    // = generate locally)
             // P4A-09: a fleet START - the check result arms m_op_sched
             // instead of starting now, and failures answer on 1094
             bool        op_reply = false;
-            int64_t     sched_fleet_ms = 0;   // t_start (0 = none)
-            int64_t     sched_fire_ms = 0;    // mono fire (rel fallback, 0 none)
+            int64_t     scheduled_fleet_ms = 0; // t_start (0 = none)
+            int64_t     scheduled_fire_ms = 0;  // mono fire (rel fallback, 0 none)
         } m_start_check;
 
         // P4A-09 DE_OP_CONTROL (1094): a PREPARE whose package load is
@@ -518,23 +528,24 @@ class CSupervisor
         struct {
             bool        active = false;
             std::string sender;
-            std::string run;
-            std::map<std::string, std::string> bind;   // party -> role
+            std::string run_id;
+            std::map<std::string, std::string> party_roles; // party -> role
         } m_op_prepare;
-        // the accepted binding: this unit is READY for m_op_run - START
+        // the accepted binding: this unit is READY for m_op_run_id - START
         // moves the run id into the core; ABORT/unload clears it
         bool        m_op_bound = false;
-        std::string m_op_run;
-        std::map<std::string, std::string> m_op_bind;
-        // a scheduled fleet START: fleet_ms (rel=false) fires when the
-        // fleet clock reaches t_start; the rel=true fallback fires on
-        // the local clock receipt+start_in_ms (CLOCK.md tq 0)
+        std::string m_op_run_id;
+        std::map<std::string, std::string> m_op_party_roles;
+        // a scheduled fleet START: start_fleet_ms (relative=false) fires
+        // when the fleet clock reaches t_start; the relative=true
+        // fallback fires on the local clock receipt+start_in_ms
+        // (CLOCK.md tq 0)
         struct {
             bool        active = false;
-            bool        rel = false;
-            int64_t     fleet_ms = 0;
-            int64_t     fire_at_ms = 0;     // local mono (rel=true)
-            std::string run;
+            bool        relative = false;
+            int64_t     start_fleet_ms = 0;
+            int64_t     fire_at_mono_ms = 0;  // local mono (relative=true)
+            std::string run_id;
             std::string mission;            // "" = the package's op.start
             std::string sender;
         } m_op_sched;
@@ -544,26 +555,26 @@ class CSupervisor
             bool        active = false;
             int         nav_id = 0;
             int64_t     deadline_ms = 0;
-            SvPackage   pkg;
-            std::string pkg_text;
+            SvPackage   package;
+            std::string package_text;
             std::string hash;
-            // P2-08: this load carries only seg's mission segment
+            // P2-08: this load carries only segment's mission segment
             bool            paged = false;
-            SvLoadedSegment seg;
+            SvLoadedSegment segment;
         } m_load_pending;
 
-        // P2-08 paged mode: the FC holds only m_loaded's segment, rebased
-        // to FC seq 1. While m_upload_pending is active, FC seq reports
-        // are dropped (they may come from either segment) until the
-        // adapter result commits the new segment.
+        // P2-08 paged mode: the FC holds only m_loaded_segment's segment,
+        // rebased to FC seq 1. While m_upload_pending is active, FC seq
+        // reports are dropped (they may come from either segment) until
+        // the adapter result commits the new segment.
         bool            m_force_paged = false;   // config sv_force_paged
         bool            m_paged = false;
-        SvLoadedSegment m_loaded;
+        SvLoadedSegment m_loaded_segment;
         struct {
             bool            active = false;
             int             nav_id = 0;
-            SvLoadedSegment seg;                 // segment being uploaded
-            int             target_pkg_seq = -1; // activation target (pkg seq)
+            SvLoadedSegment segment;             // segment being uploaded
+            int             target_package_seq = -1; // activation target (pkg seq)
             int64_t         deadline_ms = 0;     // stale-flag bound (lost result)
         } m_upload_pending;
 
@@ -576,14 +587,14 @@ class CSupervisor
         int         m_last_mode = -1;
 
         // P4A-07: last 6541 "health" fields the roster/CLOCK line reuse
-        int         m_health_bat = -1;       // bat % (-1 unknown/SU)
+        int         m_health_battery_pct = -1; // bat % (-1 unknown/SU)
         int64_t     m_health_gps_ms = 0;     // "tg" - FC GPS ms (journal only)
         // roster send pacing (sv_roster_hz) + change-signature burst
-        double      m_cfg_roster_hz = bus::CEvRoster::EV_ROSTER_HZ_DEFAULT; // sv_roster_hz
+        double      m_cfg_roster_rate_hz = bus::CEvRoster::EV_ROSTER_HZ_DEFAULT; // sv_roster_hz
         int64_t     m_cfg_peer_lost_ms = 15000; // sv_peer_lost_s * 1000
         int64_t     m_roster_next_ms = 0;    // next periodic send
         int64_t     m_roster_burst_ms = 0;   // last change send (<=5/s)
-        std::string m_roster_sig;            // st|mis|mst signature
+        std::string m_roster_signature;      // st|mis|mst signature
         // CLOCK.md T2: 3-ping burst on connect + every 2 min (bid groups
         // a burst - the clock keeps the min-RTT sample)
         int64_t     m_ping_burst_id = 0;
@@ -591,7 +602,7 @@ class CSupervisor
         int64_t     m_ping_burst_next = 0;   // next ping inside a burst
         int64_t     m_ping_next_burst = 0;   // next periodic burst
         // CLOCK journal: tq edge + every 60 s while running
-        int         m_clock_tq_last = -1;
+        int         m_clock_quality_last = -1;
         int64_t     m_clock_log_ms = 0;
 
         std::deque<std::string> m_journal;      // bounded run journal
@@ -631,7 +642,7 @@ class CSupervisor
             std::string err;
             Json_de     data;
         };
-        std::deque<SvActionResult> m_results;
+        std::deque<SvActionResult> m_action_results;
 
         // P3-03: ids that timed out - a later 6544 with one of these is a
         // "late result"; any other unknown id is "unknown (restart)"
@@ -644,8 +655,8 @@ class CSupervisor
 
         // P3-03: MODULE_STATE journaling - last value + last journal time,
         // keyed "ns.key", watched only for required namespaces
-        std::map<std::string, Json_de>  m_state_seen;
-        std::map<std::string, int64_t>  m_state_journal_ms;
+        std::map<std::string, Json_de>  m_module_state_seen;
+        std::map<std::string, int64_t>  m_module_state_journal_ms;
 
         std::thread m_tick_thread;
         std::atomic<bool> m_tick_exit {false};

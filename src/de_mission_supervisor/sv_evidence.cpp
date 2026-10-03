@@ -15,9 +15,9 @@ using namespace de::mission_supervisor;
 static bool svFactNewer (const SvFact& a, const SvFact& b)
 {
     // (t desc, id desc) with t == 0 last; both the same -> identical
-    const bool az = (a.t == 0), bz = (b.t == 0);
+    const bool az = (a.fleet_time_ms == 0), bz = (b.fleet_time_ms == 0);
     if (az != bz) return bz;            // the stamped one is newer
-    if (!az && a.t != b.t) return a.t > b.t;
+    if (!az && a.fleet_time_ms != b.fleet_time_ms) return a.fleet_time_ms > b.fleet_time_ms;
     return a.id > b.id;
 }
 
@@ -32,10 +32,10 @@ bool CSvEvidence::newerKey (const SvFact& a, const SvFact& b)
 {
     // sorted view order: newest first, (t desc, src asc, id desc),
     // t == 0 entries last
-    const bool az = (a.t == 0), bz = (b.t == 0);
+    const bool az = (a.fleet_time_ms == 0), bz = (b.fleet_time_ms == 0);
     if (az != bz) return bz;
-    if (a.t != b.t) return a.t > b.t;
-    if (a.src != b.src) return a.src < b.src;
+    if (a.fleet_time_ms != b.fleet_time_ms) return a.fleet_time_ms > b.fleet_time_ms;
+    if (a.source_party != b.source_party) return a.source_party < b.source_party;
     return a.id > b.id;
 }
 
@@ -55,16 +55,16 @@ CSvEvidence::AddResult CSvEvidence::add (const SvFact& f)
         return r;
     }
 
-    std::map<std::string, SvFact>& bySrc = m_seen[f.name];
-    const auto it = bySrc.find(f.src);
+    std::map<std::string, SvFact>& bySrc = m_facts_by_name[f.name];
+    const auto it = bySrc.find(f.source_party);
     if (it != bySrc.end())
     {
         // latest per src: a not-newer arrival is an older duplicate
         if (!svFactNewer(f, it->second)) return r;
         if (it->second.sticky && !it->second.detection)
         {
-            --m_sticky_n;
-            m_sticky_bytes -= it->second.payload_json.size();
+            --m_sticky_count;
+            m_sticky_payload_bytes -= it->second.payload_json.size();
         }
         it->second = f;
         r.stored = true;
@@ -72,7 +72,7 @@ CSvEvidence::AddResult CSvEvidence::add (const SvFact& f)
     }
     else
     {
-        bySrc.emplace(f.src, f);
+        bySrc.emplace(f.source_party, f);
         r.stored = true;
         // per-name bound: a 17th source evicts the oldest (t,id)
         if ((int) bySrc.size() > SV_FACT_MAX_SOURCES)
@@ -81,10 +81,10 @@ CSvEvidence::AddResult CSvEvidence::add (const SvFact& f)
 
     if (f.sticky && !f.detection)
     {
-        ++m_sticky_n;
-        m_sticky_bytes += f.payload_json.size();
+        ++m_sticky_count;
+        m_sticky_payload_bytes += f.payload_json.size();
         // global bound: over 256 sticky facts, the oldest goes
-        if (m_sticky_n > SV_FACT_MAX_GLOBAL)
+        if (m_sticky_count > SV_FACT_MAX_GLOBAL)
             evictOldestSticky(r.drops);
     }
     return r;
@@ -94,8 +94,8 @@ CSvEvidence::AddResult CSvEvidence::add (const SvFact& f)
 void CSvEvidence::evictOldestSource (const std::string& name,
                                      std::vector<std::string>& drops)
 {
-    auto it = m_seen.find(name);
-    if (it == m_seen.end() || it->second.empty()) return;
+    auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end() || it->second.empty()) return;
     // the "oldest" is the last entry of the newest-first newerKey order
     std::string drop_src;
     const SvFact* drop = nullptr;
@@ -110,13 +110,13 @@ void CSvEvidence::evictOldestSource (const std::string& name,
     if (drop == nullptr) return;
     if (drop->sticky && !drop->detection)
     {
-        --m_sticky_n;
-        m_sticky_bytes -= drop->payload_json.size();
+        --m_sticky_count;
+        m_sticky_payload_bytes -= drop->payload_json.size();
     }
     drops.push_back("sources>" + std::to_string(SV_FACT_MAX_SOURCES) +
                     " " + name + " src=" + drop_src);
     it->second.erase(drop_src);
-    if (it->second.empty()) m_seen.erase(it);
+    if (it->second.empty()) m_facts_by_name.erase(it);
 }
 
 
@@ -124,7 +124,7 @@ void CSvEvidence::evictOldestSticky (std::vector<std::string>& drops)
 {
     const SvFact* drop = nullptr;
     std::string drop_name, drop_src;
-    for (const auto& nv : m_seen)
+    for (const auto& nv : m_facts_by_name)
         for (const auto& sv : nv.second)
         {
             const SvFact& f = sv.second;
@@ -139,11 +139,11 @@ void CSvEvidence::evictOldestSticky (std::vector<std::string>& drops)
     if (drop == nullptr) return;
     drops.push_back("store full (" + std::to_string(SV_FACT_MAX_GLOBAL) +
                     ") " + drop_name + " src=" + drop_src);
-    --m_sticky_n;
-    m_sticky_bytes -= drop->payload_json.size();
-    auto it = m_seen.find(drop_name);
+    --m_sticky_count;
+    m_sticky_payload_bytes -= drop->payload_json.size();
+    auto it = m_facts_by_name.find(drop_name);
     it->second.erase(drop_src);
-    if (it->second.empty()) m_seen.erase(it);
+    if (it->second.empty()) m_facts_by_name.erase(it);
 }
 
 
@@ -151,8 +151,8 @@ bool CSvEvidence::isLatched (const std::string& name, const int64_t max_age_s,
                              const int64_t now_mono_ms) const
 {
     if (max_age_s <= 0) return isLatched(name);   // no bound = plain latch
-    const auto it = m_seen.find(name);
-    if (it == m_seen.end()) return false;
+    const auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end()) return false;
     bool any_sticky = false;
     for (const auto& kv : it->second)
     {
@@ -180,8 +180,8 @@ const SvFact* CSvEvidence::fact (const std::string& name) const
 std::vector<const SvFact*> CSvEvidence::facts (const std::string& name) const
 {
     std::vector<const SvFact*> out;
-    const auto it = m_seen.find(name);
-    if (it == m_seen.end()) return out;
+    const auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end()) return out;
     out.reserve(it->second.size());
     for (const auto& kv : it->second) out.push_back(&kv.second);
     std::sort(out.begin(), out.end(),
@@ -197,8 +197,8 @@ size_t CSvEvidence::distinctSources (const std::string& name,
                                      const int64_t max_age_s,
                                      const int64_t now_mono_ms) const
 {
-    const auto it = m_seen.find(name);
-    if (it == m_seen.end()) return 0;
+    const auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end()) return 0;
     size_t n = 0;
     for (const auto& kv : it->second)
     {
@@ -217,8 +217,8 @@ size_t CSvEvidence::distinctSources (const std::string& name,
 
 bool CSvEvidence::hasFact (const std::string& name) const
 {
-    const auto it = m_seen.find(name);
-    if (it == m_seen.end()) return false;
+    const auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end()) return false;
     for (const auto& kv : it->second)
         if (kv.second.sticky) return true;
     return false;
@@ -228,7 +228,7 @@ bool CSvEvidence::hasFact (const std::string& name) const
 bool CSvEvidence::hasId (const std::string& id) const
 {
     if (id.empty()) return false;
-    for (const auto& nv : m_seen)
+    for (const auto& nv : m_facts_by_name)
         for (const auto& sv : nv.second)
             if (sv.second.id == id) return true;
     return false;
@@ -238,7 +238,7 @@ bool CSvEvidence::hasId (const std::string& id) const
 std::vector<SvFact> CSvEvidence::stickyFacts () const
 {
     std::vector<SvFact> out;
-    for (const auto& nv : m_seen)
+    for (const auto& nv : m_facts_by_name)
         for (const auto& sv : nv.second)
             if (sv.second.sticky && !sv.second.detection)
                 out.push_back(sv.second);
@@ -249,8 +249,8 @@ std::vector<SvFact> CSvEvidence::stickyFacts () const
 int64_t CSvEvidence::freshestAgeMs (const std::string& name,
                                   const int64_t now_mono_ms) const
 {
-    const auto it = m_seen.find(name);
-    if (it == m_seen.end()) return -1;
+    const auto it = m_facts_by_name.find(name);
+    if (it == m_facts_by_name.end()) return -1;
     int64_t best = -1;
     for (const auto& kv : it->second)
     {
@@ -271,18 +271,18 @@ Json_de CSvEvidence::serializeFacts (const std::string& boot_id,
     j["boot"] = boot_id;
     j["mono"] = now_mono_ms;
     Json_de arr = Json_de::array();
-    for (const auto& nv : m_seen)
+    for (const auto& nv : m_facts_by_name)
         for (const auto& sv : nv.second)
         {
             const SvFact& f = sv.second;
             if (!f.sticky) continue;    // only facts survive a reboot
             Json_de r;
             r["n"] = f.name;
-            r["src"] = f.src;
+            r["src"] = f.source_party;
             if (!f.role.empty()) r["role"] = f.role;
-            r["t"] = f.t;
+            r["t"] = f.fleet_time_ms;
             r["id"] = f.id;
-            if (f.fq > 0) r["fq"] = f.fq;
+            if (f.fact_sequence > 0) r["fq"] = f.fact_sequence;
             if (!f.payload_json.empty()) r["p"] = f.payload_json;
             // raw receipt fields; "mono" above freezes them at the write.
             // Same boot restores rx verbatim; a new boot folds
@@ -311,12 +311,12 @@ CSvEvidence::RestoreResult CSvEvidence::restoreFacts (const Json_de& evidence,
         if (!r.is_object()) continue;
         SvFact f;
         f.name = r.value("n", "");
-        f.src = r.value("src", "");
+        f.source_party = r.value("src", "");
         f.role = r.value("role", "");
-        f.t = r.value("t", (int64_t) 0);
+        f.fleet_time_ms = r.value("t", (int64_t) 0);
         f.id = r.value("id", "");
         f.payload_json = r.value("p", "");
-        f.fq = r.value("fq", (int64_t) 0);
+        f.fact_sequence = r.value("fq", (int64_t) 0);
         f.detection = r.value("d", 0) != 0;
         f.sticky = true;
         const int64_t saved_age = r.value("age", (int64_t) 0);
@@ -340,12 +340,12 @@ CSvEvidence::RestoreResult CSvEvidence::restoreFacts (const Json_de& evidence,
             f.age_at_rx_ms = at_write;
             f.rx_mono_ms = now_mono_ms;
             f.age_unknown = true;
-            ++res.unknown_age;
+            ++res.unknown_age_count;
         }
         if (f.name.empty()) continue;
         AddResult a = add(f);
         (void) a;
-        ++res.n;
+        ++res.restored_count;
     }
     return res;
 }
@@ -364,7 +364,7 @@ int CSvEvidence::restoreLegacyLatched (
         if (isLatched(name)) continue;  // evidence already covers it
         SvFact f;
         f.name = name;
-        f.src = src;
+        f.source_party = src;
         f.sticky = sticky_pred != nullptr && sticky_pred(name);
         f.detection = false;
         f.rx_mono_ms = now_mono_ms;

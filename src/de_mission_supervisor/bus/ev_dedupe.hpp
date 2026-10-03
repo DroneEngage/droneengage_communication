@@ -68,7 +68,7 @@ class CEvDedupe
 
         /// a held event released by a gap timeout or a full buffer, with
         /// its original receive time so the caller can re-check the TTL
-        struct Due { SvEvEnvelope env; int64_t rx_mono; };
+        struct Due { SvEvEnvelope envelope; int64_t received_mono_ms; };
         std::vector<Due> popDue (const int64_t now_mono);
 
         /// buffered successors that became contiguous after an
@@ -94,7 +94,7 @@ class CEvDedupe
 
         int64_t nextSeq (const std::string& src) const;
         size_t bufferedFor (const std::string& src) const;
-        size_t idCount () const { return m_ids.size(); }
+        size_t idCount () const { return m_seen_ids.size(); }
 
         /// ordering state + the newest `max_ids` ids, for the run file -
         /// a restarted receiver keeps its per-source position and does
@@ -109,23 +109,24 @@ class CEvDedupe
         void release (const std::string& src, std::vector<Due>& out,
                       const bool whole);
 
-        struct Seen { int64_t expire_mono; uint64_t serial; };
-        struct RingEnt { std::string id; uint64_t serial; };
+        struct Seen { int64_t expiration_mono_ms; uint64_t cache_serial; };
+        struct RingEnt { std::string event_id; uint64_t cache_serial; };
         /// insertion-ordered ring; an entry whose serial no longer
-        /// matches m_ids (forgotten / re-noted) is skipped on eviction
-        std::deque<RingEnt>               m_id_ring;
-        std::map<std::string, Seen>       m_ids;
-        uint64_t                          m_serial = 0;
+        /// matches m_seen_ids (forgotten / re-noted) is skipped on
+        /// eviction
+        std::deque<RingEnt>               m_id_cache_ring;
+        std::map<std::string, Seen>       m_seen_ids;
+        uint64_t                          m_cache_serial = 0;
 
         /// ordering is per (src, run): a run change resets next_seq and
         /// drops that source's held buffer (dead events of a dead run)
-        struct SrcState { int64_t next_seq = 1; std::string run; };
-        std::map<std::string, SrcState>   m_srcs;
+        struct SrcState { int64_t next_sequence = 1; std::string run_id; };
+        std::map<std::string, SrcState>   m_source_states;
 
-        struct Held { SvEvEnvelope env; int64_t rx_mono; };
-        std::map<std::string, std::list<Held>> m_held;
+        struct Held { SvEvEnvelope envelope; int64_t received_mono_ms; };
+        std::map<std::string, std::list<Held>> m_held_events;
         /// sources whose hold buffer overflowed - flushed by popDue now
-        std::set<std::string>             m_force;
+        std::set<std::string>             m_forced_sources;
 };
 
 } // namespace bus

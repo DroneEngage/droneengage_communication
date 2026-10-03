@@ -107,7 +107,7 @@ class CSensorLane
         void bindGatePeers (const ISvGatePeers* peers) { m_gate_peers = peers; }
         /// P4A-10: the fleet-clock snapshot (same one the nav core gets)
         void setFleetClock (const int tq, const int64_t offset_ms)
-        { m_fleet_tq = tq; m_fleet_offset_ms = offset_ms; }
+        { m_fleet_time_quality = tq; m_fleet_offset_ms = offset_ms; }
         /// P4A-10: the run start after_start_s gates count from - the
         /// core's restored value on a reboot, onRunStart's now otherwise
         void setRunStartMs (const int64_t ms) { m_run_start_ms = ms; }
@@ -118,7 +118,7 @@ class CSensorLane
         // ---------------- inputs (each returns commands for the IO layer)
 
         /// RUNNING entry: activates every sensor mission whose trigger is
-        /// "op.start".
+        /// "op.start"; clears the previous run's op-end state.
         std::vector<SvCommand> onRunStart (const std::string& run_id,
                                            const int64_t now_ms);
 
@@ -130,6 +130,9 @@ class CSensorLane
         /// ordering - triggers first, then the waiting steps) and
         /// activates event-triggered sensor missions. `meta` is the
         /// P4A-04 envelope meta (kept on the slot for world-model use).
+        /// P4A-11: "sys.op_end" stops the lane on every vehicle - every
+        /// slot's on_exit dispatches once, then no mission activates
+        /// again this run (idempotent).
         std::vector<SvCommand> onEvent (const std::string& name,
                                         const Json_de& payload,
                                         const std::string& src,
@@ -167,6 +170,8 @@ class CSensorLane
         inline int  slotCount () const { return (int) m_slots.size(); }
         inline const std::vector<SvSensorSlot>& slots () const { return m_slots; }
         inline const std::string& runId () const { return m_run_id; }
+        /// P4A-11: sys.op_end already drained the lane this run
+        inline bool ended () const { return m_operation_ended; }
 
         /// the persisted "sensor" object (P2-11 run file)
         Json_de serializeState (const int64_t now_ms) const;
@@ -247,17 +252,19 @@ class CSensorLane
 
     protected:
 
-        const SvPackage*   m_pkg = nullptr;
+        const SvPackage*   m_package = nullptr;
         const CSvEvidence* m_evidence = nullptr;   // P4F-02 fact store
         // P4A-10: cond inputs (same snapshots the nav core holds)
         const ISvGatePeers* m_gate_peers = nullptr;
-        int              m_fleet_tq = 0;
+        int              m_fleet_time_quality = 0;
         int64_t          m_fleet_offset_ms = 0;
         int64_t          m_run_start_ms = -1;
         std::string      m_run_id;
         int              m_activation_serial = 0;  // lane-wide pass counter
         int              m_emit_counter = 0;
-        uint64_t         m_slot_uid_seq = 0;
+        uint64_t         m_slot_uid_serial = 0;
+        // P4A-11: the operation ended (sys.op_end) - activations refuse
+        bool             m_operation_ended = false;
         std::vector<SvSensorSlot> m_slots;
 };
 

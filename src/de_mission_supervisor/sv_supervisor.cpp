@@ -482,7 +482,11 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         opResetLocked();
     }
-    loadPackageValidated(pkg, pkg_text, hash);
+    // P4A-12: "e" - erase the unit's DE fences before the package's are
+    // installed (the same meaning the 1075 "e" has)
+    const bool erase_fences =
+        cmd.contains("e") && cmd["e"].is_boolean() && cmd["e"].get<bool>();
+    loadPackageValidated(pkg, pkg_text, hash, erase_fences);
 }
 
 
@@ -521,7 +525,8 @@ void CSupervisor::packageLoadFail (const std::string& text)
 
 
 void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_text,
-                                        const std::string& hash)
+                                        const std::string& hash,
+                                        const bool erase_fences)
 {
     // SU-02: a package with FC segments needs the nav adapter; a
     // sensor-only one never sends an FC command
@@ -586,7 +591,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             return;
         }
         journalAppend("sv_force_paged - paged load of mission " + start_m->id);
-        sendSegmentLoad(pkg, *start_m, pkg_text, hash);
+        sendSegmentLoad(pkg, *start_m, pkg_text, hash, erase_fences);
         return;
     }
 
@@ -619,7 +624,8 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         m_load_pending = {true, nav_id, nowMs() + SV_LOAD_TIMEOUT_MS,
-                          pkg, pkg_text, hash, false, SvLoadedSegment()};
+                          pkg, pkg_text, hash, false, SvLoadedSegment(),
+                          erase_fences};
     }
 
     sendNavAction({{"a", "load"}, {"id", nav_id}, {"hash", hash},
@@ -630,14 +636,15 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
 
 
 void CSupervisor::sendSegmentLoad (const SvPackage& pkg, const SvMission& mission,
-                                   const std::string& pkg_text, const std::string& hash)
+                                   const std::string& pkg_text, const std::string& hash,
+                                   const bool erase_fences)
 {
     const int nav_id = ++m_io_nav_counter;
     const SvLoadedSegment seg = svSegmentFor(mission);
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         m_load_pending = {true, nav_id, nowMs() + SV_LOAD_TIMEOUT_MS,
-                          pkg, pkg_text, hash, true, seg};
+                          pkg, pkg_text, hash, true, seg, erase_fences};
     }
     sendNavAction({{"a", "load"}, {"id", nav_id}, {"hash", hash},
                    {"items", fcItemsJson(pkg, mission.seg_start, mission.seg_end)}});
@@ -1198,6 +1205,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         // a pending package load owns its nav id range
         bool pending_hit = false;
         bool pending_paged = false;
+        bool pending_erase_fences = false;
         SvPackage pkg;
         std::string pkg_text, hash;
         {
@@ -1209,6 +1217,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 pkg_text = m_load_pending.package_text;
                 hash = m_load_pending.hash;
                 pending_paged = m_load_pending.paged;
+                pending_erase_fences = m_load_pending.erase_fences;
                 if (ok && pending_paged)
                 {
                     m_paged = true;
@@ -1249,6 +1258,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                               (m_paged ? " (paged: loaded segment " +
                                          m_loaded_segment.mission + ")" : ""));
                 execCommands(cmds);
+                installPackageFences(pkg, pending_erase_fences);  // P4A-12
                 opPrepareDone(true, "");    // P4A-09: READY answers 1094
             }
             else if (!pending_paged && err.rfind("ack:4", 0) == 0)
@@ -1266,7 +1276,8 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 }
                 journalAppend("full layout rejected (" + err +
                               ") - paged load of mission " + start_m->id);
-                sendSegmentLoad(pkg, *start_m, pkg_text, hash);
+                sendSegmentLoad(pkg, *start_m, pkg_text, hash,
+                                pending_erase_fences);
             }
             else
             {
@@ -2275,18 +2286,57 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
 
 void CSupervisor::sendNavAction (const Json_de& ms)
 {
+    sendModuleAction(TYPE_AndruavMessage_NAV_ADAPTER_ACTION, ms);
+}
+
+
+void CSupervisor::sendModuleAction (const int message_type, const Json_de& ms)
+{
     // intermodule envelope: de_mavlink only accepts NAV_ADAPTER_ACTION when
-    // ty == "uv" and a module key is present (P2-04).
+    // ty == "uv" and a module key is present (P2-04); the same envelope
+    // marks the P4A-12 fence messages intermodule for the receiving
+    // module (a RemoteExecute loses its GCS-permission check on it)
     Json_de msg = {
         {INTERMODULE_ROUTING_TYPE, CMD_TYPE_INTERMODULE},
         {INTERMODULE_MODULE_KEY, SV_MODULE_KEY},
-        {ANDRUAV_PROTOCOL_MESSAGE_TYPE, TYPE_AndruavMessage_NAV_ADAPTER_ACTION},
+        {ANDRUAV_PROTOCOL_MESSAGE_TYPE, message_type},
         {ANDRUAV_PROTOCOL_MESSAGE_CMD, ms}
     };
     const std::string text = msg.dump();
     de::comm::CUavosModulesManager::getInstance().processIncommingServerMessage(
-        std::string(), TYPE_AndruavMessage_NAV_ADAPTER_ACTION,
+        std::string(), message_type,
         text.c_str(), text.length(), SV_MODULE_KEY);
+}
+
+
+void CSupervisor::installPackageFences (const SvPackage& pkg, const bool erase_fences)
+{
+    // P4A-12: erase then install through the same intermodule messages
+    // the v1 plan path uses - the fences physically persist across
+    // ABORT/unload (a flying vehicle must not lose them to an operator
+    // abort), so nothing clears them on the way out
+    const SvFencePlan plan = svPlanFenceInstall(erase_fences, pkg.fences);
+    if (plan.messages.empty()) return;
+
+    // a static unit (or one whose de_mavlink is gone) has no fence
+    // manager - nothing to erase into or install into
+    if (!de::comm::CUavosModulesManager::getInstance()
+            .hasAliveModuleOfClass(MODULE_CLASS_FCB))
+    {
+        journalAppend("FENCES skip - no fence manager");
+        return;
+    }
+
+    for (const SvFenceMessage& m : plan.messages)
+        sendModuleAction(m.msg_type, m.ms);
+    if (plan.do_erase) journalAppend("FENCES erase");
+    if (plan.fence_count > 0)
+        journalAppend("FENCES " + std::to_string(plan.fence_count) + " installed");
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_fence_count = plan.fence_count;
+        m_status_dirty = true;
+    }
 }
 
 

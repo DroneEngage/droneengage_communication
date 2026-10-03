@@ -337,6 +337,10 @@ struct SvPackage
     std::vector<SvRow> rows;
     Json_de events;
     Json_de handlers;
+    // P4A-12: the package "fences" array - v1 wire fence objects
+    // ({n,a,o,r,t,c,"0".."c-1"}), installed verbatim through the DE
+    // fence path at load/PREPARE
+    Json_de fences;
 
     SvPackage() = default;
     // the indexes hold pointers into missions/rows - a copy must rebuild

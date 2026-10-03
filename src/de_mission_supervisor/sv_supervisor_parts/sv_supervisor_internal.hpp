@@ -19,6 +19,7 @@
 #include "../sv_supervisor.hpp"
 #include "../sv_package_io.hpp"
 #include "../sv_package_model.hpp"
+#include "../sv_fences.hpp"
 #include "../sv_action_bridge.hpp"
 #include "../sv_action_dispatch.hpp"
 #include "../sv_op_control.hpp"
@@ -140,6 +141,8 @@ inline const char* svJournalKind (const std::string& l)
     // P4A-11: the phase tracker + operation end
     if (pre("PHASE"))                                     return "PHASE";
     if (pre("OP_END"))                                    return "OP_END";
+    // P4A-12: package fence erase/install
+    if (pre("FENCES"))                                    return "FENCES";
     if (pre("FAULT"))                                     return "FAULT";
     if (pre("action ") || pre("ACTION") || has(" action_id=")) return "ACTION";
     if (pre("emit "))                                     return "EMIT";

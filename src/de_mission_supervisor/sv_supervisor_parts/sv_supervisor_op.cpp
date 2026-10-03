@@ -150,7 +150,9 @@ void CSupervisor::opPrepare (const std::string& sender, const Json_de& cmd)
     }
     journalAppend("PREPARE " + p.run_id + " op=" + p.operation_name + " role=" +
                   pkg.role + " - loading package");
-    loadPackageValidated(pkg, p.package_json, p.package_hash);   // answers via opPrepareDone
+    // P4A-12: PREPARE always erases the unit's DE fences first
+    loadPackageValidated(pkg, p.package_json, p.package_hash,
+                         true /*erase_fences*/);   // answers via opPrepareDone
 }
 
 

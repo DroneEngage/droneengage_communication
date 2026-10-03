@@ -64,7 +64,7 @@ SvPackage::SvPackage (const SvPackage& o)
       phases(o.phases), op_end(o.op_end),
       required_caps(o.required_caps), fc_items(o.fc_items),
       missions(o.missions), rows(o.rows), events(o.events),
-      handlers(o.handlers)
+      handlers(o.handlers), fences(o.fences)
 {
     buildIndexes();
 }
@@ -77,7 +77,7 @@ SvPackage& SvPackage::operator= (const SvPackage& o)
     phases = o.phases; op_end = o.op_end;
     required_caps = o.required_caps; fc_items = o.fc_items;
     missions = o.missions; rows = o.rows; events = o.events;
-    handlers = o.handlers;
+    handlers = o.handlers; fences = o.fences;
     buildIndexes();
     return *this;
 }
@@ -530,6 +530,8 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
 
     pkg.events   = (j.contains("events")   && j["events"].is_object())   ? j["events"]   : Json_de::object();
     pkg.handlers = (j.contains("handlers") && j["handlers"].is_object()) ? j["handlers"] : Json_de::object();
+    // P4A-12: operation fences - the v1 wire form, copied verbatim
+    pkg.fences   = (j.contains("fences")   && j["fences"].is_array())    ? j["fences"]   : Json_de::array();
 
     pkg.buildIndexes();
     return pkg;

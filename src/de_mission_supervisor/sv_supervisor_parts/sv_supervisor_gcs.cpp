@@ -27,6 +27,9 @@ void CSupervisor::sendStatus ()
             // P3-03: every "requires" namespace satisfied (registry or
             // legacy module class) - the GCS shows a badge when false
             j["caps_ok"] = missingCapabilities(pkg).empty();
+            // P4A-12: the last fence-install count (-1 = none yet, the
+            // field stays absent); fences outlive the package on the unit
+            if (m_fence_count >= 0) j["fences"] = m_fence_count;
             // P4A-04: the 1090 bus counters (fleet packages only - a
             // 2/2.1 package leaves the field absent so old clients see
             // an unchanged payload)

@@ -201,6 +201,12 @@ class CSupervisor
         // -------- command execution (called WITHOUT the lock held)
         void execCommands (const std::vector<SvCommand>& cmds);
         void sendNavAction (const Json_de& ms);
+        /// P4A-12: any intermodule "mt"/"ms" on the SV_MODULE_KEY envelope
+        /// (the shared send behind sendNavAction + the fence installs)
+        void sendModuleAction (const int message_type, const Json_de& ms);
+        /// P4A-12: erase (1085 "e" / PREPARE) then install the package's
+        /// fences through the v1 DE fence path - no-op on a static unit
+        void installPackageFences (const SvPackage& pkg, const bool erase_fences);
         void dispatchActionRow (const SvCommand& c);
         /// SU-02: a sensor-lane DISPATCH_ACTION (row_index<0) - the same
         /// INVOKE/BRIDGE planning on a synthetic row carrying do+with
@@ -343,8 +349,11 @@ class CSupervisor
         /// caps warnings, persist, then the static / paged / full
         /// NavLoad paths. Fatal errors go through packageLoadFail so a
         /// PREPARE's failure also answers {a:"fail"} to its GCS.
+        /// erase_fences rides m_load_pending into the load-ok install
+        /// (P4A-12).
         void loadPackageValidated (SvPackage& pkg, const std::string& pkg_text,
-                                   const std::string& hash);
+                                   const std::string& hash,
+                                   const bool erase_fences);
         /// errorToGcs + (while a PREPARE is pending) the FAIL reply
         void packageLoadFail (const std::string& text);
         /// true while a ping burst (or the periodic one) wants a ping
@@ -384,7 +393,8 @@ class CSupervisor
         Json_de fcItemsJson (const SvPackage& pkg, int first_seq, int last_seq) const;
         /// P2-08: send a "load" action carrying only mission's segment
         void sendSegmentLoad (const SvPackage& pkg, const SvMission& mission,
-                              const std::string& pkg_text, const std::string& hash);
+                              const std::string& pkg_text, const std::string& hash,
+                              const bool erase_fences);
         void persistPackage (const std::string& pkg_text, const std::string& hash);
         void deletePackageFile ();
         void rollbackPackageFile ();
@@ -561,7 +571,18 @@ class CSupervisor
             // P2-08: this load carries only segment's mission segment
             bool            paged = false;
             SvLoadedSegment segment;
+            // P4A-12: erase the unit's DE fences before the package's
+            // are installed when this load lands (1085 "e"; PREPARE
+            // always sets it)
+            bool            erase_fences = false;
         } m_load_pending;
+
+        // P4A-12: fences installed by the last successful load/PREPARE.
+        // Fences physically persist across ABORT/unload (a flying vehicle
+        // must never lose its fences to an operator abort), so this is
+        // the count of the last install decision, not a live query;
+        // -1 = no install yet (the 1087 "fences" field stays absent)
+        int             m_fence_count = -1;
 
         // P2-08 paged mode: the FC holds only m_loaded_segment's segment,
         // rebased to FC seq 1. While m_upload_pending is active, FC seq

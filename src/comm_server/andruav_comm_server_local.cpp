@@ -584,9 +584,10 @@ void CAndruavCommServerLocal::API_pingServer()
 
 void CAndruavCommServerLocal::API_pingServer(const int64_t burst_id)
 {
-    // P4A-07: same ping envelope as the main link (tm + b). This link's
-    // pongs are NOT fed to the fleet clock - one time source (the main
-    // comm server) only, per CLOCK.md T2.
+    // P4A-07: same ping envelope as the main link (tm + b). With
+    // use_local_comm_server this link is the clock anchor (main and
+    // local never connect together), so its pongs feed the fleet
+    // clock the same way.
     Json_de message =  {
         {"t", get_time_usec()},
         // steady_clock: the same clock the supervisor's pong side reads

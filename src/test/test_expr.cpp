@@ -5,8 +5,9 @@
  * fixtures/expr_vectors.json pin the identical result — value or error
  * code — the TS twin (webclient expr.ts) must produce.
  *
- * Cases marked "skip" wait for the P4B-03 geo core; the geo stub layer
- * (de_expr_geo.cpp) is checked by the hardcoded block below.
+ * The geo built-ins are wired to the P4B-03 geo core
+ * (de_mission_supervisor/geo/); the geo wiring layer (de_expr_geo.cpp)
+ * is also checked by the hardcoded block below.
  *
  * Refresh the fixture with ./sync_fixtures.sh after the TS vectors
  * change.
@@ -105,8 +106,8 @@ int main (int argc, char** argv)
         else std::cerr << "  ^ in case: " << name << std::endl;
     }
 
-    // geo stub layer (until P4B-03): every geo builtin evaluates its
-    // arguments, is arity-checked, then reports "not_implemented"
+    // geo wiring layer (P4B-03): geo builtins evaluate into the mission
+    // geo core - real values, type errors and arity are all exercised
     {
         const int before = g_failures;
         const de::expr::ExprParseResult pr =
@@ -115,8 +116,8 @@ int main (int argc, char** argv)
         if (pr.ok)
         {
             const de::expr::ExprResult r = de::expr::eval(pr.ast, Json::object());
-            CHECK_TRUE(!r.ok);
-            if (!r.ok) CHECK_EQ(r.error, "not_implemented");
+            CHECK_TRUE(r.ok);
+            if (r.ok) CHECK_TRUE(r.value.is_number() && r.value.get<double>() > 0);
         }
         const de::expr::ExprParseResult pa = de::expr::parse("dist(a)");
         CHECK_TRUE(pa.ok);
@@ -126,8 +127,16 @@ int main (int argc, char** argv)
             CHECK_TRUE(!r.ok);
             if (!r.ok) CHECK_EQ(r.error, "arity");
         }
+        const de::expr::ExprParseResult pt = de::expr::parse("dist(a, b)");
+        CHECK_TRUE(pt.ok);
+        if (pt.ok)
+        {
+            const de::expr::ExprResult r = de::expr::eval(pt.ast, Json::object());
+            CHECK_TRUE(!r.ok);
+            if (!r.ok) CHECK_EQ(r.error, "type");
+        }
         if (g_failures == before) ++passed;
-        else std::cerr << "  ^ in case: geo stub layer" << std::endl;
+        else std::cerr << "  ^ in case: geo wiring layer" << std::endl;
     }
 
     // the ${...} surface form
@@ -160,7 +169,7 @@ int main (int argc, char** argv)
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " expr: " << passed << " cases, " << skipped
-              << " skipped (P4B-03), "
+              << " skipped, "
               << g_failures << " failed checks" << std::endl;
     return g_failures == 0 ? 0 : 1;
 }

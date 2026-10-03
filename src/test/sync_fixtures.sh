@@ -30,3 +30,5 @@ cp "$SRC"/fact_cover_vectors.json "$DST"/fact_cover_vectors.json
 echo "synced fact_cover_vectors.json -> $DST"
 cp "$SRC"/expr_vectors.json "$DST"/expr_vectors.json
 echo "synced expr_vectors.json -> $DST"
+cp "$SRC"/geo_vectors.json "$DST"/geo_vectors.json
+echo "synced geo_vectors.json -> $DST"

@@ -14,10 +14,11 @@ file(GLOB folder_mission_supervisor_parts "./de_mission_supervisor/sv_supervisor
 file(GLOB folder_mission_supervisor_bus "./de_mission_supervisor/bus/*.cpp")
 file(GLOB folder_mission_supervisor_world "./de_mission_supervisor/world/*.cpp")
 file(GLOB folder_mission_supervisor_expr "./de_mission_supervisor/expr/*.cpp")
+file(GLOB folder_mission_supervisor_geo "./de_mission_supervisor/geo/*.cpp")
 file(GLOB folder_de_geo "./de_geo/*.cpp")
 
 set(files ${folder_src} ${folder_common} ${folder_helpers} ${folder_de_common}
-${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner} ${folder_mission_supervisor} ${folder_mission_supervisor_parts} ${folder_mission_supervisor_bus} ${folder_mission_supervisor_world} ${folder_mission_supervisor_expr} ${folder_de_geo})
+${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner} ${folder_mission_supervisor} ${folder_mission_supervisor_parts} ${folder_mission_supervisor_bus} ${folder_mission_supervisor_world} ${folder_mission_supervisor_expr} ${folder_mission_supervisor_geo} ${folder_de_geo})
 
 
 add_executable( OUTPUT_BINARY ${files})

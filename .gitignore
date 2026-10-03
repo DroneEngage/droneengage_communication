@@ -43,3 +43,4 @@ src/test/test_sv_op_control
 src/test/test_sv_evidence
 src/test/test_ev_facts
 src/test/test_expr
+src/test/test_geo

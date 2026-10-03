@@ -735,7 +735,7 @@ static ExprResult builtinIn (const std::vector<Json_de>& args, size_t pos)
 }
 
 /// the closed builtin table - core math/collections. The geo names are
-/// resolved through the P4B-03 stub layer (de_expr_geo.cpp).
+/// resolved through the P4B-03 geo wiring layer (de_expr_geo.cpp).
 static const std::map<std::string, ExprBuiltinDef>& builtinTable ()
 {
     static const std::map<std::string, ExprBuiltinDef> table = {
@@ -759,7 +759,7 @@ static const ExprBuiltinDef* findBuiltin (const std::string& name,
     const auto& t = builtinTable();
     const auto it = t.find(name);
     if (it != t.end()) return &it->second;
-    // the geo stub layer (de_expr_geo.cpp) - P4B-03 swaps the bodies
+    // the geo wiring layer (de_expr_geo.cpp)
     if (geoBuiltinDef(name, geoDef)) return &geoDef;
     return nullptr;
 }

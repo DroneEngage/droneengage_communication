@@ -41,6 +41,8 @@ PERM_SOURCES = $(SRCDIR)/comm_server/andruav_permission_map.cpp \
                $(SRCDIR)/de_common/helpers/helpers.cpp
 WM_CORE_SOURCES = $(SRCDIR)/de_mission_supervisor/world/wm_core.cpp \
                   $(SRCDIR)/de_mission_supervisor/world/wm_model.cpp
+EXPR_SOURCES = $(SRCDIR)/de_mission_supervisor/expr/de_expr.cpp \
+               $(SRCDIR)/de_mission_supervisor/expr/de_expr_geo.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
@@ -53,6 +55,7 @@ GEO_PROJ_TEST_SOURCES = test_static_geo_projection.cpp
 PERM_TEST_SOURCES = test_permission_map.cpp
 WM_CORE_TEST_SOURCES = test_wm_core.cpp
 EVIDENCE_TEST_SOURCES = test_sv_evidence.cpp
+EXPR_TEST_SOURCES = test_expr.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model.o sv_evidence_core.o sv_core.o
@@ -66,6 +69,7 @@ EV_FLEET_OBJECTS = ev_clock.o ev_roster.o
 GEO_PROJ_OBJECTS = de_geo_projector.o helpers.o
 PERM_OBJECTS = andruav_permission_map.o andruav_unit.o helpers_perm.o
 WM_CORE_OBJECTS = wm_core.o wm_model.o
+EXPR_OBJECTS = de_expr.o de_expr_geo.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
@@ -78,6 +82,7 @@ GEO_PROJ_TEST_OBJECTS = test_static_geo_projection.o
 PERM_TEST_OBJECTS = test_permission_map.o
 WM_CORE_TEST_OBJECTS = test_wm_core.o
 EVIDENCE_TEST_OBJECTS = test_sv_evidence.o
+EXPR_TEST_OBJECTS = test_expr.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -95,10 +100,11 @@ WM_CORE_TARGET = test_wm_core
 SV_OPC_TARGET = test_sv_op_control
 SV_FENCES_TARGET = test_sv_fences
 SV_EVIDENCE_TARGET = test_sv_evidence
+EXPR_TARGET = test_expr
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -129,6 +135,8 @@ sv-op-control: $(SV_OPC_TARGET)
 sv-fences: $(SV_FENCES_TARGET)
 
 sv-evidence: $(SV_EVIDENCE_TARGET)
+
+expr: $(EXPR_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -311,7 +319,21 @@ $(EVIDENCE_TEST_OBJECTS): $(EVIDENCE_TEST_SOURCES)
 run-sv-evidence: $(SV_EVIDENCE_TARGET)
 	./$(SV_EVIDENCE_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence
+# P4B-02: the DE-EXPR/1 expression language (shared conformance
+# vectors with the TS twin, expr_vectors.json)
+$(EXPR_TARGET): $(EXPR_OBJECTS) $(EXPR_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(EXPR_OBJECTS): $(EXPR_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EXPR_SOURCES)
+
+$(EXPR_TEST_OBJECTS): $(EXPR_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EXPR_TEST_SOURCES)
+
+run-expr: $(EXPR_TARGET)
+	./$(EXPR_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -327,11 +349,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_OPC_TARGET)
 	./$(SV_FENCES_TARGET)
 	./$(SV_EVIDENCE_TARGET)
+	./$(EXPR_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -353,6 +376,7 @@ help:
 	@echo "  run-sv-op-control - Build and run the 1094 op-control test (P4A-09)"
 	@echo "  run-sv-fences   - Build and run the fence install-plan test (P4A-12)"
 	@echo "  run-sv-evidence - Build and run the fact-store test (P4F-02)"
+	@echo "  run-expr       - Build and run the DE-EXPR/1 conformance test (P4B-02)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

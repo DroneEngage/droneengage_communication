@@ -15,7 +15,7 @@ set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WEBCLIENT="${1:-$HERE/../../../droneengage_webclient_react}"
-SRC="$WEBCLIENT/src/js/core/mission/__fixtures__"
+SRC="$WEBCLIENT/src/js/core/mission/test/__fixtures__"
 DST="$HERE/fixtures"
 
 if [ ! -d "$SRC" ]; then
@@ -28,3 +28,5 @@ cp "$SRC"/wm_vectors.json "$DST"/wm_vectors.json
 echo "synced wm_vectors.json -> $DST"
 cp "$SRC"/fact_cover_vectors.json "$DST"/fact_cover_vectors.json
 echo "synced fact_cover_vectors.json -> $DST"
+cp "$SRC"/expr_vectors.json "$DST"/expr_vectors.json
+echo "synced expr_vectors.json -> $DST"

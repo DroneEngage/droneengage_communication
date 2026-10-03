@@ -1,0 +1,358 @@
+/**
+ * @file sv_supervisor_persist.cpp
+ * @brief CSupervisor - package/run file persistence and re-sync.
+ */
+
+#include "sv_supervisor_internal.hpp"
+
+void CSupervisor::persistPackage (const std::string& pkg_text, const std::string& hash)
+{
+    Json_de stored = {{"pkg", pkg_text}, {"hash", hash}};
+    {
+        // P4A-09: the fleet binding rides the package file - a reboot
+        // mid-deploy restores it so a GCS STATUS rebuilds its matrix
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_op_prepare.active && !m_op_prepare.party_roles.empty())
+        {
+            stored["bind"]   = m_op_prepare.party_roles;
+            stored["op_run"] = m_op_prepare.run_id;
+        }
+        else if (m_op_bound)
+        {
+            stored["bind"]   = m_op_party_roles;
+            stored["op_run"] = m_op_run_id;
+        }
+    }
+    const std::string tmp = m_package_file_path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << stored.dump();
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, m_package_file_path, ec);
+    if (ec)
+    {
+        PLOG(plog::error) << "CSupervisor: cannot persist " << m_package_file_path
+                          << ": " << ec.message();
+    }
+}
+
+
+void CSupervisor::deletePackageFile ()
+{
+    std::error_code ec;
+    std::filesystem::remove(m_package_file_path, ec);
+    // the package is unloaded: a pending load that fails later must not
+    // bring it back
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_package_file_guard.forgetPrevious();
+}
+
+
+/**
+ * @brief a new package load failed: the core still holds the previous
+ * package (if any), so its file comes back instead of being deleted.
+ */
+void CSupervisor::rollbackPackageFile ()
+{
+    bool restored;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        restored = m_package_file_guard.rollback();
+    }
+    if (restored)
+        journalAppend("previous package file restored");
+}
+
+
+// ---------------------------------------------------------- P2-11
+// run persistence + boot re-sync
+
+
+bool CSupervisor::readRunFile (const std::string& pkg_hash, Json_de& saved,
+                                 std::string& reason)
+{
+    std::ifstream f(m_run_file_path);
+    if (!f.is_open())
+    {
+        reason = "no run file";
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    try
+    {
+        saved = Json_de::parse(text);
+        // .value() on a wrong-typed field throws too - a corrupt run file
+        // is unreadable, never a reason to touch the package file
+        if (!saved.is_object() ||
+            saved.value("pkg_hash", "") != pkg_hash)
+        {
+            reason = "pkg_hash mismatch";
+            return false;
+        }
+        const std::string st = saved.value("st", "");
+        if (st != "RUNNING" && st != "PAUSED" && st != "FAULT")
+        {
+            reason = "st=" + st;
+            return false;
+        }
+        return true;
+    }
+    catch (...)
+    {
+        reason = "unreadable run file";
+        saved = Json_de();
+        return false;
+    }
+}
+
+
+void CSupervisor::bootResync (const Json_de& saved)
+{
+    // SU-02: no FC segments - restore without the de_mavlink hello; the
+    // nav lane comes back idle and the sensor lane restores its slots
+    // straight away
+    bool is_static = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        is_static = m_core.hasPackage() &&
+                    !m_core.package().hasFlightMissions();
+    }
+    if (is_static)
+    {
+        std::vector<SvCommand> cmds;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_core.onRestoreRun(saved, "", false, false, -1,
+                                       "", nowMs());
+        }
+        journalAppend("run " + saved.value("run", "") +
+                      " restored without FC contact (static package)");
+        execCommands(cmds);
+        restoreSensorLane(saved);
+        return;
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_resync = decltype(m_resync){};
+        m_resync.active = true;
+        m_resync.stage = 1;
+        m_resync.deadline_ms = nowMs() + SV_RESYNC_HELLO_MS;
+        m_resync.saved = saved;
+        // a saved paged marker means the FC check verifies only that
+        // mission's segment, not the whole package
+        const Json_de pg = saved.value("paged", Json_de());
+        if (pg.is_object())
+        {
+            const std::string mis = pg.value("mis", "");
+            const auto it = m_core.package().missions.find(mis);
+            if (it != m_core.package().missions.end())
+            {
+                m_resync.paged = true;
+                m_resync.segment = svSegmentFor(it->second);
+            }
+        }
+    }
+    journalAppend("run " + saved.value("run", "") +
+                  " saved mid-flight - waiting for de_mavlink hello to resync" +
+                  (m_resync.paged ? " [paged: " + m_resync.segment.mission + "]" : ""));
+}
+
+
+void CSupervisor::resyncOnHello ()
+{
+    Json_de items;
+    int nav_id = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 1) return;
+        m_resync.stage = 2;
+        m_resync.deadline_ms = nowMs() + SV_RESYNC_CHECK_MS;
+        nav_id = ++m_io_nav_counter;
+        m_resync.check_nav_id = nav_id;
+        const SvPackage& pkg = m_core.package();
+        items = m_resync.paged
+              ? fcItemsJson(pkg, m_resync.segment.start, m_resync.segment.end)
+              : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+    }
+    sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
+    journalAppend("resync: checking FC mission (" +
+                  std::string(items.size() ? "items sent" : "no items") + ")");
+}
+
+
+void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
+{
+    std::vector<SvCommand> cmds;
+    Json_de saved;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 2) return;
+        if (ok)
+        {
+            // the FC still holds the saved mission (page) - collect the
+            // mode + current seq reports that now start flowing
+            if (m_resync.paged)
+            {
+                m_paged = true;
+                m_loaded_segment = m_resync.segment;
+                m_core.setPagedUploads(true);
+            }
+            m_resync.stage = 3;
+            m_resync.deadline_ms = nowMs() + SV_RESYNC_FC_MS;
+            journalAppend("resync: FC mission verified - reading FC state");
+        }
+        else
+        {
+            journalAppend("resync: FC mission mismatch (" + err + ")");
+            cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
+                                       m_resync.armed, m_resync.flying,
+                                       m_resync.current_seq,
+                                       "resync:fc_mission_mismatch", nowMs());
+            saved = m_resync.saved;
+            m_resync.active = false;
+        }
+    }
+    execCommands(cmds);
+    if (!ok) restoreSensorLane(saved);
+}
+
+
+void CSupervisor::resyncMaybeDecide ()
+{
+    std::vector<SvCommand> cmds;
+    Json_de saved;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_resync.active || m_resync.stage != 3) return;
+        if (!m_resync.have_fc_mode) return;
+        // a disarmed vehicle completes on the mode report alone - no
+        // current seq is needed (it may never arrive on the ground)
+        if (m_resync.armed && !m_resync.have_current_seq) return;
+        cmds = m_core.onRestoreRun(m_resync.saved, m_resync.fc_mode,
+                                   m_resync.armed, m_resync.flying,
+                                   m_resync.current_seq, "", nowMs());
+        saved = m_resync.saved;
+        m_resync.active = false;
+    }
+    execCommands(cmds);
+    if (!saved.is_null()) restoreSensorLane(saved);
+}
+
+
+void CSupervisor::onPersistRequest ()
+{
+    SvEngineState st;
+    bool has_run;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        st = m_core.engineState();
+        has_run = !m_core.runId().empty();
+    }
+    if (st == SvEngineState::NO_PACKAGE ||
+        (st == SvEngineState::READY && !has_run))
+    {
+        deleteRunFile();                // clear / fresh package
+        return;
+    }
+    if (st == SvEngineState::COMPLETED || st == SvEngineState::STOPPED)
+    {
+        finalizeRunFile();              // terminal - keep a *.last.json
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_run_finalized = false;            // a live run may write again
+    m_persist_dirty = true;             // coalesced write on the 10 Hz tick
+}
+
+
+void CSupervisor::persistRunFileNow ()
+{
+    Json_de j;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // a finalized run keeps only de_run.last.json - a write racing the
+        // terminal rename (atomic tmp+rename on the tick thread) must not
+        // recreate the live file
+        if (m_run_finalized) return;
+        const SvLoadedSegment* pg =
+            (m_paged && m_loaded_segment.valid) ? &m_loaded_segment : nullptr;
+        j = m_core.serializeRunState(pg, (int64_t) std::time(nullptr),
+                                     nowMs());
+        // SU-02: the "sensor" object persists the lane's slots - restored
+        // next boot without any FC contact (deadline >= 5 s, pending do
+        // re-dispatched with the same action id)
+        if (m_core.hasPackage() &&
+            m_core.package().hasSensorMissions())
+            j["sensor"] = m_sensor_lane.serializeState(nowMs());
+        // P4A-04: the per-run event sequence survives a restart (F5)
+        if (m_core.hasPackage() && m_core.package().has_fleet)
+        {
+            j["bus_seq"] = m_bus.busSeq();
+            j["bus"] = m_bus.stateJson();   // receiver ordering + ids
+            // P4F-03: fact coverage + non-detection replay copies
+            // (detection envelopes rebuild from the wm sets)
+            j["facts"] = m_facts.stateJson();
+            // P4A-08: the live world-model sets ride the append log
+            // (de_run.json.wm); only the terminal snapshot embeds them
+            if (m_persist_world_model_snapshot) j["wm"] = m_world_model.toJson();
+        }
+    }
+    if (!svAtomicWriteFile(m_run_file_path, j.dump()))
+    {
+        PLOG(plog::error) << "CSupervisor: cannot write run file "
+                          << m_run_file_path;
+    }
+}
+
+
+void CSupervisor::deleteRunFile ()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_dirty = false;    // a stale flush must not recreate it
+        m_run_finalized = false;
+    }
+    std::error_code ec;
+    std::filesystem::remove(m_run_file_path, ec);
+    std::filesystem::remove(m_run_file_path + ".tmp", ec);
+    std::filesystem::remove(wmLogPath(), ec);
+    std::filesystem::remove(wmLogPath() + ".tmp", ec);
+}
+
+
+void CSupervisor::finalizeRunFile ()
+{
+    // keep the terminal snapshot for debugging: de_run.json ->
+    // de_run.last.json (write the latest state first, then move it)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (m_run_finalized) return;      // terminal rotate already done
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_world_model_snapshot = true;     // de_run.last.json keeps the table
+    }
+    persistRunFileNow();
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_persist_world_model_snapshot = false;
+        m_run_finalized = true;
+    }
+    std::string last = m_run_file_path;
+    const auto dot = last.rfind(".json");
+    last = (dot != std::string::npos ? last.substr(0, dot) : last) +
+           ".last.json";
+    std::error_code ec;
+    std::filesystem::rename(m_run_file_path, last, ec);
+    if (ec)
+    {
+        PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
+                          << ": " << ec.message();
+    }
+    std::filesystem::remove(wmLogPath(), ec);   // the snapshot superseded it
+}
+
+
+// ---------------------------------------------------------- SU-02 lane

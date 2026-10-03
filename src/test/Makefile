@@ -46,6 +46,7 @@ EXPR_SOURCES = $(SRCDIR)/de_mission_supervisor/expr/de_expr.cpp \
 GEO_SOURCES = $(SRCDIR)/de_mission_supervisor/geo/geo_core.cpp \
               $(SRCDIR)/de_mission_supervisor/geo/geo_generators.cpp
 SV_CORE_TEST_SOURCES = test_sv_core.cpp
+SV_PATTERNS_TEST_SOURCES = test_sv_patterns.cpp
 SV_PKG_TEST_SOURCES = test_sv_package.cpp
 CAP_TEST_SOURCES = test_cap_registry.cpp
 SV_DISPATCH_TEST_SOURCES = test_sv_dispatch.cpp
@@ -75,6 +76,7 @@ WM_CORE_OBJECTS = wm_core.o wm_model.o
 EXPR_OBJECTS = de_expr.o de_expr_geo.o
 GEO_OBJECTS = geo_core.o geo_generators.o
 SV_CORE_TEST_OBJECTS = test_sv_core.o
+SV_PATTERNS_TEST_OBJECTS = test_sv_patterns.o
 SV_PKG_TEST_OBJECTS = test_sv_package.o
 CAP_TEST_OBJECTS = test_cap_registry.o
 SV_DISPATCH_TEST_OBJECTS = test_sv_dispatch.o
@@ -107,10 +109,11 @@ SV_FENCES_TARGET = test_sv_fences
 SV_EVIDENCE_TARGET = test_sv_evidence
 EXPR_TARGET = test_expr
 GEO_TARGET = test_geo
+SV_PATTERNS_TARGET = test_sv_patterns
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -146,6 +149,8 @@ expr: $(EXPR_TARGET)
 
 geo-core: $(GEO_TARGET)
 
+sv-patterns: $(SV_PATTERNS_TARGET)
+
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_package_file.cpp
@@ -174,6 +179,14 @@ $(SV_PKG_OBJECTS): $(SV_PKG_SOURCES)
 
 $(SV_CORE_TEST_OBJECTS): $(SV_CORE_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_CORE_TEST_SOURCES)
+
+# P4B-03A: the pattern-compiled package walk (same core objects as
+# test_sv_core; fixture synced from the webclient goldens)
+$(SV_PATTERNS_TARGET): $(SV_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(SV_PATTERNS_TEST_OBJECTS): $(SV_PATTERNS_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_PATTERNS_TEST_SOURCES)
 
 $(SV_PKG_TEST_OBJECTS): $(SV_PKG_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_PKG_TEST_SOURCES)
@@ -357,7 +370,10 @@ $(GEO_TEST_OBJECTS): $(GEO_TEST_SOURCES)
 run-geo-core: $(GEO_TARGET)
 	./$(GEO_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core
+run-sv-patterns: $(SV_PATTERNS_TARGET)
+	./$(SV_PATTERNS_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -375,11 +391,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_EVIDENCE_TARGET)
 	./$(EXPR_TARGET)
 	./$(GEO_TARGET)
+	./$(SV_PATTERNS_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET)
 
 help:
 	@echo "Available targets:"

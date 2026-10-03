@@ -44,3 +44,4 @@ src/test/test_sv_evidence
 src/test/test_ev_facts
 src/test/test_expr
 src/test/test_geo
+src/test/test_sv_patterns

@@ -32,3 +32,8 @@ cp "$SRC"/expr_vectors.json "$DST"/expr_vectors.json
 echo "synced expr_vectors.json -> $DST"
 cp "$SRC"/geo_vectors.json "$DST"/geo_vectors.json
 echo "synced geo_vectors.json -> $DST"
+# P4B-03A: the pattern goldens live in __golden__ next to the op sources;
+# the concave-terrain package is the supervisor fixture for
+# set.cam_trigg / lane-action / mid-lane-resume behaviour.
+cp "$WEBCLIENT/src/js/core/mission/test/__golden__"/pattern_survey_concave_terrain.pkg.json "$DST"/pattern_survey_concave_terrain.pkg.json
+echo "synced pattern_survey_concave_terrain.pkg.json -> $DST"

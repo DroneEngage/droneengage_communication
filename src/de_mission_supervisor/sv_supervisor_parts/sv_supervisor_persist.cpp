@@ -314,6 +314,10 @@ void CSupervisor::persistRunFileNow ()
             // P4A-08: the live world-model sets ride the append log
             // (de_run.json.wm); only the terminal snapshot embeds them
             if (m_persist_world_model_snapshot) j["wm"] = m_world_model.toJson();
+            // P4B-06: our sector's progress bookkeeping + the merged
+            // progress table - the restore's own-sector claim check
+            // needs to know which sector (and lanes) were ours
+            j["tko"] = m_takeover.stateJson();
         }
     }
     if (!svAtomicWriteFile(m_run_file_path, j.dump()))

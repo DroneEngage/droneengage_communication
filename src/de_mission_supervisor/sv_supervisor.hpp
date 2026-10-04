@@ -45,6 +45,7 @@
 #include "bus/ev_routing.hpp"
 #include "world/wm_model.hpp"
 #include "alloc/sv_alloc.hpp"
+#include "alloc/sv_takeover.hpp"
 
 namespace de
 {
@@ -318,6 +319,13 @@ class CSupervisor
                                std::vector<SvCommand>& out);
         /// coordinator deadline + fallback + activation retries (tick)
         void allocTickLocked (std::vector<SvCommand>& out);
+        // -------- P4B-06: sector progress + takeover (lock held by callers)
+        /// bind the CSvTakeover hooks once at init (posture/fleet
+        /// snapshots, template + lane geometry, publish, alloc states)
+        void takeoverBindHooks ();
+        /// drain + execute the takeover machine's deferred commands
+        /// (bus publishes, journal lines, sector activate/withdraw)
+        void takeoverRunLocked (std::vector<SvCommand>& out);
         /// emit held (rate-limited) sys.target_update once their window
         /// passed - with the target's current state
         void wmHeldUpdatesLocked (const int64_t now,
@@ -514,6 +522,10 @@ class CSupervisor
         // driven by ALLOC_BEGIN commands, sys.alloc.* bus envelopes and
         // the supervisor tick; states die with the package
         alloc::CSvAlloc        m_alloc;
+        // P4B-06: sector progress + takeover - lane-progress emissions,
+        // release/orphan bookkeeping, rank-timed 'remaining' claims and
+        // the returning-owner stand-down; shares the sys.alloc.* wire
+        CSvTakeover            m_takeover;
         // P4B-07: the separation monitor - 1 Hz pacing, the per-peer
         // SEP_ALERT rate limit (10 s), the live hits for status "sep";
         // the block horizon itself lives in the core (m_sep_block_until_ms)

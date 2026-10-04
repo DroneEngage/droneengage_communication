@@ -376,6 +376,14 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
             else
                 params[it.key()] = v;
         }
+    // P4B-06: a takeover activation carries the orphan's done lanes in
+    // ctx.alloc.skip_lanes - the generator drops exactly those lanes
+    // (geometric ids are stable across the skip, so the remaining lanes
+    // keep their lane<k> tags)
+    if (ctx.contains("alloc") && ctx["alloc"].is_object() &&
+        ctx["alloc"].contains("skip_lanes") &&
+        ctx["alloc"]["skip_lanes"].is_array())
+        params["skip_lanes"] = ctx["alloc"]["skip_lanes"];
     Json_de gen_items;
     try
     {

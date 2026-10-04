@@ -48,3 +48,4 @@ src/test/test_sv_patterns
 src/test/test_de_inst
 src/test/test_alloc
 src/test/test_sep
+src/test/test_takeover

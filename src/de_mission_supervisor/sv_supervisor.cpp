@@ -172,6 +172,7 @@ void CSupervisor::init ()
     // P4B-05: the allocation state machine - hooks reference live
     // members (core/bus/clock/roster), bound once
     allocBindHooks();
+    takeoverBindHooks();
     if (jsonConfig.contains("sv_accel_s") &&
         jsonConfig["sv_accel_s"].is_number())
         m_core.setAccelS(jsonConfig["sv_accel_s"].get<double>());
@@ -337,6 +338,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             // bus_seq survives so a reboot never reuses sequence numbers
             m_bus.resetAll();
             m_alloc.reset();            // P4B-05: allocation states too
+            m_takeover.reset();         // P4B-06: sector progress + takeover
             m_roster.clear();           // P4A-07: peers die with it
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -616,6 +618,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             bindSensorLane();
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
             m_alloc.reset();            // P4B-05: allocation states too
+            m_takeover.reset();         // P4B-06: sector progress + takeover
             m_roster.clear();           // P4A-07: peers die with it
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -913,6 +916,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             resetSensorLane();
             m_bus.resetAll();           // P4A-04: fleet state dies with it
             m_alloc.reset();            // P4B-05: allocation states too
+            m_takeover.reset();         // P4B-06: sector progress + takeover
             m_roster.clear();           // P4A-07: peers die with it
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -1073,6 +1077,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 resetSensorLane();
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
                 m_alloc.reset();            // P4B-05: allocation states too
+                m_takeover.reset();         // P4B-06: sector progress + takeover
                 m_roster.clear();           // P4A-07: peers die with it
                 sepResetLocked();           // P4B-07: monitor state too
                 wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -1264,6 +1269,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     bindSensorLane();
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
                     m_alloc.reset();            // P4B-05: allocation states too
+                    m_takeover.reset();         // P4B-06: sector progress + takeover
                     m_roster.clear();           // P4A-07: peers die with it
                     sepResetLocked();           // P4B-07: monitor state too
                     wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -1451,7 +1457,12 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 if (e == "current")
                     cmds = m_core.onFcCurrent(seq, now);
                 else
+                {
                     cmds = m_core.onFcReached(seq, now);
+                    // P4B-06: a gen: lane endpoint feeds sector progress
+                    m_takeover.onReached(seq, (uint64_t) now);
+                    takeoverRunLocked(cmds);
+                }
             }
         }
         execCommands(cmds);
@@ -1776,6 +1787,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         resetSensorLane();
         m_bus.resetAll();           // P4A-04: fleet state dies with it
         m_alloc.reset();            // P4B-05: allocation states too
+        m_takeover.reset();         // P4B-06: sector progress + takeover
         m_roster.clear();           // P4A-07: peers die with it
         sepResetLocked();           // P4B-07: monitor state too
         wmResetLocked();            // P4A-08: the model (+ its log) too
@@ -2738,6 +2750,12 @@ void CSupervisor::restoreSensorLane (const Json_de& saved)
         // onRestoreRun - rebuild the replay index from the restored
         // evidence store + world model (idempotent)
         factsRebuildLocked();
+        // P4B-06: our sector comes back with its progress bookkeeping -
+        // a claim observed while we were down stands us down instead of
+        // resuming a sector another vehicle has adopted
+        m_takeover.onSelfReturn(saved.value("tko", Json_de()),
+                                (uint64_t) nowMs());
+        takeoverRunLocked(sc);
         if (m_sensor_restored) return;
         m_sensor_restored = true;
         const Json_de sensor = saved.value("sensor", Json_de());

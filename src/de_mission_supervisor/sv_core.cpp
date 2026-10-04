@@ -4,12 +4,20 @@
  */
 
 #include "sv_core.hpp"
+#include "sv_package_io.hpp"
 
 using namespace de::mission_supervisor;
 
 static bool svIsHoldKind (const std::string& kind);
 static bool svIsContingencyKind (const std::string& kind);
 static bool svIsNavKind (const std::string& kind);
+
+/// P4B-05: the template carries an `allocate` spec (stored verbatim by
+/// the package model; an empty object still counts as allocated)
+static bool svTemplateIsAllocated (const SvTemplate& t)
+{
+    return t.allocate.is_object() && !t.allocate.is_null();
+}
 
 
 CSupervisorCore::CSupervisorCore()
@@ -1831,7 +1839,12 @@ Json_de CSupervisorCore::instCtx (const SvEventSeen* ev) const
                  {"p", ev->payload.is_object() ? ev->payload : Json_de::object()},
                  {"src", ev->source_party}, {"t", ev->fleet_time_ms},
                  {"tgt", ev->target_id}};
+    return buildInstCtx(event);
+}
 
+
+Json_de CSupervisorCore::buildInstCtx (const Json_de& event) const
+{
     // target = the world-model entry the envelope names (payload tid,
     // else envelope tgt) - null when there is no match
     Json_de target = Json_de(nullptr);
@@ -2234,7 +2247,15 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
         m_active_trigger_event = ctx.contains("event") ? ctx["event"]
                                                        : Json_de(nullptr);
         if (cand.tmpl != nullptr)
-            beginTemplateActivation(*cand.tmpl, cause, manual, ctx, now_ms, cmds);
+        {
+            // P4B-05: an allocated template bids first - the assignment
+            // (not this trigger) instantiates it via onAllocActivate
+            if (svTemplateIsAllocated(*cand.tmpl) && !ctx.contains("alloc"))
+                beginAllocation(*cand.tmpl, ctx, 0, true, cmds);
+            else
+                beginTemplateActivation(*cand.tmpl, cause, manual, ctx,
+                                        now_ms, cmds);
+        }
         else
             activateMissionById(cand_id, reason, now_ms, cmds);
         return;
@@ -2257,6 +2278,17 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
                                           " suppressed (priority " +
                                           std::to_string(cand.priority) +
                                           " <= active " + std::to_string(cur_prio) + ")"));
+        return;
+    }
+
+    // P4B-05: an allocated template bids instead of preempting - the
+    // active mission keeps flying while the assignment resolves; if our
+    // claim wins a sector, onAllocActivate re-enters here and the
+    // preempt happens then (a not-selected bid changes nothing)
+    if (cand.tmpl != nullptr && svTemplateIsAllocated(*cand.tmpl) &&
+        !ctx.contains("alloc"))
+    {
+        beginAllocation(*cand.tmpl, ctx, cur_prio, false, cmds);
         return;
     }
 
@@ -2884,7 +2916,20 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
     if (tit != m_package.templates.end())
     {
         const Json_de ctx = instCtx(nullptr);   // no triggering envelope
-        beginTemplateActivation(tit->second, mission_id, true, ctx, now_ms, cmds);
+        // P4B-05: an allocated branch/manual target still goes through
+        // the bid/assign/claim round (eid "0" - every vehicle that sees
+        // the same branch derives the same aid)
+        if (svTemplateIsAllocated(tit->second))
+        {
+            const auto am = m_package.missions.find(m_active_mission);
+            const int cp = (am != m_package.missions.end())
+                         ? am->second.priority : 0;
+            beginAllocation(tit->second, ctx, cp,
+                            m_mission_state == SvMissionState::NONE, cmds);
+        }
+        else
+            beginTemplateActivation(tit->second, mission_id, true, ctx,
+                                    now_ms, cmds);
         return;
     }
     const auto it = m_package.missions.find(mission_id);
@@ -3044,6 +3089,114 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
 
     m_active_trigger_event = seg.trigger_event;
     beginActivation(m_package.missions[seg.instance_key], now_ms, cmds, "gen");
+}
+
+
+// ---------------------------------------------------------------- P4B-05
+
+void CSupervisorCore::beginAllocation (const SvTemplate& tmpl,
+                                       const Json_de& ctx,
+                                       const int cur_prio, const bool idle,
+                                       std::vector<SvCommand>& cmds)
+{
+    // same refusal as instantiation - DE-Pilot owns the vehicle
+    if (m_depilot_active)
+    {
+        cmds.push_back(SvCommand::journal("GEN_BLOCKED depilot"));
+        return;
+    }
+    // S15: a role without flight missions (incl. static units) never
+    // bids for geometry - eligibility is a role property
+    if (!m_package.hasFlightMissions())
+    {
+        cmds.push_back(SvCommand::journal("ALLOC_BID skipped " + tmpl.id +
+                                          " (no flight missions)"));
+        return;
+    }
+    // the bid gate mirrors svInstantiate's precheck step - a vehicle
+    // whose prechecks fail never bids
+    for (int i = 0; i < (int) tmpl.precheck.size(); ++i)
+    {
+        const expr::ExprResult pr =
+            inst::svInstEvalTemplateExpr(tmpl.precheck[i], ctx);
+        if (!pr.ok)
+        {
+            cmds.push_back(SvCommand::journal("SKIP precheck " +
+                                              std::to_string(i)));
+            cmds.push_back(SvCommand::journal(inst::svInstExprErr(pr)));
+            return;
+        }
+        if (!(pr.value.is_boolean() && pr.value.get<bool>()))
+        {
+            cmds.push_back(SvCommand::journal("SKIP precheck " +
+                                              std::to_string(i)));
+            return;
+        }
+    }
+
+    // instance_key/aid - byte-identical derivation on every participant:
+    //   aid = sha256-16("<mission>|<mission>|<eid|0>")
+    std::string eid = "0";
+    if (ctx.contains("event") && ctx["event"].is_object() &&
+        ctx["event"].contains("id") && ctx["event"]["id"].is_string())
+        eid = ctx["event"]["id"].get<std::string>();
+    const std::string instance_key = tmpl.id + "|" + eid;
+    const std::string aid =
+        svSha256Hex(tmpl.id + "|" + instance_key).substr(7, 16);
+
+    SvCommand c;
+    c.kind = SvCmdKind::ALLOC_BEGIN;
+    c.name = tmpl.id;
+    c.payload = {
+        {"aid",      aid},
+        {"event",    ctx.contains("event") ? ctx["event"] : Json_de(nullptr)},
+        {"alloc",    tmpl.allocate},
+        {"cur_prio", cur_prio},
+        {"idle",     idle},
+    };
+    cmds.push_back(c);
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onAllocActivate (
+        const std::string& mission_id, const Json_de& event,
+        const Json_de& alloc, const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    const auto it = m_package.templates.find(mission_id);
+    if (it == m_package.templates.end())
+    {
+        cmds.push_back(SvCommand::journal("ALLOC_ERR unknown template " +
+                                          mission_id));
+        return finish(std::move(cmds));
+    }
+    Json_de ctx = buildInstCtx(event);
+    ctx["alloc"] = alloc;
+    // cause = the trigger event name when the claim came from one - the
+    // pending replay after an ACTIVATING predecessor re-runs its gates
+    std::string cause = mission_id;
+    if (event.is_object() && event.contains("n") && event["n"].is_string())
+        cause = event["n"].get<std::string>();
+    maybeActivate({nullptr, &it->second, it->second.priority, 0},
+                  cause, false, ctx, now_ms, cmds);
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onMissionWithdrawn (
+        const std::string& mission_id, const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    if (m_active_mission != mission_id ||
+        (m_mission_state != SvMissionState::ACTIVE &&
+         m_mission_state != SvMissionState::ACTIVATING))
+        return finish(std::move(cmds));
+    cmds.push_back(SvCommand::journal("mission " + mission_id +
+                                      " withdrawn (claim lost)"));
+    // ends cleanly through its end_state and pops the preempted mission
+    // back up - the same path a natural completion takes
+    completeActiveMission(now_ms, cmds);
+    return finish(std::move(cmds));
 }
 
 

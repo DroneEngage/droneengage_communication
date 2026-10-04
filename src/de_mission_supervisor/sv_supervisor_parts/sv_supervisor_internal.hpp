@@ -141,6 +141,15 @@ inline const char* svJournalKind (const std::string& l)
     // P4A-11: the phase tracker + operation end
     if (pre("PHASE"))                                     return "PHASE";
     if (pre("OP_END"))                                    return "OP_END";
+    // P4B-05: the allocation state machine (spec §5 claim rules)
+    if (pre("ALLOC_BID"))                                 return "ALLOC_BID";
+    if (pre("ALLOC_ASSIGN"))                              return "ALLOC_ASSIGN";
+    if (pre("ALLOC_REPLACED"))                            return "ALLOC_REPLACED";
+    if (pre("ALLOC_FALLBACK"))                            return "ALLOC_FALLBACK";
+    if (pre("ALLOC_NOT_SELECTED"))                        return "ALLOC_NOT_SELECTED";
+    if (pre("ALLOC_ERR"))                                 return "ALLOC_ERR";
+    if (pre("CLAIM_LOST"))                                return "CLAIM_LOST";
+    if (pre("CLAIM"))                                     return "CLAIM";
     // P4A-12: package fence erase/install
     if (pre("FENCES"))                                    return "FENCES";
     if (pre("FAULT"))                                     return "FAULT";

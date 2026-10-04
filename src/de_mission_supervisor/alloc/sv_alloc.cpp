@@ -1,0 +1,606 @@
+/**
+ * @file sv_alloc.cpp
+ * @brief TASK-P4B-05 — the per-aid allocation state machine; see
+ *  sv_alloc.hpp for the lifecycle and the wire contract.
+ */
+
+#include <algorithm>
+
+#include "sv_alloc.hpp"
+#include "alloc_assign.hpp"
+#include "../inst/de_inst.hpp"
+
+using de::mission_supervisor::SvCommand;
+using de::mission_supervisor::alloc::CSvAlloc;
+using de::mission_supervisor::alloc::SvAllocPhase;
+using de::mission_supervisor::alloc::SvAllocState;
+
+namespace
+{
+
+constexpr uint64_t C_COORD_DELAY_MS      = 1000;   // vehicle coordinator: window + 1 s
+constexpr uint64_t C_FALLBACK_DELAY_MS   = 6000;   // deterministic fallback: window + 6 s
+constexpr uint64_t C_REPLACE_WINDOW_MS   = 3000;   // a higher-prec assign may replace
+constexpr int      C_MAX_ACTIVATE_TRIES  = 30;     // ~30 s of activation retries
+constexpr size_t   C_MAX_STATES          = 32;     // live allocation instances
+constexpr size_t   C_MAX_ORPHAN_AIDS     = 32;     // aids seen before their begin
+constexpr size_t   C_MAX_ORPHAN_ENV      = 128;    // buffered orphan envelopes
+constexpr uint64_t C_DONE_TTL_MS         = 600000; // keep terminal states 10 min
+
+/// wire name helpers — the bus never prefixes sys.* names
+bool isAllocName (const std::string& n)
+{
+    return n == "sys.alloc.bid"     || n == "sys.alloc.assign" ||
+           n == "sys.alloc.claim"   || n == "sys.alloc.release" ||
+           n == "sys.alloc.progress";
+}
+
+std::string strField (const Json_de& j, const char* key)
+{
+    if (!j.is_object() || !j.contains(key)) return std::string();
+    const Json_de& v = j[key];
+    return v.is_string() ? v.get<std::string>() : std::string();
+}
+
+double numField (const Json_de& j, const char* key, const double fallback)
+{
+    if (!j.is_object() || !j.contains(key)) return fallback;
+    const Json_de& v = j[key];
+    return v.is_number() ? v.get<double>() : fallback;
+}
+
+bool boolField (const Json_de& j, const char* key, const bool fallback)
+{
+    if (!j.is_object() || !j.contains(key)) return fallback;
+    const Json_de& v = j[key];
+    return v.is_boolean() ? v.get<bool>() : fallback;
+}
+
+/// a polygon literal: [[lat,lng]…] with >= 3 numeric pairs
+bool isPoly (const Json_de& v)
+{
+    if (!v.is_array() || v.size() < 3) return false;
+    for (const Json_de& pt : v)
+        if (!pt.is_array() || pt.size() < 2 ||
+            !pt[0].is_number() || !pt[1].is_number()) return false;
+    return true;
+}
+
+} // anonymous namespace
+
+
+/* ================================================================== *
+ *  entry points                                                       *
+ * ================================================================== */
+
+void CSvAlloc::onBegin (const std::string& aid,
+                        const std::string& mission_id,
+                        const Json_de& event,
+                        const Json_de& alloc_spec,
+                        const int cur_prio, const bool idle,
+                        const uint64_t now_ms,
+                        std::vector<SvCommand>& cmds)
+{
+    SvAllocState* st = find(aid);
+    const bool created = (st == nullptr);
+    if (created)
+    {
+        if (m_states.size() >= C_MAX_STATES)
+        {
+            journalLine("ALLOC_ERR", "alloc begin dropped (state cap): " + aid);
+            return;
+        }
+        st = &m_states[aid];
+        st->aid         = aid;
+        st->mission_id  = mission_id;
+        st->event       = event;
+        st->spec        = alloc_spec;
+        // "<mission>|<envelope id|0>" - the same derivation svInstantiate
+        // uses for the dynamic segment key so activation tracking and
+        // withdraw compare like with like
+        std::string eid = "0";
+        if (event.is_object() && event.contains("id") && event["id"].is_string())
+            eid = event["id"].get<std::string>();
+        st->instance_key = mission_id + "|" + eid;
+        st->begin_ms = now_ms;
+    }
+    if (st->own_bid) return;    // a re-emitted begin never bids twice
+
+    if (m_hooks.flight_capable && !m_hooks.flight_capable())
+    {
+        journalLine("ALLOC_BID", "skipped " + st->aid + " " + mission_id +
+                    " (static unit / no flight missions)");
+        st->phase   = SvAllocPhase::DONE;
+        st->outcome = "not_selected";
+        return;
+    }
+    sendOwnBid(*st, cur_prio, idle);
+    // envelopes that arrived before this begin replay in arrival order now
+    if (created) mergeOrphans(*st, now_ms, cmds);
+}
+
+
+void CSvAlloc::onEnvelope (const std::string& name, const Json_de& p,
+                           const uint64_t now_ms,
+                           std::vector<SvCommand>& cmds)
+{
+    if (!isAllocName(name) || !p.is_object()) return;
+    const std::string aid = strField(p, "aid");
+    if (aid.empty()) return;
+
+    SvAllocState* st = find(aid);
+    if (st == nullptr)
+    {
+        // the ALLOC_BEGIN may still be in flight (the bus delivers the
+        // bid/assign before our own trigger round-trip) — buffer it.
+        if (m_orphans.size() >= C_MAX_ORPHAN_AIDS &&
+            m_orphans.find(aid) == m_orphans.end())
+        {
+            m_orphans.erase(m_orphans.begin());
+        }
+        std::vector<Json_de>& envs = m_orphans[aid];
+        if (envs.size() < C_MAX_ORPHAN_ENV)
+            envs.push_back(Json_de{{"n", name}, {"p", p}});
+        return;
+    }
+
+    if (name == "sys.alloc.bid")            onBid(st, p);
+    else if (name == "sys.alloc.assign")    onAssign(*st, p, now_ms, cmds);
+    else if (name == "sys.alloc.claim")     onClaim(*st, p, now_ms, cmds);
+    else if (name == "sys.alloc.release")   onRelease(*st, p);
+    // sys.alloc.progress is reserved (P4B-06); never consumed here
+}
+
+
+void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
+{
+    const std::string self = m_hooks.self_party ? m_hooks.self_party() : "";
+    for (auto& kv : m_states)
+    {
+        SvAllocState& st = kv.second;
+        if (st.phase == SvAllocPhase::DONE) continue;
+        const uint64_t window = (uint64_t) bidWindowMs(st);
+
+        // --- the vehicle coordinator: lowest party id among the bids it
+        //     has seen publishes prec:1 at window + 1 s after the first bid
+        if (!st.assign_seen && !st.coord_published &&
+            now_ms >= st.begin_ms + window + C_COORD_DELAY_MS)
+        {
+            st.coord_published = true;
+            bool lowest = true;
+            for (const auto& b : st.bids)
+                if (b.first < self) { lowest = false; break; }
+            if (lowest && !self.empty())
+            {
+                std::string err;
+                Json_de body = runAssign(st, err);
+                if (body.is_null())
+                {
+                    journalLine("ALLOC_ERR", "coordinator assign failed " +
+                                st.aid + ": " + err);
+                }
+                else
+                {
+                    Json_de p = body;
+                    p["aid"]   = st.aid;
+                    p["prec"]  = 1;
+                    p["coord"] = self;
+                    if (m_hooks.publish) m_hooks.publish("sys.alloc.assign", p);
+                    acceptAssign(st, p, now_ms, cmds);
+                }
+            }
+        }
+
+        // --- the deterministic fallback: no assign by window + 6 s → run
+        //     the same assignment over the bids we have and proceed as if
+        //     it had arrived (claims repair divergent bid sets)
+        if (!st.assign_seen && now_ms >= st.begin_ms + window + C_FALLBACK_DELAY_MS)
+        {
+            journalLine("ALLOC_FALLBACK", st.aid + " " + st.mission_id);
+            std::string err;
+            Json_de body = runAssign(st, err);
+            if (body.is_null())
+            {
+                journalLine("ALLOC_ERR", "fallback assign failed " + st.aid +
+                            ": " + err);
+                st.phase   = SvAllocPhase::DONE;
+                st.outcome = "error";
+            }
+            else
+            {
+                Json_de p = body;
+                p["aid"]   = st.aid;
+                p["prec"]  = 1;
+                p["coord"] = "fallback";
+                acceptAssign(st, p, now_ms, cmds);
+            }
+            continue;
+        }
+
+        // --- activation tracking: detect the start, retry a stalled
+        //     activation (an older ACTIVATING mission can pend the switch)
+        if (st.phase == SvAllocPhase::CLAIMED)
+        {
+            const std::string active =
+                m_hooks.active_mission ? m_hooks.active_mission() : "";
+            if (active == st.instance_key)
+            {
+                st.sector_started = true;
+                st.phase = SvAllocPhase::ACTIVE;
+            }
+            else if (st.activate_attempts < C_MAX_ACTIVATE_TRIES &&
+                     now_ms >= st.last_activate_ms + 1000)
+            {
+                st.activate_attempts++;
+                st.last_activate_ms = now_ms;
+                if (m_hooks.activate)
+                {
+                    std::vector<SvCommand> ac =
+                        m_hooks.activate(st.mission_id, st.event, st.alloc_ctx);
+                    cmds.insert(cmds.end(), ac.begin(), ac.end());
+                }
+            }
+            else if (st.activate_attempts >= C_MAX_ACTIVATE_TRIES)
+            {
+                journalLine("ALLOC_ERR", "activation stalled " + st.aid +
+                            " " + st.mission_id);
+                st.phase   = SvAllocPhase::DONE;
+                st.outcome = "stalled";
+            }
+        }
+        else if (st.phase == SvAllocPhase::ACTIVE)
+        {
+            const std::string active =
+                m_hooks.active_mission ? m_hooks.active_mission() : "";
+            if (active != st.instance_key)
+            {
+                st.phase   = SvAllocPhase::DONE;
+                st.outcome = "done";
+            }
+        }
+    }
+    pruneStates(now_ms);
+}
+
+
+void CSvAlloc::reset ()
+{
+    m_states.clear();
+    m_orphans.clear();
+}
+
+
+/* ================================================================== *
+ *  envelope handlers                                                  *
+ * ================================================================== */
+
+SvAllocState* CSvAlloc::find (const std::string& aid)
+{
+    auto it = m_states.find(aid);
+    return it == m_states.end() ? nullptr : &it->second;
+}
+
+
+void CSvAlloc::onBid (SvAllocState* st, const Json_de& p)
+{
+    const std::string party = strField(p, "party");
+    if (party.empty()) return;
+    // first bid wins on content; a duplicate only refreshes the entry
+    st->bids[party] = {
+        {"party",    party},
+        {"pos",      p.contains("pos") ? p["pos"] : Json_de(nullptr)},
+        {"bat",      p.contains("bat") ? p["bat"] : Json_de(nullptr)},
+        {"cur_prio", p.contains("cur_prio") ? p["cur_prio"] : Json_de(nullptr)},
+        {"idle",     boolField(p, "idle", false)},
+    };
+}
+
+
+void CSvAlloc::onAssign (SvAllocState& st, const Json_de& p,
+                         const uint64_t now_ms, std::vector<SvCommand>& cmds)
+{
+    if (!p.contains("sectors") || !p["sectors"].is_array()) return;
+    const int prec = (int) numField(p, "prec", 0.0);
+
+    if (!st.assign_seen)
+    {
+        acceptAssign(st, p, now_ms, cmds);
+        return;
+    }
+    // acceptance rule: a higher-prec assign may replace the accepted one
+    // within 3 s and only before the sector mission has started
+    if (prec > st.assign_prec &&
+        now_ms <= st.assign_first_ms + C_REPLACE_WINDOW_MS &&
+        !st.sector_started && st.phase != SvAllocPhase::DONE)
+    {
+        journalLine("ALLOC_REPLACED", st.aid + " prec " +
+                    std::to_string(st.assign_prec) + " -> " +
+                    std::to_string(prec));
+        if (st.claimed)
+        {
+            if (m_hooks.publish)
+                m_hooks.publish("sys.alloc.release",
+                    {{"aid", st.aid}, {"index", st.my_sector},
+                     {"party", m_hooks.self_party ? m_hooks.self_party() : ""}});
+            st.claimed   = false;
+            st.my_sector = -1;
+        }
+        acceptAssign(st, p, now_ms, cmds);
+    }
+}
+
+
+void CSvAlloc::onClaim (SvAllocState& st, const Json_de& p,
+                        const uint64_t now_ms, std::vector<SvCommand>& cmds)
+{
+    if (!p.contains("index") || !p["index"].is_number()) return;
+    const int index = (int) numField(p, "index", -1.0);
+    const std::string party = strField(p, "party");
+    if (index < 0 || party.empty()) return;
+    st.claims[index] = p;
+
+    if (!st.claimed || st.phase == SvAllocPhase::DONE ||
+        index != st.my_sector) return;
+    const std::string self = m_hooks.self_party ? m_hooks.self_party() : "";
+    if (party == self) return;
+
+    // flat deterministic rule: the lower party id holds the sector
+    if (party < self)
+        loseClaim(st, party, now_ms, cmds);
+    else
+        journalLine("CLAIM", "conflict " + st.aid + " index " +
+                    std::to_string(index) + " held vs " + party);
+}
+
+
+void CSvAlloc::onRelease (SvAllocState& st, const Json_de& p)
+{
+    if (!p.contains("index") || !p["index"].is_number()) return;
+    const int index = (int) numField(p, "index", -1.0);
+    const std::string party = strField(p, "party");
+    auto it = st.claims.find(index);
+    if (it != st.claims.end() && strField(it->second, "party") == party)
+        st.claims.erase(it);
+}
+
+
+/* ================================================================== *
+ *  assignment acceptance + claims                                     *
+ * ================================================================== */
+
+void CSvAlloc::acceptAssign (SvAllocState& st, const Json_de& p,
+                             const uint64_t now_ms,
+                             std::vector<SvCommand>& cmds)
+{
+    const std::string self = m_hooks.self_party ? m_hooks.self_party() : "";
+    if (!st.assign_seen) st.assign_first_ms = now_ms;
+    st.assign_seen      = true;
+    st.assign           = p;
+    st.assign_prec      = (int) numField(p, "prec", 0.0);
+    st.assign_accept_ms = now_ms;
+    journalLine("ALLOC_ASSIGN", st.aid + " prec " +
+                std::to_string(st.assign_prec) + " coord " +
+                strField(p, "coord") + " sectors " +
+                std::to_string(p["sectors"].size()));
+
+    const Json_de* mine = nullptr;
+    for (const Json_de& s : p["sectors"])
+        if (strField(s, "party") == self) { mine = &s; break; }
+
+    if (mine == nullptr)
+    {
+        st.phase   = SvAllocPhase::DONE;
+        st.outcome = "not_selected";
+        journalLine("ALLOC_NOT_SELECTED", st.aid + " " + st.mission_id);
+        return;
+    }
+
+    const int index = (int) numField(*mine, "index", -1.0);
+    // a prior claim on our sector from a lower party id already owns it
+    auto prior = st.claims.find(index);
+    if (prior != st.claims.end() &&
+        strField(prior->second, "party") < self)
+    {
+        loseClaim(st, strField(prior->second, "party"), now_ms, cmds);
+        return;
+    }
+
+    st.my_sector = index;
+    st.claimed   = true;
+    st.phase     = SvAllocPhase::CLAIMED;
+    st.claims[index] = {
+        {"aid", st.aid}, {"index", index}, {"party", self},
+        {"bidset_hash", p.contains("bidset_hash") ? p["bidset_hash"] : Json_de("")},
+    };
+    if (m_hooks.publish)
+        m_hooks.publish("sys.alloc.claim", st.claims[index]);
+    journalLine("CLAIM", st.aid + " index " + std::to_string(index) +
+                " of " + std::to_string(p["sectors"].size()));
+
+    st.alloc_ctx = {
+        {"sector",    (*mine)["poly"]},
+        {"index",     index},
+        {"n",         (int) p["sectors"].size()},
+        {"layer",     (int) numField(*mine, "layer", 0.0)},
+        {"layer_alt", numField(*mine, "layer_alt", 0.0)},
+    };
+    st.activate_attempts = 1;
+    st.last_activate_ms  = now_ms;
+    if (m_hooks.activate)
+    {
+        std::vector<SvCommand> ac =
+            m_hooks.activate(st.mission_id, st.event, st.alloc_ctx);
+        cmds.insert(cmds.end(), ac.begin(), ac.end());
+    }
+}
+
+
+void CSvAlloc::loseClaim (SvAllocState& st, const std::string& winner,
+                          const uint64_t now_ms,
+                          std::vector<SvCommand>& cmds)
+{
+    (void) now_ms;
+    journalLine("CLAIM_LOST", st.aid + " index " + std::to_string(st.my_sector) +
+                " to " + winner);
+    if (m_hooks.publish)
+        m_hooks.publish("sys.alloc.release",
+            {{"aid", st.aid}, {"index", st.my_sector},
+             {"party", m_hooks.self_party ? m_hooks.self_party() : ""}});
+    st.claimed = false;
+    if (m_hooks.active_mission && m_hooks.withdraw &&
+        m_hooks.active_mission() == st.instance_key)
+    {
+        std::vector<SvCommand> wc = m_hooks.withdraw(st.instance_key);
+        cmds.insert(cmds.end(), wc.begin(), wc.end());
+    }
+    st.phase   = SvAllocPhase::DONE;
+    st.outcome = "lost";
+}
+
+
+/* ================================================================== *
+ *  coordinator helpers                                                *
+ * ================================================================== */
+
+Json_de CSvAlloc::runAssign (SvAllocState& st, std::string& error_out)
+{
+    Json_de region, clip;
+    evalRegion(st, region, clip, error_out);
+    if (!error_out.empty()) return Json_de(nullptr);
+
+    Json_de bids = Json_de::array();
+    for (const auto& kv : st.bids) bids.push_back(kv.second);
+
+    Json_de input = {
+        {"bids",       bids},
+        {"region",     region},
+        {"split",      strField(st.spec, "split")},
+        {"max_n",      numField(st.spec, "max_n", 0.0)},
+        {"alt_layers", m_hooks.alt_layers ? m_hooks.alt_layers()
+                                          : Json_de::object()},
+    };
+    if (!clip.is_null()) input["clip"] = clip;
+
+    const SvAllocResult r = svAllocAssign(input);
+    if (!r.ok) { error_out = r.error; return Json_de(nullptr); }
+    return r.assign;
+}
+
+
+void CSvAlloc::evalRegion (SvAllocState& st, Json_de& region_out,
+                           Json_de& clip_out, std::string& error_out) const
+{
+    region_out = Json_de(nullptr);
+    clip_out   = Json_de(nullptr);
+    const std::string region_src = strField(st.spec, "region");
+    if (region_src.empty()) { error_out = "alloc: no region"; return; }
+
+    const Json_de ctx = m_hooks.inst_ctx ? m_hooks.inst_ctx(st.event)
+                                         : Json_de::object();
+    const expr::ExprResult region =
+        inst::svInstEvalTemplateExpr(region_src, ctx);
+    if (!region.ok) { error_out = "EXPR_ERR " + region.error; return; }
+    if (!isPoly(region.value)) { error_out = "alloc: region is not a polygon"; return; }
+    region_out = region.value;
+
+    const std::string clip_src = strField(st.spec, "clip");
+    if (clip_src.empty()) return;
+    const expr::ExprResult clip =
+        inst::svInstEvalTemplateExpr(clip_src, ctx);
+    if (!clip.ok) { error_out = "EXPR_ERR " + clip.error; return; }
+    if (!clip.value.is_null())
+    {
+        if (!isPoly(clip.value)) { error_out = "alloc: clip is not a polygon"; return; }
+        clip_out = clip.value;
+    }
+}
+
+
+void CSvAlloc::sendOwnBid (SvAllocState& st, const int cur_prio, const bool idle)
+{
+    Json_de self = Json_de::object();
+    if (m_hooks.inst_ctx)
+    {
+        const Json_de ctx = m_hooks.inst_ctx(st.event);
+        if (ctx.is_object() && ctx.contains("self")) self = ctx["self"];
+    }
+    const std::string party = strField(self, "party").empty()
+        ? (m_hooks.self_party ? m_hooks.self_party() : "")
+        : strField(self, "party");
+    Json_de bid = {
+        {"aid",      st.aid},
+        {"party",    party},
+        {"pos",      self.contains("pos") ? self["pos"] : Json_de(nullptr)},
+        {"bat",      self.contains("bat") ? self["bat"] : Json_de(nullptr)},
+        {"cur_prio", cur_prio},
+        {"idle",     idle},
+        {"t",        m_hooks.now_fleet_ms ? m_hooks.now_fleet_ms() : 0},
+    };
+    st.bids[party] = {
+        {"party",    party},
+        {"pos",      bid["pos"]},
+        {"bat",      bid["bat"]},
+        {"cur_prio", cur_prio},
+        {"idle",     idle},
+    };
+    st.own_bid = true;
+    if (m_hooks.publish) m_hooks.publish("sys.alloc.bid", bid);
+    journalLine("ALLOC_BID", st.aid + " " + st.mission_id);
+}
+
+
+int CSvAlloc::bidWindowMs (const SvAllocState& st) const
+{
+    const double w = numField(st.spec, "bid_window_s", 5.0);
+    return w > 0 ? (int) (w * 1000.0) : 5000;
+}
+
+
+void CSvAlloc::mergeOrphans (SvAllocState& st, const uint64_t now_ms,
+                             std::vector<SvCommand>& cmds)
+{
+    auto it = m_orphans.find(st.aid);
+    if (it == m_orphans.end()) return;
+    const std::vector<Json_de> envs = it->second;
+    m_orphans.erase(it);
+    // replay in arrival order through the real handlers so a buffered
+    // assign accepts, a buffered claim conflicts, a buffered release clears
+    for (const Json_de& e : envs)
+    {
+        const std::string n = strField(e, "n");
+        const Json_de&    p = e.contains("p") ? e["p"] : Json_de::object();
+        if (n == "sys.alloc.bid")           onBid(&st, p);
+        else if (n == "sys.alloc.assign")   onAssign(st, p, now_ms, cmds);
+        else if (n == "sys.alloc.claim")    onClaim(st, p, now_ms, cmds);
+        else if (n == "sys.alloc.release")  onRelease(st, p);
+        if (st.phase == SvAllocPhase::DONE) break;
+    }
+}
+
+
+void CSvAlloc::pruneStates (const uint64_t now_ms)
+{
+    if (m_states.size() <= C_MAX_STATES) return;
+    // drop the oldest terminal states first
+    for (auto it = m_states.begin();
+         it != m_states.end() && m_states.size() > C_MAX_STATES;)
+    {
+        if (it->second.phase == SvAllocPhase::DONE &&
+            now_ms >= it->second.begin_ms + C_DONE_TTL_MS)
+            it = m_states.erase(it);
+        else ++it;
+    }
+    while (m_states.size() > C_MAX_STATES)
+    {
+        auto oldest = m_states.begin();
+        for (auto it = m_states.begin(); it != m_states.end(); ++it)
+            if (it->second.begin_ms < oldest->second.begin_ms) oldest = it;
+        m_states.erase(oldest);
+    }
+}
+
+
+void CSvAlloc::journalLine (const std::string& kind, const std::string& text) const
+{
+    if (m_hooks.journal) m_hooks.journal(kind, text);
+}

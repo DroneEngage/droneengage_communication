@@ -1,0 +1,391 @@
+/**
+ * @file test_alloc.cpp
+ * @brief standalone conformance test for TASK-P4B-05 allocation
+ * assignment (de::mission_supervisor::alloc): the shared vectors in
+ * fixtures/alloc_vectors.json pin the identical result — bidset,
+ * bidset_hash, region and the sector/party/layer rows — the TS twin
+ * (webclient src/js/core/mission/alloc/assign.ts) produces.
+ *
+ * Each case carries the evaluated `allocate` input ({bids, region,
+ * clip?, split, max_n, alt_layers?}) and `expect` — either the assign
+ * body or a stable `error` message.
+ *
+ * Refresh the fixture with ./sync_fixtures.sh after the TS vectors
+ * change.
+ *
+ * Build & run:  make -C src/test alloc   &&   ./src/test/test_alloc
+ */
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../de_common/helpers/json_nlohmann.hpp"
+#include "../de_mission_supervisor/alloc/alloc_assign.hpp"
+#include "../de_mission_supervisor/alloc/sv_alloc.hpp"
+
+using Json = nlohmann::json;
+using namespace de::mission_supervisor;
+
+static int g_failures = 0;
+
+#define CHECK_TRUE(condition) \
+    do { \
+        if (!(condition)) { \
+            std::cerr << "CHECK FAILED: " << #condition << " at line " << __LINE__ << std::endl; \
+            ++g_failures; \
+        } \
+    } while(0)
+
+
+int vectorsMain (int argc, char** argv)
+{
+    const char* path = argc > 1 ? argv[1] : "fixtures/alloc_vectors.json";
+    std::ifstream f (path);
+    if (!f)
+    {
+        std::cerr << "cannot open " << path
+                  << " (run ./sync_fixtures.sh first)" << std::endl;
+        return 1;
+    }
+    Json vectors = Json::parse(f, nullptr, false);
+    if (vectors.is_discarded())
+    {
+        std::cerr << "bad json in " << path << std::endl;
+        return 1;
+    }
+
+    int passed = 0;
+    for (const auto& c : vectors["cases"])
+    {
+        const std::string name = c.value("name", "?");
+        const int before = g_failures;
+
+        const alloc::SvAllocResult r = alloc::svAllocAssign(c);
+
+        if (c.contains("error"))
+        {
+            CHECK_TRUE(!r.ok);
+            CHECK_TRUE(r.error == c["error"].get<std::string>());
+        }
+        else
+        {
+            CHECK_TRUE(r.ok);
+            if (r.ok)
+            {
+                const Json& expect = c["expect"];
+                CHECK_TRUE(r.assign["bidset"] == expect["bidset"]);
+                CHECK_TRUE(r.assign["bidset_hash"] == expect["bidset_hash"]);
+                CHECK_TRUE(r.assign["region"] == expect["region"]);
+                CHECK_TRUE(r.assign["sectors"] == expect["sectors"]);
+                if (r.assign != expect)
+                {
+                    std::cerr << "  assign mismatch in case: " << name << std::endl
+                              << "  got:    " << r.assign.dump() << std::endl
+                              << "  wanted: " << expect.dump() << std::endl;
+                    ++g_failures;
+                }
+            }
+        }
+
+        if (g_failures == before) ++passed;
+    }
+
+    std::cout << (g_failures == 0 ? "PASS" : "FAIL")
+              << " " << passed << "/" << vectors["cases"].size()
+              << " alloc vectors" << std::endl;
+    return g_failures == 0 ? 0 : 1;
+}
+
+
+/* ================================================================== *
+ *  CSvAlloc state machine - bids, coordinator, fallback, claims       *
+ * ================================================================== */
+namespace
+{
+
+/// a wired-up CSvAlloc whose hooks capture every side effect
+struct AllocHarness
+{
+    alloc::CSvAlloc alloc;
+    std::string self_party = "u1";
+    std::string active;                      // active_mission() answer
+    std::vector<Json>  published;            // {n,p}
+    std::vector<std::string> journals;       // "KIND text"
+    std::vector<Json>  activations;          // {mid,alloc}
+    std::vector<std::string> withdrawals;
+
+    AllocHarness ()
+    {
+        alloc::SvAllocHooks h;
+        h.inst_ctx = [this] (const Json& event)
+        {
+            return Json{{"event", event},
+                        {"target", nullptr},
+                        {"self", Json{{"pos", Json::array({10.0, 10.0, 0.0})},
+                                      {"bat", 80}, {"party", self_party}}},
+                        {"op", Json{{"area", Json::array(
+                                            {Json::array({10.0, 10.0}),
+                                             Json::array({10.01, 10.0}),
+                                             Json::array({10.01, 10.01}),
+                                             Json::array({10.0, 10.01})})},
+                                    {"params", Json::object()}}}};
+        };
+        h.alt_layers = [] ()
+        {
+            return Json{{"base", 40.0}, {"step", 20.0}};
+        };
+        h.now_fleet_ms = [] () { return (int64_t) 0; };
+        h.publish = [this] (const std::string& n, const Json& p)
+        {
+            published.push_back(Json{{"n", n}, {"p", p}});
+        };
+        h.journal = [this] (const std::string& kind, const std::string& text)
+        {
+            journals.push_back(kind + " " + text);
+        };
+        h.activate = [this] (const std::string& mid, const Json& ev,
+                             const Json& alloc_ctx)
+        {
+            (void) ev;
+            activations.push_back(Json{{"mid", mid}, {"alloc", alloc_ctx}});
+            return std::vector<SvCommand>{};
+        };
+        h.withdraw = [this] (const std::string& ikey)
+        {
+            withdrawals.push_back(ikey);
+            return std::vector<SvCommand>{};
+        };
+        h.active_mission = [this] () { return active; };
+        h.self_party = [this] () { return self_party; };
+        h.flight_capable = [] () { return true; };
+        alloc.bind(h);
+    }
+
+    static Json spec (const double window_s = 2.0)
+    {
+        return Json{{"policy", "partition"}, {"split", "strips"},
+                    {"region", "${op.area}"}, {"max_n", 3},
+                    {"bid_window_s", window_s}};
+    }
+    static Json triggerEvent ()
+    {
+        return Json{{"id", "e1"}, {"n", "sdr.signal"},
+                    {"p", Json{{"tid", "t1"}}}, {"src", "gcs"}};
+    }
+
+    bool journaled (const std::string& prefix) const
+    {
+        for (const std::string& j : journals)
+            if (j.rfind(prefix, 0) == 0) return true;
+        return false;
+    }
+    int publishedCount (const std::string& name) const
+    {
+        int n = 0;
+        for (const Json& e : published) if (e["n"] == name) ++n;
+        return n;
+    }
+};
+
+/// a foreign assign body assigning `party` sector 0 (and nobody else)
+Json assignFor (const std::string& aid, const std::string& party,
+                const int prec)
+{
+    return Json{{"aid", aid}, {"prec", prec}, {"coord", "x"},
+                {"bidset", Json::array({party})},
+                {"bidset_hash", "hhhhhhhhhhhhhhhh"},
+                {"region", Json::array()},
+                {"sectors", Json::array({
+                    Json{{"index", 0},
+                         {"poly", Json::array(
+                             {Json::array({10.0, 10.0}),
+                              Json::array({10.005, 10.0}),
+                              Json::array({10.005, 10.005}),
+                              Json::array({10.0, 10.005})})},
+                         {"party", party},
+                         {"layer", 0}, {"layer_alt", 40.0}}})}};
+}
+
+/// run the assignment against whatever bids are visible to `h` by
+/// reaching the fallback deadline (self always bids first at t0)
+void smTestBidAssignClaim ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.bid") == 1);
+    CHECK_TRUE(h.journaled("ALLOC_BID a1 search"));
+
+    // the vehicle coordinator: self is the only (lowest) bidder - at
+    // window+1 s it publishes prec:1 and claims its own assignment
+    h.alloc.onTick(1000 + 2000 + 1000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 1);
+    Json asg;
+    for (const Json& e : h.published)
+        if (e["n"] == "sys.alloc.assign") asg = e["p"];
+    CHECK_TRUE(asg["prec"] == 1);
+    CHECK_TRUE(asg["coord"] == "u1");
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 1);
+    CHECK_TRUE(h.activations.size() == 1);
+    CHECK_TRUE(h.activations[0]["mid"] == "search");
+    CHECK_TRUE(h.activations[0]["alloc"]["index"] == 0);
+    CHECK_TRUE(h.activations[0]["alloc"]["layer_alt"] == 40.0);
+    CHECK_TRUE(h.journaled("ALLOC_ASSIGN a1 prec 1"));
+    CHECK_TRUE(h.journaled("CLAIM a1 index 0"));
+    CHECK_TRUE(h.journaled("CLAIM_LOST") == false);
+
+    // the mission starts - the tick flips CLAIMED -> ACTIVE
+    h.active = "search|e1";
+    h.alloc.onTick(5000, cmds);
+    const auto& st = h.alloc.states().at("a1");
+    CHECK_TRUE(st.phase == alloc::SvAllocPhase::ACTIVE);
+}
+
+void smTestForeignAssignAndNotSelected ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+
+    // an assign that does not select us ends the instance
+    Json other = assignFor("a1", "u9", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", other, 1200, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_NOT_SELECTED a1"));
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 0);
+    CHECK_TRUE(h.activations.empty());
+
+    // ...and no coordinator publish or fallback afterwards
+    h.alloc.onTick(1000 + 2000 + 7000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+}
+
+void smTestClaimConflict ()
+{
+    AllocHarness h;
+    h.self_party = "u2";            // u1 outranks us on a conflict
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json mine = assignFor("a1", "u2", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", mine, 1200, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 1);
+
+    // a claim for our sector from a HIGHER party id - we hold
+    Json c1 = Json{{"aid", "a1"}, {"index", 0}, {"party", "u3"},
+                   {"bidset_hash", "hhhhhhhhhhhhhhhh"}};
+    h.alloc.onEnvelope("sys.alloc.claim", c1, 1300, cmds);
+    CHECK_TRUE(h.withdrawals.empty());
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 0);
+
+    // a claim for our sector from a LOWER party id - we lose: release
+    // published, the sector mission withdrawn through its end_state
+    h.active = "search|e1";
+    Json c2 = Json{{"aid", "a1"}, {"index", 0}, {"party", "u1"},
+                   {"bidset_hash", "hhhhhhhhhhhhhhhh"}};
+    h.alloc.onEnvelope("sys.alloc.claim", c2, 1400, cmds);
+    CHECK_TRUE(h.journaled("CLAIM_LOST a1 index 0 to u1"));
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+    CHECK_TRUE(h.withdrawals.size() == 1);
+    CHECK_TRUE(h.withdrawals[0] == "search|e1");
+    CHECK_TRUE(h.alloc.states().at("a1").phase ==
+               alloc::SvAllocPhase::DONE);
+}
+
+void smTestReplacement ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json a_prec1 = assignFor("a1", "u1", 1);
+    h.alloc.onEnvelope("sys.alloc.assign", a_prec1, 1200, cmds);
+    CHECK_TRUE(h.activations.size() == 1);
+
+    // a higher-prec assign inside 3 s replaces it (release + re-claim)
+    Json a_prec2 = assignFor("a1", "u1", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", a_prec2, 2000, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_REPLACED a1"));
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+    CHECK_TRUE(h.activations.size() == 2);
+    if (h.activations.size() != 2)
+        for (const std::string& j : h.journals)
+            std::cerr << "  journal: " << j << std::endl;
+
+    // another higher prec AFTER the 3 s window is ignored
+    Json a_prec3 = assignFor("a1", "u1", 3);
+    h.alloc.onEnvelope("sys.alloc.assign", a_prec3, 1200 + 3500, cmds);
+    CHECK_TRUE(h.activations.size() == 2);
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 2);
+}
+
+void smTestOrphanEnvelope ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    // a bid and the assign arrive before our own begin - the envelopes
+    // buffer per aid and replay when the state is created
+    Json bid = Json{{"aid", "a9"}, {"party", "u7"},
+                    {"pos", Json::array({10.0, 10.0})},
+                    {"bat", 50}, {"cur_prio", 0}, {"idle", true}, {"t", 0}};
+    h.alloc.onEnvelope("sys.alloc.bid", bid, 900, cmds);
+    Json a = assignFor("a9", "u1", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", a, 950, cmds);
+    CHECK_TRUE(h.activations.empty());          // nothing yet
+
+    h.alloc.onBegin("a9", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    CHECK_TRUE(h.alloc.states().at("a9").bids.count("u7") == 1);
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 1);
+    CHECK_TRUE(h.activations.size() == 1);
+}
+
+void smTestFallback ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    // a lower-party bidder exists - we never take the coordinator shot
+    Json bid = Json{{"aid", "a1"}, {"party", "a0"},
+                    {"pos", Json::array({10.0, 10.0})},
+                    {"bat", 50}, {"cur_prio", 0}, {"idle", true}, {"t", 0}};
+    h.alloc.onEnvelope("sys.alloc.bid", bid, 1100, cmds);
+    h.alloc.onTick(1000 + 2000 + 1000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+
+    // still silent at window+6 s - the deterministic fallback assigns
+    h.alloc.onTick(1000 + 2000 + 6000, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_FALLBACK a1"));
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0); // local only
+    // the assign itself is pinned by the vectors; what matters is the
+    // fallback ran it and the instance accepted it (claimed or not ours)
+    CHECK_TRUE(h.journaled("ALLOC_ASSIGN a1"));
+    CHECK_TRUE(h.alloc.states().at("a1").phase != alloc::SvAllocPhase::BIDDING);
+}
+
+int smMain ()
+{
+    const int before = g_failures;
+    smTestBidAssignClaim();
+    smTestForeignAssignAndNotSelected();
+    smTestClaimConflict();
+    smTestReplacement();
+    smTestOrphanEnvelope();
+    smTestFallback();
+    std::cout << (g_failures == before ? "PASS" : "FAIL")
+              << " alloc state machine" << std::endl;
+    return g_failures == before ? 0 : 1;
+}
+
+} // anonymous namespace
+
+
+int main (int argc, char** argv)
+{
+    const int v = vectorsMain(argc, argv);
+    const int s = smMain();
+    return v == 0 && s == 0 ? 0 : 1;
+}

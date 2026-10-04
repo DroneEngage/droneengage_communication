@@ -43,6 +43,7 @@
 #include "bus/ev_roster.hpp"
 #include "bus/ev_routing.hpp"
 #include "world/wm_model.hpp"
+#include "alloc/sv_alloc.hpp"
 
 namespace de
 {
@@ -291,6 +292,18 @@ class CSupervisor
         /// (diagnostic only; it never alters the operation)
         void phaseDivergenceLocked (const int64_t now,
                                     const bus::EvBusContext& ctx);
+        // -------- P4B-05: allocation (lock held by callers)
+        /// bind the CSvAlloc hooks once at init (bus publish, ctx
+        /// provider, journal, activation/withdrawal into the core)
+        void allocBindHooks ();
+        /// an ALLOC_BEGIN command reached the IO layer - bid once/aid
+        void allocBeginLocked (const SvCommand& c,
+                               std::vector<SvCommand>& out);
+        /// a sys.alloc.* envelope accepted by the bus
+        void allocEventLocked (const bus::SvEvEnvelope& e,
+                               std::vector<SvCommand>& out);
+        /// coordinator deadline + fallback + activation retries (tick)
+        void allocTickLocked (std::vector<SvCommand>& out);
         /// emit held (rate-limited) sys.target_update once their window
         /// passed - with the target's current state
         void wmHeldUpdatesLocked (const int64_t now,
@@ -483,6 +496,10 @@ class CSupervisor
         bool                     m_world_model_log_reset = true;
         size_t                   m_world_model_log_lines = 0;
         bool                     m_persist_world_model_snapshot = false;
+        // P4B-05: the per-aid allocation state machine - bound in init,
+        // driven by ALLOC_BEGIN commands, sys.alloc.* bus envelopes and
+        // the supervisor tick; states die with the package
+        alloc::CSvAlloc        m_alloc;
         // P4F-03: held sticky envelopes (the replay index) + the sync
         // state machine; the roster "fx" digest caches by cover gen
         bus::CEvFacts            m_facts;

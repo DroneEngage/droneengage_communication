@@ -1,0 +1,188 @@
+#ifndef SV_ALLOC_H
+#define SV_ALLOC_H
+
+/**
+ * sv_alloc.hpp — P4B-05: the per-aid allocation state machine.
+ *
+ * One allocation instance (`aid`) is created when a dynamic template with
+ * `allocate` fires (the supervisor emits ALLOC_BEGIN with the aid and the
+ * trigger event). The instance then walks:
+ *
+ *     BIDDING → (assign accepted) → CLAIMED → ACTIVE → DONE
+ *             → (fallback assign)  → CLAIMED → ...
+ *             → DONE  (not_selected | lost | error | stalled)
+ *
+ * The class is transport-free: all bus traffic goes out through the
+ * `publish` hook, all activation goes through the `activate`/`withdraw`
+ * hooks, all facts go through `journal`. The supervisor binds the hooks
+ * under m_lock; every entry point returns commands to run after the lock
+ * (same pattern as the facts requester).
+ *
+ * Wire (1090 envelope names, broadcast to the fleet binding):
+ *   sys.alloc.bid     {aid, party, pos, bat, cur_prio, idle, t}
+ *   sys.alloc.assign  {aid, prec, coord, bidset, bidset_hash, region,
+ *                      sectors:[{index, poly, party, layer, layer_alt}]}
+ *   sys.alloc.claim   {aid, index, party, bidset_hash}
+ *   sys.alloc.release {aid, index, party}
+ *   sys.alloc.progress (reserved; never emitted by the vehicle)
+ */
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "../../de_common/helpers/json_nlohmann.hpp"
+
+#include "../sv_commands.hpp"
+
+namespace de
+{
+namespace mission_supervisor
+{
+namespace alloc
+{
+
+/// Lifecycle of one allocation instance.
+enum class SvAllocPhase
+{
+    BIDDING,        ///< collecting bids; waiting for an assign
+    CLAIMED,        ///< we claimed a sector; activation pending/retrying
+    ACTIVE,         ///< our sector mission is the active mission
+    DONE            ///< terminal: outcome holds "not_selected"|"lost"|"error"|"done"
+};
+
+struct SvAllocState
+{
+    std::string aid;
+    std::string mission_id;
+    /// `mid|eid` — the instance key; also the dynamic-segment mission_id.
+    std::string instance_key;
+    Json_de     event;            ///< the trigger event (alloc ctx + once_per eid)
+    Json_de     spec;             ///< the template's `allocate` object
+
+    uint64_t    begin_ms   = 0;   ///< first bid seen (our own) — deadline base
+    bool        own_bid    = false;
+
+    /// party → the raw bid payload {party,pos,bat,cur_prio,idle}
+    std::map<std::string, Json_de> bids;
+
+    bool        assign_seen      = false;
+    Json_de     assign;           ///< the accepted assign payload
+    int         assign_prec      = -1;
+    uint64_t    assign_accept_ms = 0;
+    /// the FIRST accept stamps the 3 s replacement window - a higher-prec
+    /// assign only replaces within it and before the sector has started
+    uint64_t    assign_first_ms  = 0;
+    bool        coord_published  = false;  ///< coordinator shot taken (or declined)
+
+    /// sector index → last claim seen (for conflict resolution)
+    std::map<int, Json_de> claims;
+
+    int         my_sector      = -1;
+    bool        claimed        = false;
+    bool        sector_started = false;
+    Json_de     alloc_ctx;        ///< {sector,index,n,layer,layer_alt} for retries
+
+    SvAllocPhase phase = SvAllocPhase::BIDDING;
+    std::string  outcome;         ///< terminal note (phase == DONE)
+
+    int         activate_attempts = 0;
+    uint64_t    last_activate_ms  = 0;
+};
+
+/// Host bindings — every hook is invoked while the caller holds m_lock.
+struct SvAllocHooks
+{
+    /// inst ctx for the spec expressions: {event,target,self,op:{area,params}}
+    std::function<Json_de (const Json_de& event)>               inst_ctx;
+    /// the package's shared alt_layers {base, step}
+    std::function<Json_de ()>                                   alt_layers;
+    /// fleet-synchronised clock for the bid `t` field
+    std::function<int64_t ()>                                   now_fleet_ms;
+    /// broadcast a system envelope to the fleet binding
+    std::function<void (const std::string& name,
+                        const Json_de& payload)>                publish;
+    std::function<void (const std::string& kind,
+                        const std::string& text)>               journal;
+    /// start the sector mission: (mission_id, trigger event, alloc ctx) —
+    /// returns the core's command batch the caller appends to its own
+    std::function<std::vector<SvCommand> (const std::string& mission_id,
+                        const Json_de& event,
+                        const Json_de& alloc_ctx)>              activate;
+    /// end our sector mission cleanly (its end_state) after a lost claim
+    std::function<std::vector<SvCommand> (const std::string& instance_key)> withdraw;
+    /// CSupervisorCore::activeMissionId()
+    std::function<std::string ()>                               active_mission;
+    /// this unit's party id
+    std::function<std::string ()>                               self_party;
+    /// false for static units / roles without flight missions (S15)
+    std::function<bool ()>                                      flight_capable;
+};
+
+class CSvAlloc
+{
+public:
+    CSvAlloc () = default;
+    void bind (const SvAllocHooks& hooks) { m_hooks = hooks; }
+
+    /**
+     * The trigger re-emitted an allocation begin for (mission_id, event).
+     * Idempotent: a second begin for an existing aid is ignored (the
+     * when/once gates already passed once).
+     */
+    void onBegin (const std::string& aid,
+                  const std::string& mission_id,
+                  const Json_de& event,
+                  const Json_de& alloc_spec,
+                  int cur_prio, bool idle, uint64_t now_ms,
+                  std::vector<SvCommand>& cmds);
+
+    /// A sys.alloc.* envelope arrived (already deduped/self-echoed by the bus).
+    void onEnvelope (const std::string& name, const Json_de& payload,
+                     uint64_t now_ms, std::vector<SvCommand>& cmds);
+
+    /// Coordinator deadlines, the deterministic fallback, activation retries.
+    void onTick (uint64_t now_ms, std::vector<SvCommand>& cmds);
+
+    /// run end / package unload — every allocation dies with the package
+    void reset ();
+
+    /// read-only view for status/tests
+    const std::map<std::string, SvAllocState>& states () const { return m_states; }
+
+private:
+    SvAllocState* find (const std::string& aid);
+    void onBid (SvAllocState* st, const Json_de& p);
+    void onAssign (SvAllocState& st, const Json_de& p,
+                   uint64_t now_ms, std::vector<SvCommand>& cmds);
+    void onClaim (SvAllocState& st, const Json_de& p,
+                  uint64_t now_ms, std::vector<SvCommand>& cmds);
+    void onRelease (SvAllocState& st, const Json_de& p);
+    void acceptAssign (SvAllocState& st, const Json_de& p,
+                       uint64_t now_ms, std::vector<SvCommand>& cmds);
+    void loseClaim (SvAllocState& st, const std::string& winner,
+                    uint64_t now_ms, std::vector<SvCommand>& cmds);
+    /// evaluate region/clip, run svAllocAssign; empty Json on failure.
+    Json_de runAssign (SvAllocState& st, std::string& error_out);
+    void evalRegion (SvAllocState& st, Json_de& region_out,
+                     Json_de& clip_out, std::string& error_out) const;
+    void sendOwnBid (SvAllocState& st, int cur_prio, bool idle);
+    int  bidWindowMs (const SvAllocState& st) const;
+    void mergeOrphans (SvAllocState& st, uint64_t now_ms,
+                       std::vector<SvCommand>& cmds);
+    void pruneStates (uint64_t now_ms);
+    void journalLine (const std::string& kind, const std::string& text) const;
+
+    SvAllocHooks m_hooks;
+    std::map<std::string, SvAllocState> m_states;     // aid -> state
+    /// envelopes that arrived before their aid's ALLOC_BEGIN (out-of-order
+    /// bus delivery); merged into the state when it is created.
+    std::map<std::string, std::vector<Json_de>> m_orphans;
+};
+
+} // namespace alloc
+} // namespace mission_supervisor
+} // namespace de
+
+#endif // SV_ALLOC_H

@@ -64,6 +64,8 @@ EVIDENCE_TEST_SOURCES = test_sv_evidence.cpp
 EXPR_TEST_SOURCES = test_expr.cpp
 GEO_TEST_SOURCES = test_geo.cpp
 INST_TEST_SOURCES = test_de_inst.cpp
+ALLOC_SOURCES = $(SRCDIR)/de_mission_supervisor/alloc/alloc_assign.cpp
+ALLOC_TEST_SOURCES = test_alloc.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model_core.o sv_evidence_core.o sv_core.o
@@ -96,6 +98,8 @@ EVIDENCE_TEST_OBJECTS = test_sv_evidence.o
 EXPR_TEST_OBJECTS = test_expr.o
 GEO_TEST_OBJECTS = test_geo.o
 INST_TEST_OBJECTS = test_de_inst.o
+ALLOC_OBJECTS = alloc_assign.o
+ALLOC_TEST_OBJECTS = test_alloc.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -117,10 +121,11 @@ EXPR_TARGET = test_expr
 GEO_TARGET = test_geo
 SV_PATTERNS_TARGET = test_sv_patterns
 INST_TARGET = test_de_inst
+ALLOC_TARGET = test_alloc
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -159,6 +164,8 @@ geo-core: $(GEO_TARGET)
 sv-patterns: $(SV_PATTERNS_TARGET)
 
 de-inst: $(INST_TARGET)
+
+alloc: $(ALLOC_TARGET)
 
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
@@ -398,7 +405,22 @@ $(INST_TARGET): $(INST_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_model_
 run-de-inst: $(INST_TARGET)
 	./$(INST_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst
+# P4B-05: the pure allocation assignment (shared conformance vectors with
+# the TS twin, alloc_vectors.json); same objects the instantiation test
+# links (expr + geo + canonical JSON + svSha256Hex/-lcrypto)
+$(ALLOC_OBJECTS): $(ALLOC_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(ALLOC_SOURCES)
+
+$(ALLOC_TEST_OBJECTS): $(ALLOC_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(ALLOC_TEST_SOURCES)
+
+$(ALLOC_TARGET): $(ALLOC_OBJECTS) $(INST_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_model_io.o sv_package_io.o $(ALLOC_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
+
+run-alloc: $(ALLOC_TARGET)
+	./$(ALLOC_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -418,11 +440,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(GEO_TARGET)
 	./$(SV_PATTERNS_TARGET)
 	./$(INST_TARGET)
+	./$(ALLOC_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -447,6 +470,7 @@ help:
 	@echo "  run-expr       - Build and run the DE-EXPR/1 conformance test (P4B-02)"
 	@echo "  run-geo-core   - Build and run the geo core conformance test (P4B-03)"
 	@echo "  run-de-inst    - Build and run the instantiation conformance test (P4B-04)"
+	@echo "  run-alloc      - Build and run the allocation conformance test (P4B-05)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

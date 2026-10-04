@@ -43,6 +43,9 @@ void CSupervisor::approvalRaiseLocked (const SvCommand& c,
     // "auto" never raises a request (the core only emits APPROVAL_REQ
     // for other fields) - degrade a stray one to operator, fail-closed
     if (spec.is_auto) spec = approval::SvApprovalSpec();
+    // a launch request is operator-only whatever the policy field says
+    if (kind == approval::SvApprovalKind::LAUNCH)
+        spec = approval::SvApprovalSpec();
 
     approval::SvApprovalRequest r;
     r.req     = makeRunId();            // uuid-shaped, fresh per raise
@@ -165,6 +168,16 @@ void CSupervisor::approvalEventLocked (const bus::SvEvEnvelope& e,
     // the request leaves the status).
     const Json_de& p = e.p;
     if (!p.is_object()) return;
+    // only the operator's GCS may decide: a GCS envelope carries no op
+    // role and its src is not a bound op party. A peer vehicle sees the
+    // pending req in the broadcast 1087 status and must never be able to
+    // approve another vehicle's launch / release.
+    if (!e.role.empty() || m_op_party_roles.count(e.src) != 0)
+    {
+        out.push_back(SvCommand::journal(
+            "sys.approval rejected (sender " + e.src + " is a vehicle)"));
+        return;
+    }
     if (p.contains("to") && p["to"].is_string())
     {
         const std::string self =
@@ -174,8 +187,9 @@ void CSupervisor::approvalEventLocked (const bus::SvEvEnvelope& e,
     }
     const std::string req      = p.value("req", "");
     const std::string decision = p.value("decision", "");
-    const std::string by       = (p.contains("by") && p["by"].is_string())
-                               ? p["by"].get<std::string>() : e.src;
+    // the authenticated envelope src is the decider of record; the
+    // payload "by" is display-only and never replaces it in the journal
+    const std::string by       = e.src;
     approval::SvApprovalResolution res;
     if (!m_approval.decide(req, decision, by, res))
     {

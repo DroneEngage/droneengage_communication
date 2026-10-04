@@ -174,6 +174,13 @@ class CSvApproval
 
         const SvApprovalRequest* find (const std::string& req) const;
         bool empty () const { return m_pending.empty(); }
+        /// true while any request for `mission` still waits for a decision
+        bool hasPendingFor (const std::string& mission) const
+        {
+            for (const auto& kv : m_pending)
+                if (kv.second.mission == mission) return true;
+            return false;
+        }
         void clear ()
         {
             m_pending.clear();

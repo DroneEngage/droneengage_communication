@@ -114,6 +114,7 @@ struct AllocHarness
     std::vector<std::string> journals;       // "KIND text"
     std::vector<Json>  activations;          // {mid,alloc}
     std::vector<std::string> withdrawals;
+    bool approval_pending = false;           // approval_pending() answer
 
     AllocHarness ()
     {
@@ -157,6 +158,10 @@ struct AllocHarness
             return std::vector<SvCommand>{};
         };
         h.active_mission = [this] () { return active; };
+        h.approval_pending = [this] (const std::string&)
+        {
+            return approval_pending;
+        };
         h.self_party = [this] () { return self_party; };
         h.flight_capable = [] () { return true; };
         alloc.bind(h);
@@ -366,6 +371,88 @@ void smTestFallback ()
     CHECK_TRUE(h.alloc.states().at("a1").phase != alloc::SvAllocPhase::BIDDING);
 }
 
+/// equal-prec assigns from two vehicle coordinators: the larger bid set
+/// wins inside the window, then the lower hash; a smaller one is ignored
+void smTestEqualPrecConverges ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json small = assignFor("a1", "u1", 1);
+    h.alloc.onEnvelope("sys.alloc.assign", small, 1200, cmds);
+    CHECK_TRUE(h.activations.size() == 1);
+
+    Json big = assignFor("a1", "u1", 1);
+    big["bidset"] = Json::array({"u1", "u2"});
+    h.alloc.onEnvelope("sys.alloc.assign", big, 1500, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_REPLACED a1"));
+    CHECK_TRUE(h.activations.size() == 2);
+
+    // a smaller set (or an identical re-delivery) never replaces it back
+    h.alloc.onEnvelope("sys.alloc.assign", small, 1600, cmds);
+    h.alloc.onEnvelope("sys.alloc.assign", big, 1700, cmds);
+    CHECK_TRUE(h.activations.size() == 2);
+}
+
+/// a claim from a higher id must not overwrite a lower id's held claim
+void smTestClaimKeepsLowerParty ()
+{
+    AllocHarness h;
+    h.self_party = "u5";
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json c_low = Json{{"aid", "a1"}, {"index", 0}, {"party", "u2"}};
+    Json c_high = Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"}};
+    h.alloc.onEnvelope("sys.alloc.claim", c_low, 1100, cmds);
+    h.alloc.onEnvelope("sys.alloc.claim", c_high, 1200, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").claims.at(0)["party"] == "u2");
+    // our assign for that index now loses to the held lower-id claim
+    Json mine = assignFor("a1", "u5", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", mine, 1300, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.claim") == 0);
+    CHECK_TRUE(h.journaled("CLAIM_LOST a1"));
+}
+
+/// first bid wins: a re-sent bid never changes the stored bid
+void smTestFirstBidWins ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json b1 = Json{{"aid", "a1"}, {"party", "u7"}, {"bat", 50}, {"idle", true}};
+    Json b2 = Json{{"aid", "a1"}, {"party", "u7"}, {"bat", 99}, {"idle", true}};
+    h.alloc.onEnvelope("sys.alloc.bid", b1, 1100, cmds);
+    h.alloc.onEnvelope("sys.alloc.bid", b2, 1200, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").bids.at("u7")["bat"] == 50);
+}
+
+/// a pending operator approval pauses the activation retry budget; a real
+/// stall releases the claimed sector
+void smTestApprovalPausesStall ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    Json mine = assignFor("a1", "u1", 2);
+    h.alloc.onEnvelope("sys.alloc.assign", mine, 1200, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").phase == alloc::SvAllocPhase::CLAIMED);
+
+    h.approval_pending = true;           // 200 s of waiting for a human
+    for (uint64_t t = 2000; t < 200000; t += 1000) h.alloc.onTick(t, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").phase == alloc::SvAllocPhase::CLAIMED);
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 0);
+
+    h.approval_pending = false;          // decided/denied: budget runs
+    for (uint64_t t = 200000; t < 260000; t += 1000) h.alloc.onTick(t, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").phase == alloc::SvAllocPhase::DONE);
+    CHECK_TRUE(h.alloc.states().at("a1").outcome == "stalled");
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+}
+
 int smMain ()
 {
     const int before = g_failures;
@@ -375,6 +462,10 @@ int smMain ()
     smTestReplacement();
     smTestOrphanEnvelope();
     smTestFallback();
+    smTestEqualPrecConverges();
+    smTestClaimKeepsLowerParty();
+    smTestFirstBidWins();
+    smTestApprovalPausesStall();
     std::cout << (g_failures == before ? "PASS" : "FAIL")
               << " alloc state machine" << std::endl;
     return g_failures == before ? 0 : 1;

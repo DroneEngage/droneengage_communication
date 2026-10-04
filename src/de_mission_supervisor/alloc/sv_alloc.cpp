@@ -228,6 +228,13 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
                 st.sector_started = true;
                 st.phase = SvAllocPhase::ACTIVE;
             }
+            else if (m_hooks.approval_pending &&
+                     m_hooks.approval_pending(st.mission_id))
+            {
+                // a launch/activation approval is pending: the operator
+                // window (approval_timeout_s) outlives the retry budget,
+                // so wait without spending attempts
+            }
             else if (st.activate_attempts < C_MAX_ACTIVATE_TRIES &&
                      now_ms >= st.last_activate_ms + 1000)
             {
@@ -244,6 +251,12 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
             {
                 journalLine("ALLOC_ERR", "activation stalled " + st.aid +
                             " " + st.mission_id);
+                // free the sector: a held claim nobody flies orphans it
+                if (st.claimed)
+                {
+                    publishRelease(st, "stalled");
+                    st.claimed = false;
+                }
                 st.phase   = SvAllocPhase::DONE;
                 st.outcome = "stalled";
             }
@@ -300,7 +313,9 @@ void CSvAlloc::onBid (SvAllocState* st, const Json_de& p)
 {
     const std::string party = strField(p, "party");
     if (party.empty()) return;
-    // first bid wins on content; a duplicate only refreshes the entry
+    // first bid wins: a duplicate or late re-send never changes the bid
+    // set a coordinator already assigned over (own bid is inserted first)
+    if (st->bids.count(party) != 0) return;
     st->bids[party] = {
         {"party",    party},
         {"pos",      p.contains("pos") ? p["pos"] : Json_de(nullptr)},
@@ -328,7 +343,20 @@ void CSvAlloc::onAssign (SvAllocState& st, const Json_de& p,
     }
     // acceptance rule: a higher-prec assign may replace the accepted one
     // within 3 s and only before the sector mission has started
-    if (prec > st.assign_prec &&
+    // equal prec (several vehicle coordinators over different bid sets):
+    // every vehicle picks the same winner - the larger bid set, then the
+    // lower bidset_hash - so the fleet converges inside the window
+    const size_t new_n = p.contains("bidset") && p["bidset"].is_array()
+                       ? p["bidset"].size() : 0;
+    const size_t old_n = st.assign.contains("bidset") && st.assign["bidset"].is_array()
+                       ? st.assign["bidset"].size() : 0;
+    const std::string new_h = strField(p, "bidset_hash");
+    const std::string old_h = strField(st.assign, "bidset_hash");
+    const bool better =
+        prec > st.assign_prec ||
+        (prec == st.assign_prec &&
+         (new_n > old_n || (new_n == old_n && new_h < old_h)));
+    if (better &&
         now_ms <= st.assign_first_ms + C_REPLACE_WINDOW_MS &&
         !st.sector_started && st.phase != SvAllocPhase::DONE)
     {
@@ -353,7 +381,16 @@ void CSvAlloc::onClaim (SvAllocState& st, const Json_de& p,
     const int index = (int) numField(p, "index", -1.0);
     const std::string party = strField(p, "party");
     if (index < 0 || party.empty()) return;
-    st.claims[index] = p;
+    // the lower party id keeps a contested index: a later claim from a
+    // higher id (or a re-delivered one) must not overwrite it. A
+    // "remaining" takeover claim always wins (settled by the takeover layer)
+    const bool takeover = strField(p, "part") == "remaining";
+    const auto held = st.claims.find(index);
+    const bool keep_held = !takeover && held != st.claims.end() &&
+        strField(held->second, "party") != party &&
+        strField(held->second, "part") != "remaining" &&
+        strField(held->second, "party") < party;
+    if (!keep_held) st.claims[index] = p;
 
     // P4B-06: a part:"remaining" takeover claim is settled by the
     // takeover layer (SECTOR_TAKEN_OVER / CLAIM_LOST), not by the

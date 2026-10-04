@@ -123,6 +123,9 @@ struct SvAllocHooks
     std::function<std::vector<SvCommand> (const std::string& instance_key)> withdraw;
     /// CSupervisorCore::activeMissionId()
     std::function<std::string ()>                               active_mission;
+    /// true while an operator approval for the mission is still pending -
+    /// the activation retry budget must not burn while a human decides
+    std::function<bool (const std::string& mission_id)>         approval_pending;
     /// this unit's party id
     std::function<std::string ()>                               self_party;
     /// false for static units / roles without flight missions (S15)

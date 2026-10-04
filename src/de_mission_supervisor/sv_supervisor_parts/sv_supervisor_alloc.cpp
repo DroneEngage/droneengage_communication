@@ -89,6 +89,10 @@ void CSupervisor::allocBindHooks ()
     {
         return m_core.activeMissionId();
     };
+    h.approval_pending = [this] (const std::string& mission_id)
+    {
+        return m_approval.hasPendingFor(mission_id);
+    };
     h.self_party = [] ()
     {
         return de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;

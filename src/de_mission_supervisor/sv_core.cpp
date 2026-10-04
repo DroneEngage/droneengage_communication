@@ -2481,8 +2481,9 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
             if (eid.empty()) eid = manual ? "manual" : "0";
             Json_de policy = (cand.tmpl != nullptr) ? cand.tmpl->approval
                                                   : Json_de("operator");
-            if (policy.is_string() && policy.get<std::string>() == "auto")
-                policy = Json_de("operator");   // launch is never auto
+            // a ground launch is operator-gated only: neither "auto" nor
+            // {auto_with_veto} may start a vehicle without a human yes
+            policy = Json_de("operator");
             Json_de cont = {{"event", event},
                             {"manual", manual},
                             {"cause", cause}};

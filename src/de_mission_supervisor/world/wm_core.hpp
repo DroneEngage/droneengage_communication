@@ -58,9 +58,9 @@ constexpr double WM_UPDATE_FACTOR = 0.5;
 constexpr double WM_DEFAULT_UNC_M = 50.0;
 constexpr double WM_DEFAULT_CONF = 0.5;
 
-enum class WmState { Candidate, Confirmed, Dismissed };
+enum class WmState { Candidate, Confirmed, Dismissed, Served };
 
-const char* wmStateName (WmState st);          // "candidate"|"confirmed"|"dismissed"
+const char* wmStateName (WmState st);          // "candidate"|"confirmed"|"dismissed"|"served"
 bool        wmStateParse (const std::string& s, WmState& out);
 
 /// one detection = one accepted target-declared fleet event
@@ -77,6 +77,11 @@ struct WmDetection
     double      uncertainty_m = WM_DEFAULT_UNC_M;
     double      confidence = WM_DEFAULT_CONF;
     std::string source_party; // envelope src (detecting unit's party id)
+    // P4B-08: receiver-local origin instant, monotonic ms - rx_mono
+    // minus the envelope's age ("when this detection happened" on the
+    // local clock). Node-local - never shared, never digested; the
+    // auto_with_veto local form measures s from it. 0 = unknown.
+    int64_t     origin_ms = 0;
     // P4F-03: the fields a fact replay needs to rebuild the original
     // 1090 envelope - this store owns detection payloads for serving
     int64_t     fact_sequence = 0; // the author's fact sequence
@@ -99,6 +104,48 @@ struct WmDecision
     int64_t     author_sequence = 0; // per-author sequence (tie-break)
 };
 
+/// one serves mark = a delivered event whose declaration carries
+/// "serves": "<cls>"; its payload tid names the target it served. The
+/// mark anchors like a decision (target id or member/tombstone id) and
+/// pins the cluster to Served - the drop already happened, so it
+/// overrides Confirmed at any t; only a LATER Dismissed decision (by t)
+/// can set the state afterwards.
+struct WmServesMark
+{
+    std::string id;            // envelope id - the dedupe key
+    std::string target_ref;    // payload tid - anchors like tid_ref
+    double      fleet_ms = 0;  // event fleet ms
+    std::string source_party;  // envelope src (the serving unit)
+    int64_t     fact_sequence = 0; // bus fact sequence - tie-break
+};
+
+/// confirmation policy kinds (pkg.confirm per class)
+enum class WmPolicyKind { OperatorConfirm, Auto, KSourcesWithin, AutoWithVeto };
+
+const char* wmPolicyKindName (WmPolicyKind k);  // the pkg/journal name
+
+struct WmPolicy
+{
+    WmPolicyKind kind = WmPolicyKind::OperatorConfirm;
+    int64_t      k = 1;        // k_sources_within: distinct srcs needed
+    double       d_m = 0;      // k_sources_within: member->fused range
+    double       min_conf = 0; // auto: confidence threshold (0 = always)
+    double       s = 0;        // auto_with_veto: veto window, seconds
+};
+
+/// the instants the time-based rules evaluate against
+struct WmClock
+{
+    double  now_fleet = 0;     // fleet ms "now" (0 = no fleet time)
+    int     tq = 0;            // clock quality: 2 synced / 1 holdover / 0 never
+    double  now_mono = 0;      // receiver monotonic ms (the local form)
+};
+
+/// parse one pkg.confirm entry; anything unreadable falls back to
+/// operator_confirm (the declaration gate is the validator; a
+/// hand-edited package must fail safe)
+WmPolicy wmPolicyFromConfirm (const Json_de& entry);
+
 /// one fused cluster in the world-model table
 struct WmTarget
 {
@@ -109,6 +156,14 @@ struct WmTarget
     double      uncertainty_m = 0;  // >= WM_MIN_UNC_M
     double      confidence = 0;     // <= WM_CONF_MAX
     WmState     state = WmState::Candidate;
+    /// which rule produced `state`: "operator" (a decision), "serves"
+    /// (a serves mark), or the policy kind name. Feeds the
+    /// "WM_STATE <tid> <st> by <rule>" journal line.
+    std::string state_by = "operator_confirm";
+    /// auto_with_veto only: the clock form the rule evaluated with -
+    /// "fleet" when the node has usable fleet time, "local" otherwise.
+    /// "" for every other policy/state.
+    std::string veto_clock;
     std::vector<std::string> member_detection_ids; // detection ids
                                                    // sorted by (t, id)
     std::vector<std::string> member_sources; // distinct member sources,
@@ -152,16 +207,25 @@ bool wmDetectionFromEvent (const Json_de& p, const std::string& id,
                            const std::string& src, double t,
                            const std::string& cls, WmDetection& out);
 
-/// cluster + fuse + apply decisions; the table is sorted by tid.
-/// `tombstones` (capped-away detections by id): a decision whose tid_ref
-/// is no longer a member attaches to the cluster its tombstone would
-/// join (nearest member in reach, ties by tid) - a decision outlives the
-/// detection it named.
+/// cluster + fuse + apply decisions/serves/policies; the table is
+/// sorted by tid.
+/// `tombstones` (capped-away detections by id): a decision or serves
+/// mark whose tid_ref is no longer a member attaches to the cluster its
+/// tombstone would join (nearest member in reach, ties by tid) - a
+/// decision outlives the detection it named.
+/// `policies`: the per-class confirm policies (pkg.confirm). `clock`:
+/// the instants auto_with_veto evaluates against. `serves`: the held
+/// serves marks (events whose declaration carries "serves").
 std::vector<WmTarget> wmCompute (const std::vector<WmDetection>& detections,
                                  const std::vector<WmDecision>& decisions,
                                  const WmConfig& cfg = WmConfig{},
                                  const std::map<std::string, WmDetection>*
-                                     tombstones = nullptr);
+                                     tombstones = nullptr,
+                                 const std::map<std::string, WmPolicy>*
+                                     policies = nullptr,
+                                 const WmClock* clock = nullptr,
+                                 const std::vector<WmServesMark>*
+                                     serves = nullptr);
 
 /// diff two tables (old -> new); see WmDiff for the event mapping
 WmDiff wmDiff (const std::vector<WmTarget>& prev,

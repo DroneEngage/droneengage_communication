@@ -1950,8 +1950,10 @@ void CSupervisor::onTick ()
         m_bus.onTick();
         if (m_bus.consumeDirty()) m_persist_dirty = true;
 
-        // P4A-08 W8: one recompute per tick for whatever arrived since
-        if (m_world_model_dirty)
+        // P4A-08 W8: one recompute per tick for whatever arrived since.
+        // P4B-08: an auto_with_veto candidate moves on time alone - the
+        // veto window is re-evaluated every tick until it resolves
+        if (m_world_model_dirty || m_world_model.vetoPending())
         {
             m_world_model_dirty = false;
             wmRecomputeLocked(now, cmds);

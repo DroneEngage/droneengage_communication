@@ -655,7 +655,6 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
         }
         if (j.contains("area"))        pkg.area = j["area"];
         if (j.contains("alt_layers"))  pkg.alt_layers = j["alt_layers"];
-        if (j.contains("confirm"))     pkg.confirm = j["confirm"];
         if (j.contains("params"))      pkg.params = j["params"];
         pkg.role_start  = optString(j, "role_start", "air");
         pkg.auto_launch = j.contains("auto_launch") &&
@@ -663,6 +662,11 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
                           j["auto_launch"].get<bool>();
         pkg.role_layer  = optInt(j, "role_layer", -1);
     }
+
+    // P4B-08: per-class confirmation policies - emitted by the compiler
+    // for 2.3 packages but kept readable on 2.2 so hand-built packages
+    // can carry them too
+    if (j.contains("confirm"))         pkg.confirm = j["confirm"];
 
     pkg.buildIndexes();
     return pkg;

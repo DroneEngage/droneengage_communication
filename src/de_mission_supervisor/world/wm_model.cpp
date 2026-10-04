@@ -12,6 +12,8 @@ void CWorldModel::reset ()
     m_tombstone_order.clear();
     m_decisions.clear();
     m_decision_keys.clear();
+    m_serves.clear();
+    m_serves_keys.clear();
     m_targets.clear();
     m_update_emit_ms.clear();
     ++m_generation;
@@ -59,7 +61,26 @@ bool CWorldModel::noteDecision (const WmDecision& d)
 }
 
 
-WmDiff CWorldModel::recompute (std::vector<std::string>* dropped_ids)
+bool CWorldModel::noteServes (const WmServesMark& mark)
+{
+    if (mark.id.empty() || mark.target_ref.empty()) return false;
+    if (!m_serves_keys.insert(mark.id).second) return false;
+    m_serves.push_back(mark);
+    return true;
+}
+
+
+bool CWorldModel::vetoPending () const
+{
+    for (const WmTarget& t : m_targets)
+        if (t.state == WmState::Candidate && !t.veto_clock.empty())
+            return true;
+    return false;
+}
+
+
+WmDiff CWorldModel::recompute (const WmClock* clock,
+                               std::vector<std::string>* dropped_ids)
 {
     std::vector<WmDetection> dets;
     dets.reserve(m_detections.size());
@@ -84,7 +105,8 @@ WmDiff CWorldModel::recompute (std::vector<std::string>* dropped_ids)
         for (const auto& kv : m_detections) dets.push_back(kv.second);
     }
     std::vector<WmTarget> targets =
-        wmCompute(dets, m_decisions, m_config, &m_tombstones);
+        wmCompute(dets, m_decisions, m_config, &m_tombstones,
+                  &m_policies, clock, &m_serves);
 
     WmDiff diff = wmDiff(m_targets, targets);
     m_targets = std::move(targets);
@@ -115,6 +137,9 @@ Json_de CWorldModel::detectionJson (const WmDetection& d)
     if (d.fact_sequence > 0) j["fq"] = d.fact_sequence;
     if (!d.event_name.empty()) j["n"] = d.event_name;
     if (d.payload.is_object()) j["p"] = d.payload;
+    // P4B-08: the local veto baseline survives a reboot (node-local -
+    // it is never shared and never enters the digest)
+    if (d.origin_ms > 0) j["o"] = d.origin_ms;
     return j;
 }
 
@@ -137,6 +162,7 @@ bool CWorldModel::detectionFromJson (const Json_de& jd, WmDetection& d)
     d.event_name    = jd.value("n", "");
     d.payload = (jd.contains("p") && jd["p"].is_object()) ? jd["p"]
                                                         : Json_de::object();
+    d.origin_ms = jd.value("o", (int64_t) 0);
     return !d.id.empty();
 }
 
@@ -161,10 +187,30 @@ bool CWorldModel::decisionFromJson (const Json_de& jo, WmDecision& d)
 }
 
 
+Json_de CWorldModel::servesJson (const WmServesMark& mark)
+{
+    return Json_de{{"id", mark.id}, {"r", mark.target_ref},
+                   {"t", mark.fleet_ms}, {"src", mark.source_party},
+                   {"q", mark.fact_sequence}};
+}
+
+
+bool CWorldModel::servesFromJson (const Json_de& j, WmServesMark& mark)
+{
+    if (!j.is_object()) return false;
+    mark.id = j.value("id", "");
+    mark.target_ref = j.value("r", "");
+    mark.fleet_ms = j.value("t", 0.0);
+    mark.source_party = j.value("src", "");
+    mark.fact_sequence = j.value("q", (int64_t) 0);
+    return !mark.id.empty() && !mark.target_ref.empty();
+}
+
+
 Json_de CWorldModel::toJson () const
 {
     Json_de j = {{"v", 1}, {"d", Json_de::array()}, {"o", Json_de::array()},
-                 {"x", Json_de::array()}};
+                 {"x", Json_de::array()}, {"sv", Json_de::array()}};
     for (const auto& kv : m_detections) j["d"].push_back(detectionJson(kv.second));
     for (const std::string& id : m_tombstone_order)
     {
@@ -172,6 +218,7 @@ Json_de CWorldModel::toJson () const
         if (it != m_tombstones.end()) j["x"].push_back(detectionJson(it->second));
     }
     for (const WmDecision& d : m_decisions) j["o"].push_back(decisionJson(d));
+    for (const WmServesMark& mark : m_serves) j["sv"].push_back(servesJson(mark));
     return j;
 }
 
@@ -202,6 +249,12 @@ std::vector<Json_de> CWorldModel::logRecords () const
         r["k"] = "o";
         out.push_back(std::move(r));
     }
+    for (const WmServesMark& mark : m_serves)
+    {
+        Json_de r = servesJson(mark);
+        r["k"] = "sv";
+        out.push_back(std::move(r));
+    }
     return out;
 }
 
@@ -229,6 +282,12 @@ void CWorldModel::restoreJson (const Json_de& j)
         {
             WmDecision d;
             if (decisionFromJson(jo, d)) noteDecision(d);
+        }
+    if (j.contains("sv") && j["sv"].is_array())
+        for (const Json_de& jv : j["sv"])
+        {
+            WmServesMark mark;
+            if (servesFromJson(jv, mark)) noteServes(mark);
         }
     recompute();    // the restored table diffs from empty
 }

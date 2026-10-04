@@ -47,6 +47,13 @@ bus::EvBusContext CSupervisor::busContextLocked () const
             for (auto it = pkg.fleet["event_targets"].begin();
                  it != pkg.fleet["event_targets"].end(); ++it)
                 ctx.sticky_events.insert(it.key());
+        // P4B-08: a serves mark is a fact like a detection - late units
+        // must replay it to converge on "served"
+        if (pkg.fleet.contains("event_serves") &&
+            pkg.fleet["event_serves"].is_object())
+            for (auto it = pkg.fleet["event_serves"].begin();
+                 it != pkg.fleet["event_serves"].end(); ++it)
+                ctx.sticky_events.insert(it.key());
     }
     // P4A-09: the bound parties (incl. self) - the relay rule's "src is
     // a bound party of this run"

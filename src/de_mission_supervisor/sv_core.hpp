@@ -167,6 +167,10 @@ class ISvInstCtx
         virtual Json_de svInstTargetJson (const std::string& tid) const = 0;
         /// {pos:[lat,lng,alt_m]|null, bat, role, party, alt_layer}
         virtual Json_de svInstSelfJson () const = 0;
+        /// P4B-07: the roster peer snapshot [{party,pos,age_ms,
+        /// is_static?}] ctx.peers carries - the climb-first transit's
+        /// near check filters it (null default = no roster, e.g. tests)
+        virtual Json_de svInstPeersJson () const { return Json_de(nullptr); }
 };
 
 /// P4B-04: a trigger candidate - a static mission or a template.
@@ -432,6 +436,13 @@ class CSupervisorCore
         inline const std::string& phaseId() const { return m_phase_id; }
         /// P4A-11: the operation ended on a fleet.end.on event (once)
         inline bool opEnded() const { return m_operation_ended; }
+
+        /// P4B-07: sep_policy "block_new" - the IO layer's separation
+        /// monitor stamps the block horizon on every journaled SEP_ALERT;
+        /// maybeActivate refuses new activations while now < it
+        inline void setSepBlockUntil (const int64_t until_ms)
+        { if (until_ms > m_sep_block_until_ms) m_sep_block_until_ms = until_ms; }
+        inline int64_t sepBlockUntil () const { return m_sep_block_until_ms; }
 
         bool isLatched (const std::string& name) const;
         /// P4F-01/02: age-aware latch - a sticky fact counts only when
@@ -793,6 +804,10 @@ class CSupervisorCore
         // the ending mission can report; COMPLETED comes on disarm
         // (P2-05) or, A2, on the sensor-lane drain for a static package
         bool                   m_operation_ended = false;
+
+        // P4B-07: sep_policy "block_new" horizon - the separation
+        // monitor's 1 Hz tick stamps it (monotonic, never moves back)
+        int64_t                m_sep_block_until_ms = 0;
 
         std::string     m_last_error;
 

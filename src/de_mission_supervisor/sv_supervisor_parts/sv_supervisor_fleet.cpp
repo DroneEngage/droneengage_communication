@@ -426,6 +426,21 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     if (m_health_battery_pct >= 0) ms["bat"] = m_health_battery_pct;
     if (ui.is_flying) ms["fly"] = true;
     if ((ui.armed_status & 0x02) != 0) ms["arm"] = true;
+    // P4B-07: the current altitude layer - -2 on the ground, -1 on a
+    // non-allocated (static) mission, the claimed layer while an
+    // allocated sector mission flies; a role that reserved a layer
+    // reports it while airborne. Static units never fly -> -2, and
+    // they carry "stc" so peers skip them in separation checks.
+    int alt_layer = -2;
+    if (ui.is_flying)
+    {
+        alt_layer = m_alloc.activeLayer();
+        if (alt_layer < 0 && m_core.hasPackage() &&
+            m_core.package().role_layer >= 0)
+            alt_layer = m_core.package().role_layer;
+    }
+    ms["al"] = alt_layer;
+    if (vehicleClassNow() == "static") ms["stc"] = true;
     // our send rate: receivers derive stale/lost from it
     if (m_cfg_roster_rate_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
         ms["hz"] = m_cfg_roster_rate_hz;
@@ -483,6 +498,87 @@ void CSupervisor::rosterSendLocked (const int64_t now,
                      Json_de{{"mt", TYPE_AndruavMessage_DE_ROSTER},
                              {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
                              {"ms", std::move(ms)}});
+}
+
+
+// -------------------------------------------- P4B-07 separation
+
+Json_de CSupervisor::sepPeersJsonLocked (const int64_t now) const
+{
+    // [{party,pos,age_ms,is_static}] - the exact shape the pure
+    // svSepPeers filter (and the inst ctx peers root) consumes
+    Json_de peers = Json_de::array();
+    for (const bus::EvRosterPeerView& v : m_roster.peerViews(now))
+    {
+        if (v.entry == nullptr || !v.entry->is_object()) continue;
+        const Json_de& e = *v.entry;
+        Json_de peer = {{"party",  e.value("src", "")},
+                        {"age_ms", v.age_ms}};
+        if (e.contains("pos")) peer["pos"] = e["pos"];
+        if (e.value("stc", false)) peer["is_static"] = true;
+        peers.push_back(std::move(peer));
+    }
+    return peers;
+}
+
+
+void CSupervisor::sepTickLocked (const int64_t now)
+{
+    // the monitor decides over a live run's roster; a static unit
+    // cannot collide - it neither alerts nor counts (SU amendment)
+    const SvEngineState st = m_core.engineState();
+    const bool monitoring =
+        m_core.hasPackage() && m_core.package().has_fleet &&
+        (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED) &&
+        vehicleClassNow() != "static";
+    if (!monitoring)
+    {
+        m_sep_active = Json_de::array();
+        return;
+    }
+    if (now < m_sep_next_ms) return;
+    m_sep_next_ms = now + 1000;      // spec: one decision per second
+
+    Json_de last = Json_de::object();
+    for (const auto& kv : m_sep_last_ms) last[kv.first] = kv.second;
+    const Json_de self_json = m_inst_ctx.svInstSelfJson();
+    const Json_de params = m_core.package().params.is_object()
+                         ? m_core.package().params : Json_de::object();
+    const Json_de r = sep::svSepCheck({
+        {"now_ms",     now},
+        {"self",       self_json},
+        {"peers",      sepPeersJsonLocked(now)},
+        {"min_hsep_m", params.value("min_hsep_m", Json_de())},
+        {"min_vsep_m", params.value("min_vsep_m", Json_de())},
+        {"sep_policy", params.value("sep_policy", Json_de())},
+        {"last_ms",    last},
+    });
+
+    const Json_de next_sep = r.value("sep", Json_de::array());
+    if (next_sep != m_sep_active)
+    {
+        m_sep_active = next_sep;      // hit appeared OR cleared - the
+        m_status_dirty = true;        // 1087 "sep" field follows it
+    }
+    for (const Json_de& n : r.value("notify", Json_de::array()))
+    {
+        const std::string party = n.value("party", "");
+        if (party.empty()) continue;
+        m_sep_last_ms[party] = now;
+        journalAppend("SEP_ALERT " + party +
+                      " h=" + n.value("h", Json_de(0.0)).dump() +
+                      " v=" + n.value("v", Json_de(0.0)).dump());
+    }
+    if (r.contains("block_until_ms") && r["block_until_ms"].is_number())
+        m_core.setSepBlockUntil((int64_t) r["block_until_ms"].get<double>());
+}
+
+
+void CSupervisor::sepResetLocked ()
+{
+    m_sep_next_ms = 0;
+    m_sep_last_ms.clear();
+    m_sep_active = Json_de::array();
 }
 
 

@@ -843,13 +843,17 @@ Json_de CSensorLane::instCtxFor (const std::string& name,
         target = m_inst_ctx->svInstTargetJson(tid);
     const Json_de self = (m_inst_ctx != nullptr)
                        ? m_inst_ctx->svInstSelfJson() : Json_de(nullptr);
+    // P4B-07: ctx.peers rides the same provider the nav lane uses
+    const Json_de peers = (m_inst_ctx != nullptr)
+                        ? m_inst_ctx->svInstPeersJson() : Json_de(nullptr);
     Json_de op = Json_de(nullptr);
     if (m_package != nullptr)
         op = {{"area",   m_package->area.is_null()   ? Json_de(nullptr)
                                                      : m_package->area},
               {"params", m_package->params.is_null() ? Json_de(nullptr)
                                                      : m_package->params}};
-    return {{"event", event}, {"target", target}, {"self", self}, {"op", op}};
+    return {{"event", event}, {"target", target}, {"self", self},
+            {"op", op}, {"peers", peers}};
 }
 
 

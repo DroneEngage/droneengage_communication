@@ -67,7 +67,8 @@ SvPackage::SvPackage (const SvPackage& o)
       handlers(o.handlers), fences(o.fences),
       templates(o.templates), area(o.area), alt_layers(o.alt_layers),
       confirm(o.confirm), params(o.params), role_start(o.role_start),
-      auto_launch(o.auto_launch), role_layer(o.role_layer)
+      auto_launch(o.auto_launch), role_layer(o.role_layer),
+      reserved_layers(o.reserved_layers)
 {
     buildIndexes();
 }
@@ -84,6 +85,7 @@ SvPackage& SvPackage::operator= (const SvPackage& o)
     templates = o.templates; area = o.area; alt_layers = o.alt_layers;
     confirm = o.confirm; params = o.params; role_start = o.role_start;
     auto_launch = o.auto_launch; role_layer = o.role_layer;
+    reserved_layers = o.reserved_layers;
     buildIndexes();
     return *this;
 }
@@ -446,8 +448,10 @@ static SvTemplate parseTemplate (const Json_de& j, const std::string& id)
     // {auto_with_veto:s} (P4B-09 interprets anything non-auto)
     t.approval = j.contains("approval") ? j["approval"] : Json_de("auto");
     if (j.contains("allocate")) t.allocate = j["allocate"];
-    t.transit = !(j.contains("transit") && j["transit"].is_boolean() &&
-                  !j["transit"].get<bool>());
+    // P4B-07: the compiled package always carries the resolved flag;
+    // a hand-written one defaults like the compiler: on when allocated
+    t.transit = (j.contains("transit") && j["transit"].is_boolean())
+              ? j["transit"].get<bool>() : t.allocate.is_object();
     if (!j.contains("gen") || !j["gen"].is_object())
         fail(path, "missing object 'gen'");
     t.gen_type = reqString(j["gen"], (path + ".gen").c_str(), "type");
@@ -656,6 +660,9 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
         if (j.contains("area"))        pkg.area = j["area"];
         if (j.contains("alt_layers"))  pkg.alt_layers = j["alt_layers"];
         if (j.contains("params"))      pkg.params = j["params"];
+        // P4B-07: the op's reserved altitude layers (verbatim array of
+        // ints; the allocator's freeLayers ignores non-ints anyway)
+        if (j.contains("reserved_layers")) pkg.reserved_layers = j["reserved_layers"];
         pkg.role_start  = optString(j, "role_start", "air");
         pkg.auto_launch = j.contains("auto_launch") &&
                           j["auto_launch"].is_boolean() &&

@@ -98,6 +98,13 @@ struct SvAllocHooks
     std::function<Json_de (const Json_de& event)>               inst_ctx;
     /// the package's shared alt_layers {base, step}
     std::function<Json_de ()>                                   alt_layers;
+    /// P4B-07: the op's reserved altitude layers (the roles' `layer`
+    /// claims) - the package's reserved_layers verbatim
+    std::function<Json_de ()>                                   reserved;
+    /// P4B-07: the altitude layers this unit's roster snapshot sees in
+    /// use - every non-LOST peer's `al` >= 0; rides the own bid so all
+    /// coordinators run the assignment on the same input
+    std::function<Json_de ()>                                   al_used;
     /// fleet-synchronised clock for the bid `t` field
     std::function<int64_t ()>                                   now_fleet_ms;
     /// broadcast a system envelope to the fleet binding
@@ -147,6 +154,10 @@ public:
 
     /// run end / package unload — every allocation dies with the package
     void reset ();
+
+    /// P4B-07: the altitude layer our ACTIVE allocation holds (-1 =
+    /// none) - the roster "al" field reports it while the sector flies
+    int activeLayer () const;
 
     /// read-only view for status/tests
     const std::map<std::string, SvAllocState>& states () const { return m_states; }

@@ -63,3 +63,13 @@ Json_de CSvInstCtx::svInstSelfJson () const
                       : Json_de(nullptr);
     return self;
 }
+
+
+Json_de CSvInstCtx::svInstPeersJson () const
+{
+    // P4B-07: the same roster snapshot the separation monitor ticks on -
+    // the climb-first transit's near check filters it (fresh <3 s,
+    // non-static, positioned)
+    if (owner == nullptr) return Json_de(nullptr);
+    return owner->sepPeersJsonLocked(owner->nowMs());
+}

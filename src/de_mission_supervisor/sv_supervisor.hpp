@@ -34,6 +34,7 @@
 #include "sv_package_file.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
+#include "sv_sep.hpp"
 #include "sv_sensor_lane.hpp"
 #include "sv_action_bridge.hpp"
 #include "sv_action_dispatch.hpp"
@@ -87,6 +88,9 @@ class CSvInstCtx final : public ISvInstCtx
         const CSupervisor* owner = nullptr;
         Json_de svInstTargetJson (const std::string& tid) const override;
         Json_de svInstSelfJson () const override;
+        /// P4B-07: ctx.peers - the roster snapshot the climb-first
+        /// transit's SEP_NEAR_AT_CLIMB check reads
+        Json_de svInstPeersJson () const override;
 };
 
 
@@ -271,6 +275,16 @@ class CSupervisor
         /// build + queue this unit's 1092 roster entry
         void rosterSendLocked (const int64_t now,
                                const bus::EvBusContext& ctx);
+        // -------- P4B-07: separation (lock held by callers)
+        /// the roster peer snapshot [{party,pos,age_ms,is_static}] the
+        /// monitor tick and ctx.peers share - LOST peers stay in the
+        /// list (the pure filter drops them on age anyway)
+        Json_de sepPeersJsonLocked (const int64_t now) const;
+        /// the 1 Hz separation monitor: SEP_ALERT lines (<=1/peer/10 s),
+        /// the 1087 "sep" field, the block_new horizon. No FC command.
+        void sepTickLocked (const int64_t now);
+        /// package/run end - the monitor's alert bookkeeping dies with it
+        void sepResetLocked ();
         // -------- P4A-08: world model (lock held by callers)
         /// a delivered envelope whose declaration carries "target" is a
         /// detection: store + recompute + emit the diff events
@@ -500,6 +514,12 @@ class CSupervisor
         // driven by ALLOC_BEGIN commands, sys.alloc.* bus envelopes and
         // the supervisor tick; states die with the package
         alloc::CSvAlloc        m_alloc;
+        // P4B-07: the separation monitor - 1 Hz pacing, the per-peer
+        // SEP_ALERT rate limit (10 s), the live hits for status "sep";
+        // the block horizon itself lives in the core (m_sep_block_until_ms)
+        int64_t     m_sep_next_ms = 0;
+        std::map<std::string, int64_t> m_sep_last_ms;
+        Json_de     m_sep_active = Json_de::array();
         // P4F-03: held sticky envelopes (the replay index) + the sync
         // state machine; the roster "fx" digest caches by cover gen
         bus::CEvFacts            m_facts;

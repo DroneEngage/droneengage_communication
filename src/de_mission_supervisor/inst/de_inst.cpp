@@ -10,6 +10,8 @@
 
 #include "de_inst.hpp"
 #include "../sv_package_io.hpp"
+#include "../sv_sep.hpp"
+#include "../geo/geo_core.hpp"
 #include "../geo/geo_generators.hpp"
 
 using namespace de::mission_supervisor;
@@ -400,6 +402,51 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
         return r;
     }
     if (!gen_items.is_array()) gen_items = Json_de::array();
+
+    // 5b. P4B-07 — climb-first transit: an allocated template (or any
+    //     carrying "transit": true) climbs in place to its layer before
+    //     flying out. The prepended pair is the 'transit' generator's
+    //     output verbatim: wp('here', alt) then wp(first point, alt).
+    //     alt = the allocation's layer_alt, else the first item's own alt.
+    if (tmpl.transit && !gen_items.empty())
+    {
+        double transit_alt = gen_items[0].value("alt", 0.0);
+        if (ctx.contains("alloc") && ctx["alloc"].is_object() &&
+            ctx["alloc"].contains("layer_alt") &&
+            ctx["alloc"]["layer_alt"].is_number() &&
+            std::isfinite(ctx["alloc"]["layer_alt"].get<double>()))
+            transit_alt = ctx["alloc"]["layer_alt"].get<double>();
+        transit_alt = geo::geoRoundM(transit_alt);
+
+        Json_de merged = Json_de::array();
+        merged.push_back({{"k", "wp"}, {"pos", "here"},
+                          {"alt", transit_alt}, {"tag", "climb_first"}});
+        merged.push_back({{"k", "wp"},
+                          {"pos", gen_items[0].value("pos", Json_de())},
+                          {"alt", transit_alt}, {"tag", "dest"}});
+        for (const Json_de& gi : gen_items) merged.push_back(gi);
+        gen_items = std::move(merged);
+
+        // an alive peer inside min_hsep horizontally at climb time is
+        // journaled SEP_NEAR_AT_CLIMB by the caller - the climb still
+        // runs, the layers differ
+        const Json_de op_params =
+            (ctx.contains("op") && ctx["op"].is_object() &&
+             ctx["op"].contains("params") && ctx["op"]["params"].is_object())
+          ? ctx["op"]["params"] : Json_de::object();
+        Json_de self_pos, self_party;
+        if (ctx.contains("self") && ctx["self"].is_object())
+        {
+            self_pos = ctx["self"].value("pos", Json_de());
+            self_party = ctx["self"].value("party", Json_de());
+        }
+        const Json_de near = sep::svSepNearHorizontal(self_pos,
+            self_party.is_string() ? self_party.get<std::string>() : "",
+            ctx.value("peers", Json_de()),
+            op_params.value("min_hsep_m", Json_de()));
+        for (const Json_de& n : near)
+            r.near_at_climb.push_back(n.value("party", ""));
+    }
 
     // 6. map to FC items + the compiled end block
     SvDynamicSegment& seg = r.segment;

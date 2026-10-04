@@ -24,7 +24,13 @@
  *      index for lower party ids (each matrix cell carries a tiny
  *      secondary term -(i+1)(j+1), so among equal-cost matchings the
  *      party-sorted bidder rows pair with the ascending sector order);
- *   7. sector index j maps to altitude layer j at `base + j * step`.
+ *   7. P4B-07 — when alt_layers.count is declared, sector j takes the
+ *      j-th FREE layer: 0..count-1 minus the role-reserved layers
+ *      (`reserved`) minus every bidder's `al_used` (the layers it sees
+ *      in use by other alive vehicles). Fewer free layers than n shrinks
+ *      the assignment (`layer_limit` in the output; the caller journals
+ *      ALLOC_LAYER_LIMIT). Without alt_layers.count the sector index
+ *      stays the layer index (base + j * step).
  *
  * TS twin: droneengage_webclient_react src/js/core/mission/alloc/assign.ts
  * Both are pinned by the shared conformance vectors
@@ -53,16 +59,17 @@ struct SvAllocResult
     /// the stable, conformance-pinned message when !ok
     std::string error;
     /// {bidset, bidset_hash, region, sectors:[{index,poly,party,layer,
-    /// layer_alt}]} when ok — the deterministic part of sys.alloc.assign
-    /// (aid/prec/coord are envelope fields the publisher adds)
+    /// layer_alt}], layer_limit?:{wanted,free}} when ok — the
+    /// deterministic part of sys.alloc.assign (aid/prec/coord are
+    /// envelope fields the publisher adds)
     Json_de     assign;
 };
 
 /**
  * Run the deterministic assignment on a JSON input:
- *   {bids:[{party,pos,bat,cur_prio,idle}], region:[[lat,lng]…],
- *    clip?:[[lat,lng]…], split:'strips'|'grid', max_n:int,
- *    alt_layers?:{base,step}}
+ *   {bids:[{party,pos,bat,cur_prio,idle,al_used?:[int…]}],
+ *    region:[[lat,lng]…], clip?:[[lat,lng]…], split:'strips'|'grid',
+ *    max_n:int, alt_layers?:{base,step,count?}, reserved?:[int…]}
  */
 SvAllocResult svAllocAssign (const Json_de& input) noexcept;
 

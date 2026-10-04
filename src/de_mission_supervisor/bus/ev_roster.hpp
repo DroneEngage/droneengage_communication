@@ -61,6 +61,15 @@ struct EvRosterTransition
     EvPeerState  to;
 };
 
+/// P4B-07: one peer as the separation monitor / the bids' al_used
+/// snapshot see it - the wire entry plus its age and ladder state
+struct EvRosterPeerView
+{
+    const Json_de* entry  = nullptr;   // the wire ms, kept verbatim
+    int64_t        age_ms = 0;
+    EvPeerState    state  = EvPeerState::ALIVE;
+};
+
 class CEvRoster : public IEvRecipients
 {
     public:
@@ -108,6 +117,10 @@ class CEvRoster : public IEvRecipients
         size_t count (const std::string& role,
                       const EvPeerState st) const;
         size_t size () const { return m_peers.size(); }
+        /// P4B-07: every known peer {entry, age, state} at `now`,
+        /// party-sorted (the map order) - the freshness filter belongs
+        /// to the caller (separation wants < 3 s, al_used wants !LOST)
+        std::vector<EvRosterPeerView> peerViews (const int64_t now) const;
 
         // ------------- IEvRecipients (P4A-05 integration)
         /// every non-lost peer whose roster run matches

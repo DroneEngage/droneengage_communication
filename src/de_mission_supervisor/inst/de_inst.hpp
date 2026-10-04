@@ -167,6 +167,9 @@ struct SvInstResult
     std::string once_key;
     /// generator warnings (informational; journaled by the caller)
     std::vector<std::string> warnings;
+    /// P4B-07 — peers horizontally near the climb-first transit; the
+    /// caller journals "SEP_NEAR_AT_CLIMB <party>" per entry
+    std::vector<std::string> near_at_climb;
 };
 
 /// instantiate one template against ctx - the pure core the executor

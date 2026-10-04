@@ -338,6 +338,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             m_bus.resetAll();
             m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
+            sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
             // P4A-09: a PREPARE binding persisted with the package file
@@ -616,6 +617,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
             m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
+            sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
         }
@@ -912,6 +914,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             m_bus.resetAll();           // P4A-04: fleet state dies with it
             m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
+            sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
             opResetLocked();            // P4A-09: the binding/sched too
@@ -1071,6 +1074,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
                 m_alloc.reset();            // P4B-05: allocation states too
                 m_roster.clear();           // P4A-07: peers die with it
+                sepResetLocked();           // P4B-07: monitor state too
                 wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
                 opResetLocked();            // P4A-09: binding/sched too
@@ -1261,6 +1265,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
                     m_alloc.reset();            // P4B-05: allocation states too
                     m_roster.clear();           // P4A-07: peers die with it
+                    sepResetLocked();           // P4B-07: monitor state too
                     wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
                 }
@@ -1772,6 +1777,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         m_bus.resetAll();           // P4A-04: fleet state dies with it
         m_alloc.reset();            // P4B-05: allocation states too
         m_roster.clear();           // P4A-07: peers die with it
+        sepResetLocked();           // P4B-07: monitor state too
         wmResetLocked();            // P4A-08: the model (+ its log) too
         factsResetLocked();         // P4F-03: coverage + sync too
         opResetLocked();            // P4A-09: binding/sched die with it
@@ -1979,6 +1985,10 @@ void CSupervisor::onTick ()
         // send), the fleet clock journal, and the ping-burst schedule
         // all ride the same heartbeat
         rosterTickLocked(now, cmds);
+        // P4B-07: the separation monitor - one decision a second over
+        // the fresh roster positions; journals SEP_ALERT, feeds the
+        // 1087 "sep" field and the block_new gate (never an FC command)
+        sepTickLocked(now);
         clockTickLocked(now);
         if (pingTickLocked(now))
         {

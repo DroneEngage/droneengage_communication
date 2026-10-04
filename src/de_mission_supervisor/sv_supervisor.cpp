@@ -512,6 +512,13 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
     // installed (the same meaning the 1075 "e" has)
     const bool erase_fences =
         cmd.contains("e") && cmd["e"].is_boolean() && cmd["e"].get<bool>();
+    // P5-01: "ack" - the verifier warnings the GCS operator acknowledged
+    // (["<rule>@<path>", ...]); journaled for the audit trail, otherwise
+    // ignored - the same line the fleet archive's meta.ack preserves
+    if (cmd.contains("ack") && cmd["ack"].is_array())
+    {
+        journalAppend("VERIFY ack=" + std::to_string(cmd["ack"].size()));
+    }
     loadPackageValidated(pkg, pkg_text, hash, erase_fences);
 }
 

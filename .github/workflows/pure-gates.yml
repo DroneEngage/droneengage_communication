@@ -1,0 +1,62 @@
+# pure-gates - every push, pure logic only.
+#
+#   tests          src/test/Makefile standalone suites (no de_comm
+#                  objects, no servers) - `make test` builds them all,
+#                  then every run-* target executes its binary: sv-core,
+#                  packages, cap registry, dispatch, sensor lane, event
+#                  bus/fleet/facts, geo, permissions, wm-core, fences,
+#                  evidence, expr, de-inst, alloc, takeover, sep,
+#                  approval
+#   fixture-drift  conformance vectors are authored in the webclient
+#                  repo and synced into src/test/fixtures/; the gate
+#                  re-syncs and fails on any diff so the C++ and TS
+#                  sides can never silently disagree
+#
+# No servers, no SITL, no sim bring-up.
+name: pure-gates
+on: [push, pull_request]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: sudo apt-get update && sudo apt-get install -y \
+            build-essential libssl-dev
+
+      - name: build + run all suites
+        working-directory: src/test
+        run: |
+          make test
+          # execute every built suite binary directly (some Makefile
+          # run-* targets share recipes; the binaries are the contract)
+          for b in test_*; do
+            if [ -x "$b" ] && [ -f "$b" ]; then
+              echo "== $b"; "./$b"
+            fi
+          done
+
+  fixture-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: droneengage_communication
+
+      - name: webclient (vector authors)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.WEBCLIENT_REPO || 'mhefny/droneengage_webclient_react' }}
+          path: droneengage_webclient_react
+
+      - name: re-sync vectors, fail on drift
+        working-directory: droneengage_communication
+        run: |
+          src/test/sync_fixtures.sh \
+            "$GITHUB_WORKSPACE/droneengage_webclient_react"
+          git status --porcelain src/test/fixtures
+          git diff --exit-code src/test/fixtures && \
+          test -z "$(git status --porcelain src/test/fixtures)" || {
+              echo "sync produced untracked fixture files"; exit 1; }

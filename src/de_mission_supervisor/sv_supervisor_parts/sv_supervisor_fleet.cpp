@@ -286,6 +286,10 @@ void CSupervisor::rosterNoteLocked (const Json_de& ms,
         std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
             {{"party", tr.party_id}, {"role", tr.role}}, now);
         cmds.insert(cmds.end(), pc.begin(), pc.end());
+        // P4B-06: claims we missed while the peer was down re-check
+        // our own sector - a returning owner never resumes an adopted one
+        m_takeover.onPeerBack(tr.party_id, (uint64_t) now);
+        takeoverRunLocked(cmds);
     }
 }
 
@@ -316,6 +320,9 @@ void CSupervisor::rosterTickLocked (const int64_t now,
             std::vector<SvCommand> pc = onLocalEvent("sys.peer_lost",
                 {{"party", tr.party_id}, {"role", tr.role}}, now);
             cmds.insert(cmds.end(), pc.begin(), pc.end());
+            // P4B-06: LOST (never STALE) orphans the party's sectors
+            m_takeover.onPeerLost(tr.party_id, (uint64_t) now);
+            takeoverRunLocked(cmds);
         }
         else if (tr.to == bus::EvPeerState::ALIVE &&
                  tr.from == bus::EvPeerState::LOST)
@@ -324,6 +331,8 @@ void CSupervisor::rosterTickLocked (const int64_t now,
             std::vector<SvCommand> pc = onLocalEvent("sys.peer_back",
                 {{"party", tr.party_id}, {"role", tr.role}}, now);
             cmds.insert(cmds.end(), pc.begin(), pc.end());
+            m_takeover.onPeerBack(tr.party_id, (uint64_t) now);
+            takeoverRunLocked(cmds);
         }
     }
 

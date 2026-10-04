@@ -151,6 +151,12 @@ inline const char* svJournalKind (const std::string& l)
     if (pre("ALLOC_ERR"))                                 return "ALLOC_ERR";
     if (pre("CLAIM_LOST"))                                return "CLAIM_LOST";
     if (pre("CLAIM"))                                     return "CLAIM";
+    // P4B-06: sector progress + takeover
+    if (pre("SECTOR_TAKEN_OVER"))                         return "SECTOR_TAKEN_OVER";
+    if (pre("ORPHAN"))                                    return "ORPHAN";
+    if (pre("RELEASE"))                                   return "RELEASE";
+    if (pre("TAKEOVER"))                                  return "TAKEOVER";
+    if (pre("PROGRESS"))                                  return "PROGRESS";
     // P4B-07: the separation monitor + the climb-first near report
     if (pre("SEP_NEAR_AT_CLIMB"))                         return "SEP_NEAR_AT_CLIMB";
     if (pre("SEP_ALERT"))                                 return "SEP_ALERT";

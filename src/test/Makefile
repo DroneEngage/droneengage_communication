@@ -67,6 +67,9 @@ INST_TEST_SOURCES = test_de_inst.cpp
 ALLOC_SOURCES = $(SRCDIR)/de_mission_supervisor/alloc/alloc_assign.cpp \
                 $(SRCDIR)/de_mission_supervisor/alloc/sv_alloc.cpp
 ALLOC_TEST_SOURCES = test_alloc.cpp
+TKO_SOURCES = $(SRCDIR)/de_mission_supervisor/alloc/alloc_progress.cpp \
+              $(SRCDIR)/de_mission_supervisor/alloc/sv_takeover.cpp
+TKO_TEST_SOURCES = test_takeover.cpp
 SEP_SOURCES = $(SRCDIR)/de_mission_supervisor/sv_sep.cpp
 SEP_TEST_SOURCES = test_sep.cpp
 
@@ -103,6 +106,8 @@ GEO_TEST_OBJECTS = test_geo.o
 INST_TEST_OBJECTS = test_de_inst.o
 ALLOC_OBJECTS = alloc_assign.o sv_alloc.o
 ALLOC_TEST_OBJECTS = test_alloc.o
+TKO_OBJECTS = alloc_progress.o sv_takeover.o
+TKO_TEST_OBJECTS = test_takeover.o
 SEP_OBJECTS = sv_sep.o
 SEP_TEST_OBJECTS = test_sep.o
 
@@ -127,11 +132,12 @@ GEO_TARGET = test_geo
 SV_PATTERNS_TARGET = test_sv_patterns
 INST_TARGET = test_de_inst
 ALLOC_TARGET = test_alloc
+TKO_TARGET = test_takeover
 SEP_TARGET = test_sep
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc sep run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-sep clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc sep
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -172,6 +178,8 @@ sv-patterns: $(SV_PATTERNS_TARGET)
 de-inst: $(INST_TARGET)
 
 alloc: $(ALLOC_TARGET)
+
+takeover: $(TKO_TARGET)
 
 sep: $(SEP_TARGET)
 
@@ -428,6 +436,21 @@ $(ALLOC_TARGET): $(ALLOC_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO
 run-alloc: $(ALLOC_TARGET)
 	./$(ALLOC_TARGET)
 
+# P4B-06: sector progress + takeover - the pure merge/rank/timing rules
+# (geo_core supplies geoDist) and the state machine's orphan, claim and
+# release behaviour on a hooked fake fleet
+$(TKO_OBJECTS): $(TKO_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(TKO_SOURCES)
+
+$(TKO_TEST_OBJECTS): $(TKO_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(TKO_TEST_SOURCES)
+
+$(TKO_TARGET): $(TKO_OBJECTS) geo_core.o $(TKO_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+run-takeover: $(TKO_TARGET)
+	./$(TKO_TARGET)
+
 # P4B-07: the separation-monitor decision (shared conformance vectors
 # with the TS twin, sep_vectors.json); geo_core supplies geoDist
 $(SEP_OBJECTS): $(SEP_SOURCES)
@@ -442,7 +465,7 @@ $(SEP_TARGET): $(SEP_OBJECTS) geo_core.o $(SEP_TEST_OBJECTS)
 run-sep: $(SEP_TARGET)
 	./$(SEP_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc sep
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -463,12 +486,13 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(SV_PATTERNS_TARGET)
 	./$(INST_TARGET)
 	./$(ALLOC_TARGET)
+	./$(TKO_TARGET)
 	./$(SEP_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(SEP_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(TKO_OBJECTS) $(TKO_TEST_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET)
 
 help:
 	@echo "Available targets:"

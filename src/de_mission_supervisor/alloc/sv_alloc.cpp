@@ -337,10 +337,7 @@ void CSvAlloc::onAssign (SvAllocState& st, const Json_de& p,
                     std::to_string(prec));
         if (st.claimed)
         {
-            if (m_hooks.publish)
-                m_hooks.publish("sys.alloc.release",
-                    {{"aid", st.aid}, {"index", st.my_sector},
-                     {"party", m_hooks.self_party ? m_hooks.self_party() : ""}});
+            publishRelease(st, "replaced");
             st.claimed   = false;
             st.my_sector = -1;
         }
@@ -357,6 +354,11 @@ void CSvAlloc::onClaim (SvAllocState& st, const Json_de& p,
     const std::string party = strField(p, "party");
     if (index < 0 || party.empty()) return;
     st.claims[index] = p;
+
+    // P4B-06: a part:"remaining" takeover claim is settled by the
+    // takeover layer (SECTOR_TAKEN_OVER / CLAIM_LOST), not by the
+    // P4B-05 conflict rule - recording it is enough here
+    if (strField(p, "part") == "remaining") return;
 
     if (!st.claimed || st.phase == SvAllocPhase::DONE ||
         index != st.my_sector) return;
@@ -421,10 +423,12 @@ void CSvAlloc::acceptAssign (SvAllocState& st, const Json_de& p,
     }
 
     const int index = (int) numField(*mine, "index", -1.0);
-    // a prior claim on our sector from a lower party id already owns it
+    // a prior claim on our sector from a lower party id already owns
+    // it - and a 'remaining' takeover claim owns it outright (P4B-06)
     auto prior = st.claims.find(index);
     if (prior != st.claims.end() &&
-        strField(prior->second, "party") < self)
+        (strField(prior->second, "part") == "remaining" ||
+         strField(prior->second, "party") < self))
     {
         loseClaim(st, strField(prior->second, "party"), now_ms, cmds);
         return;
@@ -460,6 +464,28 @@ void CSvAlloc::acceptAssign (SvAllocState& st, const Json_de& p,
 }
 
 
+void CSvAlloc::publishRelease (const SvAllocState& st,
+                               const std::string& reason) const
+{
+    if (!m_hooks.publish) return;
+    Json_de rel = {
+        {"aid",    st.aid},
+        {"index",  st.my_sector},
+        {"party",  m_hooks.self_party ? m_hooks.self_party() : ""},
+        {"reason", reason},
+        {"done",   Json_de::array()},
+    };
+    // P4B-06: the takeover layer's conservative unfinished-work state
+    if (m_hooks.sector_done)
+    {
+        const Json_de d = m_hooks.sector_done(st.aid, st.my_sector);
+        if (d.is_object() && d.contains("done") && d["done"].is_array())
+            rel["done"] = d["done"];
+    }
+    m_hooks.publish("sys.alloc.release", rel);
+}
+
+
 void CSvAlloc::loseClaim (SvAllocState& st, const std::string& winner,
                           const uint64_t now_ms,
                           std::vector<SvCommand>& cmds)
@@ -467,10 +493,7 @@ void CSvAlloc::loseClaim (SvAllocState& st, const std::string& winner,
     (void) now_ms;
     journalLine("CLAIM_LOST", st.aid + " index " + std::to_string(st.my_sector) +
                 " to " + winner);
-    if (m_hooks.publish)
-        m_hooks.publish("sys.alloc.release",
-            {{"aid", st.aid}, {"index", st.my_sector},
-             {"party", m_hooks.self_party ? m_hooks.self_party() : ""}});
+    publishRelease(st, "claim_lost");
     st.claimed = false;
     if (m_hooks.active_mission && m_hooks.withdraw &&
         m_hooks.active_mission() == st.instance_key)

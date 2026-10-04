@@ -23,8 +23,10 @@
  *   sys.alloc.assign  {aid, prec, coord, bidset, bidset_hash, region,
  *                      sectors:[{index, poly, party, layer, layer_alt}]}
  *   sys.alloc.claim   {aid, index, party, bidset_hash}
- *   sys.alloc.release {aid, index, party}
- *   sys.alloc.progress (reserved; never emitted by the vehicle)
+ *                       + part:"remaining" on a P4B-06 takeover claim
+ *   sys.alloc.release {aid, index, party, done, reason}   (P4B-06 fields)
+ *   sys.alloc.progress {aid, index, party, done, total, t, complete?}
+ *                       (P4B-06: CSvTakeover emits; never consumed here)
  */
 
 #include <functional>
@@ -125,6 +127,10 @@ struct SvAllocHooks
     std::function<std::string ()>                               self_party;
     /// false for static units / roles without flight missions (S15)
     std::function<bool ()>                                      flight_capable;
+    /// P4B-06: the takeover layer's conservative done snapshot for the
+    /// sector being released - {done:[lane ids]} or null; merged into
+    /// the release payload so the fleet inherits the real coverage
+    std::function<Json_de (const std::string& aid, int index)>  sector_done;
 };
 
 class CSvAlloc
@@ -174,6 +180,10 @@ private:
                        uint64_t now_ms, std::vector<SvCommand>& cmds);
     void loseClaim (SvAllocState& st, const std::string& winner,
                     uint64_t now_ms, std::vector<SvCommand>& cmds);
+    /// P4B-06: the sys.alloc.release emit - {aid,index,party,done,
+    /// reason}; done rides the takeover layer's conservative snapshot
+    void publishRelease (const SvAllocState& st,
+                         const std::string& reason) const;
     /// evaluate region/clip, run svAllocAssign; empty Json on failure.
     Json_de runAssign (SvAllocState& st, std::string& error_out);
     void evalRegion (SvAllocState& st, Json_de& region_out,

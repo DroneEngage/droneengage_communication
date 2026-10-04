@@ -43,7 +43,11 @@ enum class SvCmdKind
     JOURNAL,            // append text to the run journal
     STATUS,             // emit a supervisor status report (1087)
     ERROR_CMD,          // report text to the GCS (Error message)
-    PERSIST             // P2-11: run state changed - rewrite de_run_file
+    PERSIST,            // P2-11: run state changed - rewrite de_run_file
+    ALLOC_BEGIN         // P4B-05: an allocated template's trigger won -
+                        // name=template id, payload={aid,event,alloc,
+                        // cur_prio,idle}; the IO layer's CSvAlloc owns
+                        // bidding/assignment/claims from there
 };
 
 struct SvCommand

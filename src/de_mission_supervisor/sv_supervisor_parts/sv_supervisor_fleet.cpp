@@ -76,6 +76,20 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
         return;
     }
 
+    // P4B-05: allocation traffic is never latched, never a fact and
+    // never enters the event lanes - the alloc state machine handles
+    // it here (bids/assigns/claims/releases; progress is reserved)
+    if (e.n.rfind("sys.alloc.", 0) == 0)
+    {
+        std::vector<SvCommand> ac;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            allocEventLocked(e, ac);
+        }
+        execCommands(ac);
+        return;
+    }
+
     // an accepted 1090 event enters the same event path a legacy
     // Sync_EventFire takes - both lanes, one lock
     const std::string name = svEventLatchName(e.n);

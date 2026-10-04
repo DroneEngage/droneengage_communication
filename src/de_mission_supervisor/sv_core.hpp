@@ -340,6 +340,24 @@ class CSupervisorCore
         /// the run was saved with. Idempotent (keyed by instance_key).
         void restoreDynamicSegments (const Json_de& saved);
 
+        // -------- P4B-05 allocation (driven by the IO layer's CSvAlloc)
+
+        /// the assignment accepted + our sector claimed: instantiate the
+        /// template with ctx.alloc set and activate the dynamic segment
+        /// (goes through maybeActivate like the trigger path did)
+        std::vector<SvCommand> onAllocActivate (const std::string& mission_id,
+                                                const Json_de& event,
+                                                const Json_de& alloc,
+                                                const int64_t now_ms);
+        /// a lost sector claim ends the sector mission through its
+        /// end_state like a normal completion
+        std::vector<SvCommand> onMissionWithdrawn (const std::string& mission_id,
+                                                   const int64_t now_ms);
+        /// the instantiation ctx for a stored event envelope:
+        /// {event,target,self,op} — the same shape instCtx builds for a
+        /// live trigger; used by the allocation spec expressions
+        Json_de buildInstCtx (const Json_de& event) const;
+
         /// P2-11: restore a persisted run after a de_comm reboot. `saved`
         /// is the run-file JSON (hash already matched by the IO layer);
         /// fc_* is the FC state collected after the adapter `check`.
@@ -537,6 +555,13 @@ class CSupervisorCore
                                       const bool manual, const Json_de& ctx,
                                       const int64_t now_ms,
                                       std::vector<SvCommand>& cmds);
+        /// P4B-05: the trigger won for an allocated template - emit
+        /// ALLOC_BEGIN so the IO layer bids/coordinates/claims before
+        /// instantiation (the sector ctx comes back via onAllocActivate)
+        void beginAllocation (const SvTemplate& tmpl,
+                              const Json_de& ctx,
+                              const int cur_prio, const bool idle,
+                              std::vector<SvCommand>& cmds);
         /// P4B-04: the expression ctx for trigger gates + instantiation:
         /// {event,target,self,op} built from the triggering envelope,
         /// the bound provider and the package op metadata

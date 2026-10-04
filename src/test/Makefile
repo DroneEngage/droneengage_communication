@@ -64,7 +64,8 @@ EVIDENCE_TEST_SOURCES = test_sv_evidence.cpp
 EXPR_TEST_SOURCES = test_expr.cpp
 GEO_TEST_SOURCES = test_geo.cpp
 INST_TEST_SOURCES = test_de_inst.cpp
-ALLOC_SOURCES = $(SRCDIR)/de_mission_supervisor/alloc/alloc_assign.cpp
+ALLOC_SOURCES = $(SRCDIR)/de_mission_supervisor/alloc/alloc_assign.cpp \
+                $(SRCDIR)/de_mission_supervisor/alloc/sv_alloc.cpp
 ALLOC_TEST_SOURCES = test_alloc.cpp
 
 # Object files
@@ -98,7 +99,7 @@ EVIDENCE_TEST_OBJECTS = test_sv_evidence.o
 EXPR_TEST_OBJECTS = test_expr.o
 GEO_TEST_OBJECTS = test_geo.o
 INST_TEST_OBJECTS = test_de_inst.o
-ALLOC_OBJECTS = alloc_assign.o
+ALLOC_OBJECTS = alloc_assign.o sv_alloc.o
 ALLOC_TEST_OBJECTS = test_alloc.o
 
 # Target executables

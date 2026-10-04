@@ -169,6 +169,9 @@ void CSupervisor::init ()
     // nav core and (at package bind) the sensor lane
     m_inst_ctx.owner = this;
     m_core.setInstCtx(&m_inst_ctx);
+    // P4B-05: the allocation state machine - hooks reference live
+    // members (core/bus/clock/roster), bound once
+    allocBindHooks();
     if (jsonConfig.contains("sv_accel_s") &&
         jsonConfig["sv_accel_s"].is_number())
         m_core.setAccelS(jsonConfig["sv_accel_s"].get<double>());
@@ -333,6 +336,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             // P4A-04: fresh bus for the package; a live run file's
             // bus_seq survives so a reboot never reuses sequence numbers
             m_bus.resetAll();
+            m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
@@ -610,6 +614,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             m_package_file_guard.commit();
             bindSensorLane();
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
+            m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
@@ -905,6 +910,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             cmds = m_core.onPackageUnloaded();
             resetSensorLane();
             m_bus.resetAll();           // P4A-04: fleet state dies with it
+            m_alloc.reset();            // P4B-05: allocation states too
             m_roster.clear();           // P4A-07: peers die with it
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
@@ -1063,6 +1069,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 cmds = m_core.onPackageUnloaded();
                 resetSensorLane();
                 m_bus.resetAll();       // P4A-04: fleet state dies with it
+                m_alloc.reset();            // P4B-05: allocation states too
                 m_roster.clear();           // P4A-07: peers die with it
                 wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
@@ -1252,6 +1259,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     m_package_file_guard.commit();
                     bindSensorLane();
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
+                    m_alloc.reset();            // P4B-05: allocation states too
                     m_roster.clear();           // P4A-07: peers die with it
                     wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
@@ -1762,6 +1770,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         cmds = m_core.onPackageUnloaded();
         resetSensorLane();
         m_bus.resetAll();           // P4A-04: fleet state dies with it
+        m_alloc.reset();            // P4B-05: allocation states too
         m_roster.clear();           // P4A-07: peers die with it
         wmResetLocked();            // P4A-08: the model (+ its log) too
         factsResetLocked();         // P4F-03: coverage + sync too
@@ -1949,6 +1958,11 @@ void CSupervisor::onTick ()
         // arrivals, and coalesce the seq counter into run-state writes
         m_bus.onTick();
         if (m_bus.consumeDirty()) m_persist_dirty = true;
+
+        // P4B-05: allocation deadlines ride the same heartbeat - the
+        // coordinator publish at window+1 s, the deterministic fallback
+        // at window+6 s, activation retries while CLAIMED
+        allocTickLocked(cmds);
 
         // P4A-08 W8: one recompute per tick for whatever arrived since
         if (m_world_model_dirty)
@@ -2298,6 +2312,19 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 // rewrite of de_run_file (or the terminal/clear path)
                 onPersistRequest();
                 break;
+
+            case SvCmdKind::ALLOC_BEGIN:
+            {
+                // P4B-05: the template bids; whatever comes back through
+                // the bus (or the local fallback) drives the rest
+                std::vector<SvCommand> ac;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    allocBeginLocked(c, ac);
+                }
+                execCommands(ac);
+            }
+            break;
         }
     }
 

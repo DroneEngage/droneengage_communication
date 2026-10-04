@@ -7,7 +7,7 @@
  *
  * Pure helpers - no sockets, no globals, no supervisor types. The wire
  * format is normative in
- * Tasks/mission_planner/Phase-4A-Tasks/PROTOCOL.md (section 1090); the
+ * Tasks/mission_planner/PROTOCOL.md (section 1090); the
  * field presence rules come from the P4A-01 docblock in
  * de_databus/messages.hpp.
  */

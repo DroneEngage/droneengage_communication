@@ -44,10 +44,20 @@ enum class SvCmdKind
     STATUS,             // emit a supervisor status report (1087)
     ERROR_CMD,          // report text to the GCS (Error message)
     PERSIST,            // P2-11: run state changed - rewrite de_run_file
-    ALLOC_BEGIN         // P4B-05: an allocated template's trigger won -
+    ALLOC_BEGIN,        // P4B-05: an allocated template's trigger won -
                         // name=template id, payload={aid,event,alloc,
                         // cur_prio,idle}; the IO layer's CSvAlloc owns
                         // bidding/assignment/claims from there
+    NAV_LAUNCH,         // P4B-09: activation reached while disarmed on an
+                        // eligible start:ground role - the shell runs the
+                        // controlled launch sequence (upload segment ->
+                        // preflight -> non-forced arm -> goto 1). seq is
+                        // the mission segment start; nav_id correlates
+                        // the final goto like NAV_GOTO does; name=mission
+    APPROVAL_REQ        // P4B-09: the core asks the shell to raise an
+                        // approval request - payload={kind,mission,...
+                        // (see sv_supervisor_approval.cpp)}; only emitted
+                        // for approval fields != "auto"
 };
 
 struct SvCommand

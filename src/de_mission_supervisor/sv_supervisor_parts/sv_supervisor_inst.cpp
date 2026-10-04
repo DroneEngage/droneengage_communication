@@ -57,10 +57,25 @@ Json_de CSvInstCtx::svInstSelfJson () const
     self["party"] = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
     // alt_layer: the package's role layer index (P4B-07 binds it; -1
     // = none). Null, not -1: expressions compare it against numbers.
-    self["alt_layer"] = (owner->m_core.hasPackage() &&
-                         owner->m_core.package().role_layer >= 0)
-                      ? Json_de(owner->m_core.package().role_layer)
-                      : Json_de(nullptr);
+    const bool has_pkg = owner->m_core.hasPackage();
+    const int layer = (has_pkg && owner->m_core.package().role_layer >= 0)
+                    ? owner->m_core.package().role_layer : -1;
+    self["alt_layer"] = layer >= 0 ? Json_de(layer) : Json_de(nullptr);
+    // P4B-09: the launch fields - start:'ground' + auto_launch prepend a
+    // takeoff item at instantiation; layer_alt is the role's resolved
+    // reserved-layer altitude (alt_layers.base + alt_layer*step)
+    self["start"] = has_pkg ? owner->m_core.package().role_start : "";
+    self["auto_launch"] = has_pkg && owner->m_core.package().auto_launch;
+    Json_de layer_alt = Json_de(nullptr);
+    if (has_pkg && layer >= 0)
+    {
+        const Json_de& al = owner->m_core.package().alt_layers;
+        if (al.is_object() && al.contains("base") && al["base"].is_number() &&
+            al.contains("step") && al["step"].is_number())
+            layer_alt = al["base"].get<double>() +
+                        layer * al["step"].get<double>();
+    }
+    self["layer_alt"] = layer_alt;
     return self;
 }
 

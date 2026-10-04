@@ -456,6 +456,69 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
             r.near_at_climb.push_back(n.value("party", ""));
     }
 
+    // 5c. P4B-09 — controlled launch: a role with start:'ground' and
+    //     auto_launch gets a takeoff item at the front of the segment
+    //     (before the climb-first transit pair). Its altitude is the
+    //     allocation's layer_alt, else the role's resolved reserved-layer
+    //     altitude (self.layer_alt, or self.alt_layer indexed through
+    //     op.alt_layers), else the first item's own alt.
+    if (!gen_items.empty() && ctx.contains("self") &&
+        ctx["self"].is_object())
+    {
+        const Json_de& self = ctx["self"];
+        const bool ground_launch =
+            self.value("start", std::string()) == "ground" &&
+            self.value("auto_launch", false);
+        if (ground_launch)
+        {
+            double tk_alt;
+            bool have_tk = false;
+            if (ctx.contains("alloc") && ctx["alloc"].is_object() &&
+                ctx["alloc"].contains("layer_alt") &&
+                ctx["alloc"]["layer_alt"].is_number() &&
+                std::isfinite(ctx["alloc"]["layer_alt"].get<double>()))
+            {
+                tk_alt = ctx["alloc"]["layer_alt"].get<double>();
+                have_tk = true;
+            }
+            else if (self.contains("layer_alt") &&
+                     self["layer_alt"].is_number() &&
+                     std::isfinite(self["layer_alt"].get<double>()))
+            {
+                tk_alt = self["layer_alt"].get<double>();
+                have_tk = true;
+            }
+            else
+            {
+                const Json_de layers =
+                    (ctx.contains("op") && ctx["op"].is_object() &&
+                     ctx["op"].contains("alt_layers") &&
+                     ctx["op"]["alt_layers"].is_object())
+                        ? ctx["op"]["alt_layers"] : Json_de(nullptr);
+                if (layers.is_object() &&
+                    layers.contains("base") && layers["base"].is_number() &&
+                    layers.contains("step") && layers["step"].is_number() &&
+                    self.contains("alt_layer") &&
+                    self["alt_layer"].is_number() &&
+                    self["alt_layer"].get<double>() >= 0)
+                {
+                    tk_alt = layers["base"].get<double>() +
+                             self["alt_layer"].get<double>() *
+                                 layers["step"].get<double>();
+                    have_tk = true;
+                }
+            }
+            if (!have_tk) tk_alt = gen_items[0].value("alt", 0.0);
+
+            Json_de merged = Json_de::array();
+            merged.push_back({{"k", "takeoff"}, {"pos", "here"},
+                              {"alt", geo::geoRoundM(tk_alt)},
+                              {"tag", "takeoff"}});
+            for (const Json_de& gi : gen_items) merged.push_back(gi);
+            gen_items = std::move(merged);
+        }
+    }
+
     // 6. map to FC items + the compiled end block
     SvDynamicSegment& seg = r.segment;
     for (const Json_de& gi : gen_items)

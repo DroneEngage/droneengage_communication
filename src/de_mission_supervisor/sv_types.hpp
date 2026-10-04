@@ -330,6 +330,11 @@ constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;
 // budget) + slack for the current==start report
 constexpr int64_t SV_PAGED_ACTIVATION_TIMEOUT_MS = 25000;
 
+// P4B-09: a controlled launch activation covers the load-only upload
+// (30 s adapter budget) + preflight + a non-forced arm (8 s) + the
+// goto and the first current==start report
+constexpr int64_t SV_LAUNCH_ACTIVATION_TIMEOUT_MS = 45000;
+
 // P2-10: a mode report of the pre-command mode inside this window is the
 // in-flight transition, not a pilot override
 constexpr int64_t SV_MODE_TRANSITION_MS = 2000;

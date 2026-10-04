@@ -841,6 +841,51 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
         }
         else if (row->kind == "action")
         {
+            // P4B-09: an approval field other than "auto" gates the
+            // action - the anchor arms the request, the row is consumed
+            // here and dispatch happens only through onActionApproved.
+            // The validator (TS + C++) already requires a hold anchor;
+            // a hand-built package fails safe: the request is refused,
+            // the action never dispatched
+            const Json_de spec = row->hasExtra("approval")
+                               ? row->extra["approval"] : Json_de(nullptr);
+            const bool gated = !(spec.is_null() ||
+                                 (spec.is_string() &&
+                                  spec.get<std::string>() == "auto"));
+            if (gated)
+            {
+                const SvRow* anchor = m_package.rowBySeq(row->at_seq);
+                const bool hold = anchor != nullptr &&
+                                  (svIsHoldKind(anchor->kind) ||
+                                   anchor->kind == "gen.loiter" ||
+                                   anchor->kind == "nav.loiter");
+                if (!hold)
+                {
+                    cmds.push_back(SvCommand::journal(
+                        "APPROVAL_REFUSED action " + row->extraString("do") +
+                        " (row " + std::to_string(index) +
+                        ") not anchored on a hold item - not dispatched"));
+                    continue;
+                }
+                Json_de cont = {
+                    {"mission",    row->mission},
+                    {"action",     row->extraString("do")},
+                    {"row_index",  index},
+                    {"at_seq",     row->at_seq},
+                    {"action_id",  makeActionId(index)},
+                };
+                pushApprovalReq(cmds, "action", row->mission, spec, cont,
+                                std::string(),
+                                "action|" +
+                                    std::to_string(m_activation_no) + "|" +
+                                    std::to_string(index),
+                                Json_de{{"action", row->extraString("do")}});
+                cmds.push_back(SvCommand::journal(
+                    "action " + row->extraString("do") +
+                    " (row " + std::to_string(index) +
+                    ") awaits approval"));
+                continue;
+            }
             SvCommand c;
             c.kind = SvCmdKind::DISPATCH_ACTION;
             c.row_index = index;
@@ -1817,6 +1862,172 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
 }
 
 
+// ---------------------------------------------------------------- P4B-09
+
+std::vector<SvCommand> CSupervisorCore::onActivationApproved (
+        const std::string& mission_id, const Json_de& cont,
+        const std::string& approved_kind, const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    // a granted request re-enters the normal activation path - every
+    // gate re-runs fresh (the world may have moved while the request
+    // was pending; the only thing the grant skips is asking again)
+    if (m_engine != SvEngineState::RUNNING)
+    {
+        cmds.push_back(SvCommand::journal("approval grant for " + mission_id +
+                                          " dropped: engine is " +
+                                          svEngineStateName(m_engine)));
+        return finish(std::move(cmds));
+    }
+    if (m_operation_ended)
+    {
+        cmds.push_back(SvCommand::journal("approval grant for " + mission_id +
+                                          " suppressed (op ended)"));
+        return finish(std::move(cmds));
+    }
+    const auto it = m_package.missions.find(mission_id);
+    const auto tit = m_package.templates.find(mission_id);
+    if (it == m_package.missions.end() && tit == m_package.templates.end())
+    {
+        cmds.push_back(SvCommand::journal("approval grant for unknown " +
+                                          mission_id + " dropped"));
+        return finish(std::move(cmds));
+    }
+    if (mission_id == m_active_mission || missionOnStack(mission_id))
+    {
+        cmds.push_back(SvCommand::journal("approval grant for " + mission_id +
+                                          " suppressed (already active/on stack)"));
+        return finish(std::move(cmds));
+    }
+
+    // rebuild the deferred ctx: the stored envelope + the live
+    // self/target/op/peers view (moved since raise time)
+    const Json_de event = (cont.is_object() && cont.contains("event"))
+                        ? cont["event"] : Json_de(nullptr);
+    Json_de ctx = buildInstCtx(event);
+    if (cont.is_object() && cont.contains("alloc") &&
+        cont["alloc"].is_object())
+        ctx["alloc"] = cont["alloc"];
+    const bool manual = cont.is_object() && cont.contains("manual") &&
+                        cont["manual"].is_boolean() &&
+                        cont["manual"].get<bool>();
+    const std::string cause =
+        (cont.is_object() && cont.contains("cause") &&
+         cont["cause"].is_string())
+            ? cont["cause"].get<std::string>() : mission_id;
+
+    if (tit != m_package.templates.end())
+        maybeActivate({nullptr, &tit->second, tit->second.priority, 0},
+                      cause, manual, ctx, now_ms, cmds, approved_kind);
+    else
+        maybeActivate({&it->second, nullptr, it->second.priority,
+                       it->second.seg_start},
+                      cause, manual, ctx, now_ms, cmds, approved_kind);
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onActivationDenied (
+        const std::string& mission_id, const std::string& once_key,
+        const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    (void) now_ms;
+    // a denied activation consumes the once_per key - the same trigger
+    // never re-raises the request; the operator retries manually
+    consumeOnceKey(once_key);
+    cmds.push_back(SvCommand::journal("activation approval for " +
+                                      mission_id + " denied" +
+                                      (once_key.empty() ? std::string()
+                                       : " (once " + once_key + " consumed)")));
+    cmds.push_back(SvCommand::status());
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onActionApproved (
+        const Json_de& cont, const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    (void) now_ms;
+    const int row_index = (cont.is_object() && cont.contains("row_index") &&
+                           cont["row_index"].is_number())
+                        ? cont["row_index"].get<int>() : -1;
+    const SvRow* row = m_package.rowAt(row_index);
+    // the row may belong to a mission preempted while the request was
+    // pending - dispatch only if it is still the active one (the frame's
+    // fired set already counts it consumed). And the action only fires
+    // WHILE its anchor hold is still the FC's current item - a grant
+    // that lands after the hold expired/released drops nothing
+    if (row == nullptr || row->kind != "action" ||
+        row->mission != m_active_mission ||
+        (row->at_seq >= 1 && row->at_seq != m_current_seq))
+    {
+        cmds.push_back(SvCommand::journal(
+            "action approval grant dropped (row " +
+            std::to_string(row_index) + " stale" +
+            ((row != nullptr && row->at_seq >= 1 &&
+              row->at_seq != m_current_seq)
+                 ? ", hold seq " + std::to_string(row->at_seq) +
+                   " no longer current" : "") + ")"));
+        return finish(std::move(cmds));
+    }
+    SvCommand c;
+    c.kind = SvCmdKind::DISPATCH_ACTION;
+    c.row_index = row_index;
+    c.action_id = (cont.contains("action_id") && cont["action_id"].is_string())
+                ? cont["action_id"].get<std::string>()
+                : makeActionId(row_index);
+    cmds.push_back(c);
+    cmds.push_back(SvCommand::journal("action " + row->extraString("do") +
+                                      " approved id=" + c.action_id));
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onActionDenied (
+        const std::string& action, const int row_index)
+{
+    std::vector<SvCommand> cmds;
+
+    cmds.push_back(SvCommand::journal("action " + action +
+                                      " (row " + std::to_string(row_index) +
+                                      ") approval denied - not dispatched"));
+    cmds.push_back(SvCommand::status());
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onActivationAborted (
+        const std::string& why, const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    (void) now_ms;
+    if (m_mission_state != SvMissionState::ACTIVATING)
+    {
+        cmds.push_back(SvCommand::journal("activation abort ignored (" + why +
+                                          " - not activating)"));
+        return finish(std::move(cmds));
+    }
+    // park the mission: the vehicle never moved, so the run continues
+    // and the same trigger (or a manual activate) can try again
+    cmds.push_back(SvCommand::journal("activation of mission " +
+                                      m_active_mission + " aborted: " + why));
+    m_active_mission.clear();
+    m_mission_state = SvMissionState::NONE;
+    m_pending_nav_id = -1;
+    m_pending_valid = false;
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+    cmds.push_back(SvCommand::status());
+    return finish(std::move(cmds));
+}
+
+
 // ---------------------------------------------------------------- decisions
 
 bool CSupervisorCore::missionOnStack (const std::string& mission_id) const
@@ -1860,7 +2071,10 @@ Json_de CSupervisorCore::buildInstCtx (const Json_de& event) const
                         ? m_inst_ctx->svInstPeersJson() : Json_de(nullptr);
     const Json_de op = {
         {"area",   m_package.area.is_null()   ? Json_de(nullptr) : m_package.area},
-        {"params", m_package.params.is_null() ? Json_de(nullptr) : m_package.params}};
+        {"params", m_package.params.is_null() ? Json_de(nullptr) : m_package.params},
+        // P4B-09: the takeoff prepend resolves self.alt_layer through it
+        {"alt_layers", m_package.alt_layers.is_null()
+                     ? Json_de(nullptr) : m_package.alt_layers}};
 
     return {{"event", event}, {"target", target},
             {"self", self}, {"op", op}, {"peers", peers}};
@@ -1878,6 +2092,37 @@ const SvEventSeen* CSupervisorCore::newestEventSeen (const std::string& name) co
 void CSupervisorCore::consumeOnceKey (const std::string& key)
 {
     if (!key.empty()) m_once_keys.insert(key);
+}
+
+
+void CSupervisorCore::pushApprovalReq (std::vector<SvCommand>& cmds,
+                                       const std::string& kind,
+                                       const std::string& mission_id,
+                                       const Json_de& policy,
+                                       const Json_de& continuation,
+                                       const std::string& once_key,
+                                       const std::string& dedup,
+                                       const Json_de& extra)
+{
+    // P4B-09: APPROVAL_REQ - the IO layer raises the request on its
+    // pending table (uuid + deadline) and journals it; the stored
+    // continuation comes back verbatim on resolve
+    SvCommand c;
+    c.kind = SvCmdKind::APPROVAL_REQ;
+    c.name = mission_id;
+    Json_de p = {
+        {"kind",     kind},
+        {"mission",  mission_id},
+        {"policy",   policy.is_null() ? Json_de("operator") : policy},
+        {"ctx",      continuation},
+        {"once_key", once_key},
+        {"dedup",    dedup},
+    };
+    if (extra.is_object())
+        for (auto it = extra.begin(); it != extra.end(); ++it)
+            p[it.key()] = it.value();
+    c.payload = p;
+    cmds.push_back(c);
 }
 
 
@@ -2185,7 +2430,8 @@ void CSupervisorCore::evaluatePending (const int64_t now_ms,
 void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
                                      const bool manual, const Json_de& ctx,
                                      const int64_t now_ms,
-                                     std::vector<SvCommand>& cmds)
+                                     std::vector<SvCommand>& cmds,
+                                     const std::string& approved_kind)
 {
     const char* reason = manual ? "manual" : "trigger";
     const std::string cand_id = (cand.mission != nullptr) ? cand.mission->id
@@ -2203,9 +2449,51 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // SU-02 (D7): a flight mission can never activate while the vehicle
     // is disarmed - the run continues, the trigger is refused. The check
     // only applies once an armed report exists; a static unit never
-    // reports one and never gets here (its sensor missions are elsewhere)
-    if (m_fc_state_known && !m_fc_armed)
+    // reports one and never gets here (its sensor missions are elsewhere).
+    // P4B-09: for a start:"ground"+auto_launch role the launch approval
+    // replaces the refusal (the request rides APPROVAL_REQ; the granted
+    // re-entry sets approved_kind "launch" and beginActivation emits
+    // NAV_LAUNCH). A launch approval is NEVER "auto" - an auto policy
+    // field degrades to "operator" here.
+    if (m_fc_state_known && !m_fc_armed &&
+        !(approved_kind == "launch" && launchRoleEligible()))
     {
+        if (launchRoleEligible())
+        {
+            if (!m_allow_auto_launch)
+            {
+                cmds.push_back(SvCommand::journal(
+                    "activation of '" + cand_id +
+                    "' refused: auto-launch disabled by site config"));
+                return;
+            }
+            // the launch request carries the deferred activation ctx -
+            // on grant the shell re-enters through onActivationApproved
+            // and the whole gate set re-runs fresh
+            const SvTrigger& trig = (cand.mission != nullptr)
+                                  ? cand.mission->trigger : cand.tmpl->trigger;
+            const Json_de event = ctx.contains("event") ? ctx["event"]
+                                                        : Json_de(nullptr);
+            std::string eid;
+            if (event.is_object() && event.contains("id") &&
+                event["id"].is_string())
+                eid = event["id"].get<std::string>();
+            if (eid.empty()) eid = manual ? "manual" : "0";
+            Json_de policy = (cand.tmpl != nullptr) ? cand.tmpl->approval
+                                                  : Json_de("operator");
+            if (policy.is_string() && policy.get<std::string>() == "auto")
+                policy = Json_de("operator");   // launch is never auto
+            Json_de cont = {{"event", event},
+                            {"manual", manual},
+                            {"cause", cause}};
+            if (ctx.contains("alloc")) cont["alloc"] = ctx["alloc"];
+            pushApprovalReq(cmds, "launch", cand_id, policy, cont,
+                            inst::svInstOnceKey(trig, cand_id, ctx),
+                            "launch|" + cand_id + "|" + eid);
+            cmds.push_back(SvCommand::journal("launch of " + cand_id +
+                                              " awaits approval"));
+            return;
+        }
         cmds.push_back(SvCommand::journal("flight mission '" + cand_id +
                                           "' needs an armed vehicle"));
         return;
@@ -2267,7 +2555,8 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
                 beginAllocation(*cand.tmpl, ctx, 0, true, cmds);
             else
                 beginTemplateActivation(*cand.tmpl, cause, manual, ctx,
-                                        now_ms, cmds);
+                                        now_ms, cmds,
+                                        !approved_kind.empty());
         }
         else
             activateMissionById(cand_id, reason, now_ms, cmds);
@@ -2345,7 +2634,8 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     m_active_trigger_event = ctx.contains("event") ? ctx["event"]
                                                    : Json_de(nullptr);
     if (cand.tmpl != nullptr)
-        beginTemplateActivation(*cand.tmpl, "preempt", manual, ctx, now_ms, cmds);
+        beginTemplateActivation(*cand.tmpl, "preempt", manual, ctx, now_ms,
+                                cmds, !approved_kind.empty());
     else
         activateMissionById(cand_id, "preempt", now_ms, cmds);
 }
@@ -3012,16 +3302,27 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     // the on-FC layout) - its deadline is the paged one even before the
     // IO layer flips m_paged_uploads for the first dynamic segment.
     const bool will_upload = m_paged_uploads || mission.is_dynamic;
+
+    // P4B-09: the granted controlled launch - only reachable through a
+    // granted "launch" approval (approved_kind) on a start:ground+
+    // auto_launch role with sv_allow_auto_launch on, and only while the
+    // vehicle is still disarmed. The IO layer steps it:
+    // upload(load-only) -> preflight -> non-forced arm -> goto start.
+    // The deadline covers the whole chain; any nav failure lands in the
+    // normal activation-timeout/NAV_ERR path.
+    const bool launch = m_fc_state_known && !m_fc_armed &&
+                        launchRoleEligible();
     SvCommand go;
-    go.kind = SvCmdKind::NAV_GOTO;
+    go.kind = launch ? SvCmdKind::NAV_LAUNCH : SvCmdKind::NAV_GOTO;
     go.nav_id = nextNavId();
     go.seq = mission.seg_start;
     go.auto_mode = true;
     m_pending_nav_id = go.nav_id;
     m_awaiting_start_seq = mission.seg_start;
     m_activation_deadline_ms = now_ms +
-        (will_upload ? SV_PAGED_ACTIVATION_TIMEOUT_MS
-                     : SV_ACTIVATION_TIMEOUT_MS);
+        (launch ? SV_LAUNCH_ACTIVATION_TIMEOUT_MS
+        : will_upload ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                      : SV_ACTIVATION_TIMEOUT_MS);
     expectModes({"auto"}, now_ms);      // P2-10
     cmds.push_back(go);
     cmds.push_back(SvCommand::status());
@@ -3032,11 +3333,9 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
                                                const std::string& cause,
                                                const bool manual, const Json_de& ctx,
                                                const int64_t now_ms,
-                                               std::vector<SvCommand>& cmds)
+                                               std::vector<SvCommand>& cmds,
+                                               const bool approval_granted)
 {
-    (void) cause;
-    (void) manual;
-
     // P4B-04: a dynamic activation while DE-Pilot owns the vehicle is
     // refused cleanly - the trigger stays consumable for a later event
     if (m_depilot_active)
@@ -3045,8 +3344,13 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
         return;
     }
 
+    // P4B-09: an approved re-entry skips the approval field - run the
+    // instantiation against a copy whose field is "auto" so every other
+    // step (precheck/when/once/generation) re-evaluates fresh
+    SvTemplate tmpl_eff = tmpl;
+    if (approval_granted) tmpl_eff.approval = Json_de("auto");
     const inst::SvInstResult res =
-        inst::svInstantiate(tmpl.id, tmpl, ctx, m_once_keys);
+        inst::svInstantiate(tmpl.id, tmpl_eff, ctx, m_once_keys);
 
     if (!res.ok)
     {
@@ -3063,6 +3367,24 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
             }
             else if (res.skip == "approval")
             {
+                // P4B-09: raise an approval request instead of the bare
+                // journal - the deferred ctx re-enters through
+                // onActivationApproved on a grant; a deny/timeout
+                // consumes the once key there (carried in the payload)
+                const Json_de event = ctx.contains("event") ? ctx["event"]
+                                                            : Json_de(nullptr);
+                std::string eid;
+                if (event.is_object() && event.contains("id") &&
+                    event["id"].is_string())
+                    eid = event["id"].get<std::string>();
+                if (eid.empty()) eid = manual ? "manual" : "0";
+                Json_de cont = {{"event", event},
+                                {"manual", manual},
+                                {"cause", cause}};
+                if (ctx.contains("alloc")) cont["alloc"] = ctx["alloc"];
+                pushApprovalReq(cmds, "activate", tmpl.id, tmpl.approval,
+                                cont, res.once_key,
+                                "activate|" + tmpl.id + "|" + eid);
                 cmds.push_back(SvCommand::journal("APPROVAL_REQUIRED " + tmpl.id));
             }
             else if (res.skip == "once")

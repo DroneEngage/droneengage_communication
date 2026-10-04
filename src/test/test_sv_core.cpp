@@ -4670,6 +4670,363 @@ bool test_p4b04_persist ()
 }
 
 
+// ------------------------------------------------------------------ P4B-09
+
+// P4B-09 package: a start:"ground" + auto_launch role - the op.start
+// mission main [1,6] holds an approval-gated drop action anchored on
+// the nav.loiter seq 3, plus an approval:"operator" event template
+static const char* TEST_PACKAGE_P4B09 = R"json(
+{
+  "schema": "de.package/2.3",
+  "op": "drop_op",
+  "role": "dropper",
+  "role_start": "ground",
+  "auto_launch": true,
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "params": {},
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [60,0,0,0,30.2,31.2,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.2,31.2,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,30.2,31.2,0] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": { "type": "op.start" },
+      "priority": 0,
+      "segment": { "start": 1, "end": 6 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "t",  "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "main", "step": "w1", "kind": "nav.wp" },
+    { "seq": 3, "mission": "main", "step": "dh", "kind": "nav.loiter" },
+    { "at_seq": 3, "on": "start", "mission": "main", "step": "dh",
+      "kind": "action", "do": "payload.drop", "approval": "operator" },
+    { "seq": 4, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 5, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 6, "mission": "main", "step": "end", "kind": "end.guard" }
+  ],
+  "templates": {
+    "drop_deliver": {
+      "trigger": { "type": "event", "event": "ev.drop",
+                   "once_per": "target" },
+      "priority": 5,
+      "precheck": [],
+      "approval": "operator",
+      "transit": false,
+      "gen": { "type": "orbit",
+               "params": { "center": "${target.pos}", "r": 30,
+                           "turns": 1, "alt": 40 } },
+      "each_point": { "actions": [] },
+      "post_items": [
+        { "c": 19, "ft": 3, "mv": [60,0,0,0,0,0,0] },
+        { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+        { "c": 17, "ft": 3, "mv": [0,0,0,0,0,0,0] }
+      ],
+      "post_rows": [
+        { "seq": 1, "mission": "drop_deliver", "step": "end", "kind": "end.hold" },
+        { "seq": 2, "mission": "drop_deliver", "step": "end", "kind": "end.contingency" },
+        { "seq": 3, "mission": "drop_deliver", "step": "end", "kind": "end.guard" }
+      ],
+      "end_state": "hold",
+      "end_backstop": { "timeout": 120, "then": "rtl" }
+    }
+  },
+  "events": { "ev.drop": {} },
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static SvPackage loadP4b09Package ()
+{
+    return svPackageFromJson(Json::parse(TEST_PACKAGE_P4B09));
+}
+
+
+// the disarmed launch gate: eligible role + site switch on -> an
+// APPROVAL_REQ ("launch") replaces both the refusal and the goto; the
+// grant emits NAV_LAUNCH; denial/abort keep the vehicle grounded
+bool test_p4b09_launch_gate ()
+{
+    std::cout << "Testing: P4B-09 ground-start launch approval gate..." << std::endl;
+
+    // eligible role, switch ON: no goto, a "launch" request instead
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("stabilize", false, false, 500);   // known disarmed
+
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_LAUNCH), 0);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        ASSERT_EQ(req->payload.value("kind", ""), "launch");
+        ASSERT_EQ(req->payload.value("mission", ""), "main");
+        ASSERT_EQ(req->payload.value("policy", ""), "operator");
+
+        // the grant re-enters: NAV_LAUNCH (not NAV_GOTO) starts it
+        cmds = sv.onActivationApproved("main", req->payload["ctx"],
+                                       "launch", 1500);
+        const SvCommand* nav = findCmd(cmds, SvCmdKind::NAV_LAUNCH);
+        ASSERT_TRUE(nav != nullptr);
+        ASSERT_EQ(nav->seq, 1);                      // segment start
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+        // the final goto's ok resolves the activation normally
+        cmds = sv.onNavResult(nav->nav_id, true, "", 2000);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+        ASSERT_EQ(sv.activeMissionId(), "main");
+        sv.onFcCurrent(1, 2100);
+    }
+
+    // denial: no nav command, the vehicle stays on the ground
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("stabilize", false, false, 500);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_TRUE(findCmd(cmds, SvCmdKind::APPROVAL_REQ) != nullptr);
+        cmds = sv.onActivationDenied("main", "", 1500);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_LAUNCH), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "denied"));
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    }
+
+    // the site switch OFF keeps the safe refusal (journaled, no request)
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadP4b09Package());      // default: false
+        sv.onFcMode("stabilize", false, false, 500);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_LAUNCH), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "auto-launch disabled"));
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    }
+
+    // a role without the launch flags keeps the D7 refusal
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["role_start"] = "air";
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("stabilize", false, false, 500);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                    "flight mission 'main' needs an armed vehicle"));
+    }
+
+    // a launch grant aborts softly while ACTIVATING (a refused step):
+    // the run keeps running, no fault, a later trigger may retry
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("stabilize", false, false, 500);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        cmds = sv.onActivationApproved("main", req->payload["ctx"],
+                                       "launch", 1500);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+        cmds = sv.onActivationAborted("preflight: gps fix 1", 2000);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_TRUE(hasJournalContaining(cmds, "aborted"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// an approval-gated action anchored on a hold raises APPROVAL_REQ; the
+// grant dispatches ONLY while the anchor item is still current
+bool test_p4b09_action_gate ()
+{
+    std::cout << "Testing: P4B-09 hold-anchored action approval..." << std::endl;
+
+    // grant while the hold is current -> DISPATCH_ACTION
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("auto", true, true, 100);        // armed + flying
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+        // arriving at the loiter raises the request instead of firing
+        cmds = sv.onFcCurrent(3, 2000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        ASSERT_EQ(req->payload.value("kind", ""), "action");
+        ASSERT_EQ(req->payload.value("action", ""), "payload.drop");
+        ASSERT_TRUE(hasJournalContaining(cmds, "awaits approval"));
+
+        // the grant dispatches it (the hold is still current)
+        cmds = sv.onActionApproved(req->payload["ctx"], 3000);
+        const SvCommand* act = findCmd(cmds, SvCmdKind::DISPATCH_ACTION);
+        ASSERT_TRUE(act != nullptr);
+        ASSERT_TRUE(hasJournalContaining(cmds, "approved"));
+    }
+
+    // a grant after the hold expired drops the dispatch - fail-safe
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(3, 2000);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        sv.onFcCurrent(4, 2500);          // hold timed out, moved on
+        cmds = sv.onActionApproved(req->payload["ctx"], 3000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "stale"));
+    }
+
+    // denial never dispatches
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(3, 2000);
+        ASSERT_TRUE(findCmd(cmds, SvCmdKind::APPROVAL_REQ) != nullptr);
+        cmds = sv.onActionDenied("payload.drop",
+                                 3);   // row index on this fixture
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "denied"));
+    }
+
+    // a gated action NOT anchored on a hold is refused outright
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["manifest"].push_back({{"at_seq", 2}, {"on", "start"},
+                                 {"mission", "main"}, {"step", "w1"},
+                                 {"kind", "action"}, {"do", "payload.bad"},
+                                 {"approval", "operator"}});
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(2, 2000);      // seq 2 is nav.wp, no hold
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_REFUSED"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a template's approval field gates the activation: the event raises an
+// "activate" request; the grant instantiates (preempt path), denial
+// consumes the once_per key so the trigger never re-raises
+bool test_p4b09_template_approval ()
+{
+    std::cout << "Testing: P4B-09 template activation approval..." << std::endl;
+
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"dropper","party":"u1","alt_layer":0})");
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+
+    // grant -> the template instantiates and preempts (prio 5 > 0)
+    {
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        ASSERT_EQ(sv.activeMissionId(), "main");
+
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("ev.drop", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        ASSERT_EQ(req->payload.value("kind", ""), "activate");
+        ASSERT_EQ(req->payload.value("mission", ""), "drop_deliver");
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_REQUIRED"));
+
+        // granted: the deferred ctx re-runs the whole gate and the
+        // instance preempts
+        cmds = sv.onActivationApproved("drop_deliver",
+                                       req->payload["ctx"],
+                                       "activate", 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds, "GEN drop_deliver"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_EQ(sv.activeMissionId(), "drop_deliver|e1");
+        ASSERT_EQ(sv.dynamicSegments().size(), 1u);
+    }
+
+    // denial consumes the once_per key - the same target never re-asks
+    {
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.setAllowAutoLaunch(true);
+        sv.onPackageLoaded(loadP4b09Package());
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("ev.drop", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        cmds = sv.onActivationDenied("drop_deliver",
+                        req->payload.value("once_key", ""), 2500);
+        ASSERT_TRUE(hasJournalContaining(cmds, "denied"));
+        ASSERT_TRUE(sv.onceKeys().count("drop_deliver|target|d1") == 1);
+        ASSERT_EQ(sv.activeMissionId(), "main");
+
+        // the same target's event hits the consumed key - no new request
+        SvEventMeta meta2; meta2.id = "e9"; meta2.fleet_time_ms = 5002;
+        cmds = sv.onEvent("ev.drop", Json::object({{"tid","d1"}}),
+                          "u2", 4000, meta2);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ONCE_SKIP"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -4765,6 +5122,10 @@ int main ()
 
     if (!test_p4b04_template_lifecycle())         return 1;
     if (!test_p4b04_persist())                    return 1;
+
+    if (!test_p4b09_launch_gate())                return 1;
+    if (!test_p4b09_action_gate())                return 1;
+    if (!test_p4b09_template_approval())          return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

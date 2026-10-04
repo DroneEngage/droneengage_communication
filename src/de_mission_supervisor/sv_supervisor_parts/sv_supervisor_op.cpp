@@ -217,8 +217,18 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
         }
         if (needs_fcb && !m_last_armed)
         {
-            opReply(sender, svOpReplyFail(s.run_id, "not armed"));
-            return;
+            // P4B-09: a start:"ground"+auto_launch role is exempt while
+            // sv_allow_auto_launch is on - it goes RUNNING on the
+            // ground; the launch approval + controlled launch arm it
+            if (!(m_cfg_allow_auto_launch &&
+                  pkg.role_start == "ground" && pkg.auto_launch))
+            {
+                opReply(sender, svOpReplyFail(s.run_id, "not armed"));
+                return;
+            }
+            journalAppend("START " + s.run_id +
+                          ": ground-start role runs disarmed "
+                          "(launch approval required)");
         }
         if (m_start_check.active || m_load_pending.active)
         {

@@ -92,6 +92,12 @@ void CSupervisor::sendStatus ()
         for (const SvFrame& f : m_core.stack())
             stack.push_back({{"mis", f.mission}, {"seq", f.resume_seq}});
         j["stack"] = stack;
+        // P4B-09: the pending approval queue - the GCS panel shows
+        // vehicle, kind, summary, target link and the countdown as
+        // `left_s` (it never computes its own); absent while empty
+        const Json_de approvals = m_approval.pendingJson(nowMs());
+        if (approvals.is_array() && !approvals.empty())
+            j["approvals"] = approvals;
         j["err"] = m_core.lastError();
         // P2-10/P2-12: pause reason, last FC mode report, generic reason
         const std::string& pause = m_core.pauseReason();

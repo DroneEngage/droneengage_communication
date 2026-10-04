@@ -83,6 +83,20 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
         return;
     }
 
+    // P4B-09: an approval decision {req, decision, by} is never latched
+    // and never enters the lanes - the approval table resolves it here
+    // (addressing + req matching live in approvalEventLocked)
+    if (e.n == "sys.approval")
+    {
+        std::vector<SvCommand> ac;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            approvalEventLocked(e, nowMs(), ac);
+        }
+        execCommands(ac);
+        return;
+    }
+
     // P4B-05: allocation traffic is never latched, never a fact and
     // never enters the event lanes - the alloc state machine handles
     // it here (bids/assigns/claims/releases; progress is reserved)

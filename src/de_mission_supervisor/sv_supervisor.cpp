@@ -185,6 +185,20 @@ void CSupervisor::init ()
         std::cout << _INFO_CONSOLE_TEXT << "Supervisor: sv_force_paged - "
                   << "paged mission mode" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    // P4B-09: the site switch for controlled ground launches - default
+    // OFF. A start:"ground"+auto_launch role still needs a granted
+    // launch approval; this only admits the launch path at all
+    m_cfg_allow_auto_launch =
+        jsonConfig.contains("sv_allow_auto_launch") &&
+        jsonConfig["sv_allow_auto_launch"].is_boolean() &&
+        jsonConfig["sv_allow_auto_launch"].get<bool>();
+    m_core.setAllowAutoLaunch(m_cfg_allow_auto_launch);
+    if (m_cfg_allow_auto_launch)
+        std::cout << _INFO_CONSOLE_TEXT << "Supervisor: "
+                  << "sv_allow_auto_launch - controlled ground launches "
+                  << "enabled (approval still required)"
+                  << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
     // P2-10: handler thresholds - comm_lost needs sv_comm_lost_s seconds
     // offline; battery_low needs sv_battery_low_pct percent for 5 s
     if (jsonConfig.contains("sv_comm_lost_s") &&
@@ -343,6 +357,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
+            approvalResetLocked();      // P4B-09 pending approvals die with it
             // P4A-09: a PREPARE binding persisted with the package file
             // restores too - the unit is READY-for-run again and a GCS
             // restart's STATUS sees it
@@ -623,6 +638,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
+            approvalResetLocked();      // P4B-09 pending approvals die with it
         }
         // engine switched to v2: v1 event/servo commands can never fire
         de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -790,8 +806,16 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             }
             if (needs_fcb && !m_last_armed)
             {
-                errorToGcs("arm the vehicle first");
-                return;
+                // P4B-09: a start:"ground"+auto_launch role is exempt
+                // while sv_allow_auto_launch is on - it goes RUNNING
+                // disarmed and the controlled launch arms it after the
+                // launch approval is granted
+                if (!(m_cfg_allow_auto_launch &&
+                      pkg.role_start == "ground" && pkg.auto_launch))
+                {
+                    errorToGcs("arm the vehicle first");
+                    return;
+                }
             }
             if (m_start_check.active)
             {
@@ -921,6 +945,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             sepResetLocked();           // P4B-07: monitor state too
             wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
+            approvalResetLocked();      // P4B-09 pending approvals die with it
             opResetLocked();            // P4A-09: the binding/sched too
         }
         // don't drop the persisted package if the unload was rejected -
@@ -997,8 +1022,16 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
         }
         if (m_core.package().hasFlightMissions() && !m_last_armed)
         {
-            errorToGcs("arm the vehicle first");
-            return;
+            // P4B-09: same ground-start exemption as the pre-check -
+            // the role goes RUNNING disarmed while sv_allow_auto_launch
+            // is on; the launch approval arms it later
+            const SvPackage& pkg = m_core.package();
+            if (!(m_cfg_allow_auto_launch &&
+                  pkg.role_start == "ground" && pkg.auto_launch))
+            {
+                errorToGcs("arm the vehicle first");
+                return;
+            }
         }
         // P4A-04: a fleet run id is single-use - peers keep per-(src,
         // run) ordering, so restarting the same run would replay seq
@@ -1038,6 +1071,7 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
                 // pre-START events re-enter below and seed it fresh
                 wmResetLocked();
                 factsResetLocked();         // P4F-03 too
+                approvalResetLocked();      // P4B-09 pending approvals die with it
                 m_world_model_diverge_since.clear();
                 m_world_model_diverged.clear();
                 m_persist_dirty = true; // bus_seq in the next run write
@@ -1082,6 +1116,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
                 sepResetLocked();           // P4B-07: monitor state too
                 wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
+            approvalResetLocked();      // P4B-09 pending approvals die with it
                 opResetLocked();            // P4A-09: binding/sched too
                 m_resync.active = false;
                 unloaded = true;
@@ -1274,6 +1309,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                     sepResetLocked();           // P4B-07: monitor state too
                     wmResetLocked();            // P4A-08: the model (+ its log) too
             factsResetLocked();         // P4F-03: coverage + sync too
+            approvalResetLocked();      // P4B-09 pending approvals die with it
                 }
                 // engine switched to v2: v1 event/servo commands can never fire
                 de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
@@ -1354,6 +1390,29 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
             execCommands(cmds);
             return;
+        }
+
+        // P4B-09: a controlled-launch step owns its nav id. Stages 1-3
+        // (load-only upload / preflight / non-forced arm) advance the
+        // stepper or abort the activation softly - never a fault; the
+        // stage-4 goto carries the core's pending nav id and resolves
+        // the ACTIVATING wait through onNavResult inside
+        // launchResultLocked.
+        {
+            std::vector<SvCommand> cmds;
+            Json_de send;
+            bool launch_hit = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                launch_hit = launchResultLocked(nav_id, ok, err, now,
+                                                cmds, send);
+            }
+            if (launch_hit)
+            {
+                if (send.is_object()) sendNavAction(send);
+                execCommands(cmds);
+                return;
+            }
         }
 
         // P2-09: lease/guided_end results share the guided action's nav
@@ -1792,6 +1851,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         sepResetLocked();           // P4B-07: monitor state too
         wmResetLocked();            // P4A-08: the model (+ its log) too
         factsResetLocked();         // P4F-03: coverage + sync too
+        approvalResetLocked();      // P4B-09 pending approvals die with it
         opResetLocked();            // P4A-09: binding/sched die with it
         m_resync.active = false;    // P2-11
     }
@@ -1981,6 +2041,21 @@ void CSupervisor::onTick ()
         // coordinator publish at window+1 s, the deterministic fallback
         // at window+6 s, activation retries while CLAIMED
         allocTickLocked(cmds);
+
+        // P4B-09: approval deadlines - auto_with_veto grants and
+        // operator timeouts resolve here; outcomes journal
+        // APPROVAL_OK/DENIED/TIMEOUT and re-enter the core
+        approvalTickLocked(now, cmds);
+        // a launch step's result that never arrived aborts the launch
+        // softly - never the activation fault path (the vehicle is
+        // still on the ground)
+        if (m_launch.active && m_launch.deadline_ms >= 0 &&
+            now > m_launch.deadline_ms)
+        {
+            launchAbortLocked("launch step " +
+                              std::to_string(m_launch.stage) +
+                              " result lost", now, cmds);
+        }
 
         // P4A-08 W8: one recompute per tick for whatever arrived since.
         // P4B-08: an auto_with_veto candidate moves on time alone - the
@@ -2259,6 +2334,26 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
             case SvCmdKind::NAV_GUIDED_END:
                 sendNavAction({{"a", "guided_end"}, {"id", c.nav_id}});
                 break;
+
+            case SvCmdKind::NAV_LAUNCH:
+                // P4B-09: controlled launch - granted approval + armed
+                // gate already passed in the core; the stepper runs
+                // upload(load-only) -> preflight -> arm -> goto
+                launchStart(c);
+                break;
+
+            case SvCmdKind::APPROVAL_REQ:
+            {
+                // P4B-09: raise a pending request on the approval table
+                // (deduped by its trigger key); status 1087 exposes it
+                std::vector<SvCommand> ac;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    approvalRaiseLocked(c, ac);
+                }
+                execCommands(ac);
+            }
+            break;
 
             case SvCmdKind::DISPATCH_ACTION:
                 // SU-02: row_index<0 marks a sensor do/on_exit - the

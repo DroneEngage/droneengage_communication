@@ -46,6 +46,7 @@
 #include "world/wm_model.hpp"
 #include "alloc/sv_alloc.hpp"
 #include "alloc/sv_takeover.hpp"
+#include "approval/sv_approval.hpp"
 
 namespace de
 {
@@ -330,6 +331,46 @@ class CSupervisor
         /// passed - with the target's current state
         void wmHeldUpdatesLocked (const int64_t now,
                                   std::vector<SvCommand>& cmds);
+        // -------- P4B-09: approvals + controlled launch (lock held)
+        /// an APPROVAL_REQ command - raise the request on m_approval
+        /// (deduped), journal APPROVAL_REQ, mark the status dirty
+        void approvalRaiseLocked (const SvCommand& c,
+                                  std::vector<SvCommand>& out);
+        /// an accepted sys.approval envelope {req, decision, by}
+        void approvalEventLocked (const bus::SvEvEnvelope& e,
+                                  const int64_t now,
+                                  std::vector<SvCommand>& out);
+        /// tick: veto grants + operator timeouts resolve here
+        void approvalTickLocked (const int64_t now,
+                                 std::vector<SvCommand>& out);
+        /// the shared resolve - journals APPROVAL_OK/DENIED/TIMEOUT and
+        /// re-enters the core continuation
+        void approvalResolveLocked (const approval::SvApprovalResolution& r,
+                                    const int64_t now,
+                                    std::vector<SvCommand>& out);
+        /// run end / package unload: pending requests die with it
+        void approvalResetLocked ();
+        /// NAV_LAUNCH - begin the controlled launch sequence:
+        ///   upload(load-only, only when the segment is not on the FC)
+        ///   -> preflight -> non-forced arm -> goto fc_seq (AUTO)
+        /// Steps 1-3 ride their own IO nav ids; the final goto carries
+        /// the core's nav_id so its result resolves the ACTIVATING wait.
+        /// Called from execCommands WITHOUT the lock.
+        void launchStart (const SvCommand& c);
+        /// a launch step result owns its nav id - advance or abort
+        /// (lock held); returns true when the id was the launch's; the
+        /// next step's wire message comes back through `send` (sent by
+        /// the caller after the lock)
+        bool launchResultLocked (const int nav_id, const bool ok,
+                                 const std::string& err, const int64_t now,
+                                 std::vector<SvCommand>& out, Json_de& send);
+        /// abort the pending launch: journal + report + the core's soft
+        /// activation abort (never an arm path)
+        void launchAbortLocked (const std::string& why, const int64_t now,
+                                std::vector<SvCommand>& out);
+        /// build the current stage's nav action into `send`
+        /// (lock held; the caller sends it after the lock)
+        void launchStepLocked (std::vector<SvCommand>& out, Json_de& send);
         // -------- P4A-08 W8: cached digest + the append log
         /// the world-model log: one JSON record per line, next to the run
         /// file ({k:h,run} header, then d/o/x/t records)
@@ -675,6 +716,30 @@ class CSupervisor
             int             target_package_seq = -1; // activation target (pkg seq)
             int64_t         deadline_ms = 0;     // stale-flag bound (lost result)
         } m_upload_pending;
+
+        // P4B-09: the pending-approvals table (pure) - APPROVAL_REQ
+        // commands raise it, sys.approval/tick resolve it, the 1087
+        // "approvals" array mirrors it
+        approval::CSvApproval m_approval;
+        // P4B-09: config sv_allow_auto_launch (default false) - the
+        // site switch: the core's disarmed gate enforces it and the
+        // START exemption checks it (sv_supervisor_op.cpp)
+        bool                m_cfg_allow_auto_launch = false;
+        // P4B-09: the controlled-launch stepper behind NAV_LAUNCH.
+        // Stages 1-3 carry their own IO nav ids; stage 4's goto carries
+        // the core's pending nav id (its result is the activation's).
+        struct SvLaunchState
+        {
+            bool            active = false;
+            int             stage = 0;          // 1..4
+            int             nav_id = 0;         // the core's NAV_LAUNCH id
+            int             step_nav_id = 0;    // the in-flight step's id
+            int             pkg_seq = -1;       // segment start (pkg seq)
+            int             fc_seq = -1;        // stage-4 goto target
+            int64_t         deadline_ms = -1;   // in-flight step's deadline
+            SvLoadedSegment segment;            // what stage 1 wrote
+            std::string     mission_id;
+        } m_launch;
 
         int         m_io_nav_counter = 100000;  // supervisor-owned nav ids
 

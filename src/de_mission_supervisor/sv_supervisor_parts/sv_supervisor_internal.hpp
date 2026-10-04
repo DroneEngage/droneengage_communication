@@ -82,6 +82,11 @@ constexpr int64_t     SV_CLOCK_LOG_MS      = 60000;
 // than twice the live records (and at least this many lines)
 constexpr size_t      SV_WM_LOG_COMPACT_MIN = 4096;
 
+// P4B-09: a controlled-launch step's result deadline - the adapter
+// bounds each action itself, so past this the result was lost and the
+// launch aborts softly (the vehicle stays grounded)
+constexpr int64_t     SV_LAUNCH_STEP_TIMEOUT_MS = 30000;
+
 // P4A-04: format bus journal fields as "k=v k=v" (compact single line)
 inline std::string svBusFieldsLine (const Json_de& f)
 {
@@ -161,6 +166,14 @@ inline const char* svJournalKind (const std::string& l)
     if (pre("SEP_NEAR_AT_CLIMB"))                         return "SEP_NEAR_AT_CLIMB";
     if (pre("SEP_ALERT"))                                 return "SEP_ALERT";
     if (pre("SEP_BLOCK"))                                 return "SEP_BLOCK";
+    // P4B-09: approvals + the controlled launch
+    if (pre("APPROVAL_REQ"))                              return "APPROVAL_REQ";
+    if (pre("APPROVAL_OK"))                               return "APPROVAL_OK";
+    if (pre("APPROVAL_DENIED"))                           return "APPROVAL_DENIED";
+    if (pre("APPROVAL_TIMEOUT"))                          return "APPROVAL_TIMEOUT";
+    if (pre("APPROVAL_REFUSED") || pre("APPROVAL_REQUIRED"))
+                                                        return "APPROVAL";
+    if (pre("launch") || has(" launch "))                 return "LAUNCH";
     // P4A-12: package fence erase/install
     if (pre("FENCES"))                                    return "FENCES";
     if (pre("FAULT"))                                     return "FAULT";

@@ -281,6 +281,35 @@ class CSupervisorCore
         /// operator "activate <mission>" action (manual trigger)
         std::vector<SvCommand> onActivateMission (const std::string& mission_id, const int64_t now_ms);
 
+        /// P4B-09: a granted activate/launch approval re-enters the
+        /// normal activation path. `cont` is the request's stored
+        /// continuation ({event,alloc,manual,cause}); `approved_kind` is
+        /// "activate" or "launch" - a launch grant covers the activation
+        /// approval too and admits the controlled launch path
+        std::vector<SvCommand> onActivationApproved (
+                const std::string& mission_id, const Json_de& cont,
+                const std::string& approved_kind, const int64_t now_ms);
+        /// P4B-09: a denied/timed-out activation consumes its once_per
+        /// key so the same trigger never re-raises; the operator retries
+        /// manually through {a:"activate"}
+        std::vector<SvCommand> onActivationDenied (
+                const std::string& mission_id, const std::string& once_key,
+                const int64_t now_ms);
+        /// P4B-09: a granted action approval dispatches the stored row;
+        /// a denied/timed-out one journals and never dispatches (the row
+        /// is already consumed by the anchor pass either way)
+        std::vector<SvCommand> onActionApproved (const Json_de& cont,
+                                                 const int64_t now_ms);
+        std::vector<SvCommand> onActionDenied (const std::string& action,
+                                               const int row_index);
+        /// P4B-09: the shell aborted an ACTIVATING wait without a nav
+        /// failure (a controlled-launch step refused: upload/preflight/
+        /// arm failed, or a second launch collided). Soft, never a
+        /// fault: the vehicle stayed on the ground, the run keeps
+        /// running, the mission parks at NONE and may be re-triggered.
+        std::vector<SvCommand> onActivationAborted (
+                const std::string& why, const int64_t now_ms);
+
         /// P2-08: the IO layer detected an adapter/supervisor desync
         /// (e.g. an FC seq outside the loaded segment) - always a FAULT
         std::vector<SvCommand> onAdapterFault (const std::string& reason);
@@ -427,6 +456,11 @@ class CSupervisorCore
         // P2-10 handler thresholds (config sv_comm_lost_s / sv_battery_low_pct)
         inline void setCommLostS (const int s)     { m_cfg_comm_lost_s = s; }
         inline void setBatteryLowPct (const int p) { m_cfg_battery_low_pct = p; }
+        /// P4B-09: the site switch (config sv_allow_auto_launch, default
+        /// false) - a start:ground+auto_launch role may launch only when
+        /// on; off, the activation is refused like any other disarmed one
+        inline void setAllowAutoLaunch (const bool on)
+        { m_allow_auto_launch = on; }
         /// P4A-11: fleet comm_lost needs "no roster message from any
         /// bound peer for sv_comm_lost_s" - the IO layer feeds the
         /// roster's newest rx stamp every tick (-1 = none heard yet)
@@ -521,10 +555,14 @@ class CSupervisorCore
                                               const Json_de& ctx,
                                               std::vector<SvCommand>& cmds);
         /// apply the trigger/preemption rules to a resolved candidate
-        /// (mission or template; ctx is the gate's context)
+        /// (mission or template; ctx is the gate's context). P4B-09:
+        /// `approved_kind` is ""/"activate"/"launch" - a granted request
+        /// re-entering through onActivationApproved; "launch" admits the
+        /// disarmed launch path, either covers a template's approval field
         void maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
                             const bool manual, const Json_de& ctx,
-                            const int64_t now_ms, std::vector<SvCommand>& cmds);
+                            const int64_t now_ms, std::vector<SvCommand>& cmds,
+                            const std::string& approved_kind = std::string());
         /// evaluate the one-slot pending trigger after an activation
         /// confirms (nav result or, P2-09, a guided-end current match)
         void evaluatePending (const int64_t now_ms, std::vector<SvCommand>& cmds);
@@ -560,12 +598,30 @@ class CSupervisorCore
                               const char* reason = nullptr);
         /// P4B-04: instantiate a template and activate the resulting
         /// dynamic segment. Precheck/approval/generator failures journal
-        /// their code and do not activate (never a FAULT).
+        /// their code and do not activate (never a FAULT). P4B-09:
+        /// `approval_granted` skips the approval field check (a granted
+        /// request re-entered through onActivationApproved)
         void beginTemplateActivation (const SvTemplate& tmpl,
                                       const std::string& cause,
                                       const bool manual, const Json_de& ctx,
                                       const int64_t now_ms,
-                                      std::vector<SvCommand>& cmds);
+                                      std::vector<SvCommand>& cmds,
+                                      const bool approval_granted = false);
+        /// P4B-09: the launch gate's role condition - the package role
+        /// declares start:"ground" and auto_launch:true
+        bool launchRoleEligible () const
+        { return m_package.role_start == "ground" && m_package.auto_launch; }
+        /// P4B-09: append an APPROVAL_REQ command the IO layer raises on
+        /// its pending table. `payload` carries the kind-specific fields
+        /// (policy/mission/continuation ctx/once_key/dedup/...)
+        void pushApprovalReq (std::vector<SvCommand>& cmds,
+                              const std::string& kind,
+                              const std::string& mission_id,
+                              const Json_de& policy,
+                              const Json_de& continuation,
+                              const std::string& once_key,
+                              const std::string& dedup,
+                              const Json_de& extra = Json_de::object());
         /// P4B-05: the trigger won for an allocated template - emit
         /// ALLOC_BEGIN so the IO layer bids/coordinates/claims before
         /// instantiation (the sector ctx comes back via onAllocActivate)
@@ -789,6 +845,9 @@ class CSupervisorCore
         int64_t         m_battery_low_since_ms = -1;  // -1 = ok / unknown
         int             m_cfg_comm_lost_s     = 20;   // sv_comm_lost_s
         int             m_cfg_battery_low_pct = 25;   // sv_battery_low_pct
+        // P4B-09: config sv_allow_auto_launch (default false) - the site
+        // switch the disarmed launch gate checks after the role fields
+        bool            m_allow_auto_launch   = false;
         // P4A-11: fleet comm_lost - the newest roster rx stamp of any
         /// bound peer (the IO layer feeds it every tick; -1 = none heard)
         int64_t         m_peer_heard_ms       = -1;

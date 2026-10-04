@@ -78,6 +78,7 @@ static WmDetection parseDet (const Json& j)
     d.uncertainty_m = j.value("unc_m", WM_DEFAULT_UNC_M);
     d.confidence    = j.value("conf", WM_DEFAULT_CONF);
     d.source_party  = j.value("src", "");
+    d.origin_ms     = j.value("origin", (int64_t) 0);
     return d;
 }
 
@@ -90,6 +91,17 @@ static WmDecision parseDec (const Json& j)
     d.author_party = j.value("by", "");
     d.author_sequence = j.value("q", (int64_t) 0);
     return d;
+}
+
+static WmServesMark parseServes (const Json& j)
+{
+    WmServesMark mark;
+    mark.id = j.value("id", "");
+    mark.target_ref = j.value("tid_ref", "");
+    mark.fleet_ms = j.value("t", 0.0);
+    mark.source_party = j.value("src", "");
+    mark.fact_sequence = j.value("seq", (int64_t) 0);
+    return mark;
 }
 
 
@@ -120,6 +132,10 @@ static void checkTargets (const std::vector<WmTarget>& actual,
         std::sort(as.begin(), as.end());
         CHECK_TRUE(am == em);
         CHECK_TRUE(as == es);
+        if (e.contains("state_by"))
+            CHECK_EQ(a.state_by, e.value("state_by", ""));
+        if (e.contains("veto_clock"))
+            CHECK_EQ(a.veto_clock, e.value("veto_clock", ""));
     }
 }
 
@@ -430,9 +446,33 @@ int main (int argc, char** argv)
             }
         const std::map<std::string, WmDetection>* tp =
             c.contains("tombstones") ? &tombs : nullptr;
+        // P4B-08: raw pkg.confirm entries (parsed like the supervisor),
+        // the evaluation clock, and the serves marks
+        std::map<std::string, WmPolicy> policies;
+        if (c.contains("policies"))
+            for (auto it = c["policies"].begin();
+                 it != c["policies"].end(); ++it)
+                policies[it.key()] = wmPolicyFromConfirm(it.value());
+        const std::map<std::string, WmPolicy>* pp =
+            c.contains("policies") ? &policies : nullptr;
+        WmClock clock;
+        const WmClock* cp = nullptr;
+        if (c.contains("clock"))
+        {
+            clock.now_fleet = c["clock"].value("now_fleet", 0.0);
+            clock.tq = c["clock"].value("tq", 0);
+            clock.now_mono = c["clock"].value("now_mono", 0.0);
+            cp = &clock;
+        }
+        std::vector<WmServesMark> serves;
+        if (c.contains("serves"))
+            for (const auto& s : c["serves"]) serves.push_back(parseServes(s));
+        const std::vector<WmServesMark>* sp =
+            c.contains("serves") ? &serves : nullptr;
 
         const int before = g_failures;
-        const std::vector<WmTarget> targets = wmCompute(dets, decs, cfg, tp);
+        const std::vector<WmTarget> targets =
+            wmCompute(dets, decs, cfg, tp, pp, cp, sp);
         checkTargets(targets, c["expect"]["targets"]);
         const std::string digestInput = wmDigestInput(targets);
         CHECK_EQ(digestInput, c["expect"].value("digest_input", ""));
@@ -441,8 +481,11 @@ int main (int argc, char** argv)
         // order independence: shuffled inputs, identical table + digest
         for (unsigned seed = 1; seed <= 8 && g_failures == before; ++seed)
         {
+            const std::vector<WmServesMark> shuffledServes =
+                sp ? shuffled(serves, seed * 13 + 5) : serves;
             const auto t2 = wmCompute(shuffled(dets, seed * 31 + 7),
-                                      shuffled(decs, seed * 17 + 3), cfg, tp);
+                                      shuffled(decs, seed * 17 + 3), cfg, tp,
+                                      pp, cp, sp ? &shuffledServes : nullptr);
             checkTargets(t2, c["expect"]["targets"]);
             CHECK_EQ(wmDigestInput(t2), digestInput);
         }

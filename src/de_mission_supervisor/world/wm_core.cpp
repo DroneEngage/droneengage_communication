@@ -25,6 +25,7 @@ const char* de::mission_supervisor::world::wmStateName (WmState st)
     {
         case WmState::Confirmed: return "confirmed";
         case WmState::Dismissed: return "dismissed";
+        case WmState::Served:    return "served";
         default:                 return "candidate";
     }
 }
@@ -34,8 +35,57 @@ bool de::mission_supervisor::world::wmStateParse (const std::string& s,
 {
     if (s == "confirmed") { out = WmState::Confirmed; return true; }
     if (s == "dismissed") { out = WmState::Dismissed; return true; }
+    if (s == "served")    { out = WmState::Served;    return true; }
     if (s == "candidate") { out = WmState::Candidate; return true; }
     return false;
+}
+
+
+const char* de::mission_supervisor::world::wmPolicyKindName (WmPolicyKind k)
+{
+    switch (k)
+    {
+        case WmPolicyKind::Auto:            return "auto";
+        case WmPolicyKind::KSourcesWithin:  return "k_sources_within";
+        case WmPolicyKind::AutoWithVeto:    return "auto_with_veto";
+        default:                            return "operator_confirm";
+    }
+}
+
+
+WmPolicy de::mission_supervisor::world::wmPolicyFromConfirm (
+        const Json_de& entry)
+{
+    WmPolicy pol;
+    if (!entry.is_object()) return pol;
+    if (entry.contains("auto_with_veto") && entry["auto_with_veto"].is_number() &&
+        entry["auto_with_veto"].get<double>() > 0)
+    {
+        pol.kind = WmPolicyKind::AutoWithVeto;
+        pol.s = entry["auto_with_veto"].get<double>();
+        return pol;
+    }
+    const std::string name = entry.value("policy", "");
+    if (name == "auto")
+    {
+        pol.kind = WmPolicyKind::Auto;
+        if (entry.contains("min_conf") && entry["min_conf"].is_number())
+            pol.min_conf = std::min(1.0, std::max(0.0,
+                                    entry["min_conf"].get<double>()));
+        return pol;
+    }
+    if (name == "k_sources_within")
+    {
+        pol.kind = WmPolicyKind::KSourcesWithin;
+        if (entry.contains("k") && entry["k"].is_number() &&
+            entry["k"].get<double>() > 0)
+            pol.k = (int64_t) std::floor(entry["k"].get<double>());
+        if (entry.contains("d_m") && entry["d_m"].is_number() &&
+            entry["d_m"].get<double>() > 0)
+            pol.d_m = entry["d_m"].get<double>();
+        return pol;
+    }
+    return pol;
 }
 
 
@@ -259,7 +309,10 @@ std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
         const std::vector<WmDetection>& detections,
         const std::vector<WmDecision>& decisions,
         const WmConfig& cfg,
-        const std::map<std::string, WmDetection>* tombstones)
+        const std::map<std::string, WmDetection>* tombstones,
+        const std::map<std::string, WmPolicy>* policies,
+        const WmClock* clock,
+        const std::vector<WmServesMark>* serves)
 {
     // 1. per-class connected components of the merge graph
     std::map<std::string, std::vector<WmDetection>> byClass;
@@ -341,6 +394,96 @@ std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
         if (ci >= 0) decisionOf[(size_t) ci] = dec;      // sorted -> last wins
     }
 
+    // serves marks anchor exactly like decisions (member id first, then
+    // the tombstone's nearest reachable cluster); the latest by
+    // (t, src, seq, id) is the cluster's serves stamp
+    std::vector<WmServesMark> sortedServes = serves ? *serves
+                                                  : std::vector<WmServesMark>{};
+    std::stable_sort(sortedServes.begin(), sortedServes.end(),
+        [] (const WmServesMark& a, const WmServesMark& b)
+        {
+            if (a.fleet_ms != b.fleet_ms) return a.fleet_ms < b.fleet_ms;
+            if (a.source_party != b.source_party)
+                return a.source_party < b.source_party;
+            if (a.fact_sequence != b.fact_sequence)
+                return a.fact_sequence < b.fact_sequence;
+            return a.id < b.id;
+        });
+    std::map<size_t, WmServesMark> servesOf;
+    for (const auto& mark : sortedServes)
+    {
+        long ci = -1;
+        const auto it = clusterOf.find(mark.target_ref);
+        if (it != clusterOf.end()) ci = (long) it->second;
+        else if (tombstones)
+        {
+            const auto tb = tombstones->find(mark.target_ref);
+            if (tb != tombstones->end()) ci = anchorTombstone(tb->second);
+        }
+        if (ci >= 0) servesOf[(size_t) ci] = mark;     // sorted -> last wins
+    }
+
+    // the class policy's automatic verdict - only consulted when no
+    // decision and no serves mark touched the cluster
+    const auto policyState = [&] (const WmCluster& c, WmState& st,
+                                  std::string& veto_clock)
+    {
+        const WmPolicy* pol = nullptr;
+        if (policies)
+        {
+            const auto it = policies->find(c.target_class);
+            if (it != policies->end()) pol = &it->second;
+        }
+        veto_clock.clear();
+        if (pol == nullptr || pol->kind == WmPolicyKind::OperatorConfirm)
+        {
+            st = WmState::Candidate;
+            return;
+        }
+        if (pol->kind == WmPolicyKind::Auto)
+        {
+            st = c.confidence >= pol->min_conf ? WmState::Confirmed
+                                               : WmState::Candidate;
+            return;
+        }
+        if (pol->kind == WmPolicyKind::KSourcesWithin)
+        {
+            // >=k distinct src parties each with a member within d_m of
+            // the FUSED position - statics count, their src is a party id
+            std::set<std::string> seen;
+            for (const auto& m : c.members)
+            {
+                if (seen.count(m.source_party)) continue;
+                if (wmDistM(m.lat, m.lng, c.lat, c.lng) <= pol->d_m)
+                    seen.insert(m.source_party);
+            }
+            st = (int64_t) seen.size() >= pol->k ? WmState::Confirmed
+                                                 : WmState::Candidate;
+            return;
+        }
+        // auto_with_veto: confirm once the veto window has passed since
+        // the first detection. The FLEET form needs tq>=1 AND a real
+        // fleet stamp on the id detection; anything else falls back to
+        // the receiver-local origin instant (CLOCK.md).
+        const double window_ms = pol->s * 1000.0;
+        const WmDetection& idDet = c.members.front();
+        if (clock != nullptr && clock->tq >= 1 && idDet.fleet_ms > 0)
+        {
+            st = clock->now_fleet >= idDet.fleet_ms + window_ms
+                   ? WmState::Confirmed : WmState::Candidate;
+            veto_clock = "fleet";
+            return;
+        }
+        if (clock != nullptr && idDet.origin_ms > 0)
+        {
+            st = clock->now_mono >= (double) idDet.origin_ms + window_ms
+                   ? WmState::Confirmed : WmState::Candidate;
+            veto_clock = "local";
+            return;
+        }
+        st = WmState::Candidate;
+    };
+
     // 3. the table, sorted by tid
     std::vector<WmTarget> out;
     out.reserve(clusters.size());
@@ -353,7 +496,34 @@ std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
         t.lat = c.lat; t.lng = c.lng;
         t.uncertainty_m = c.uncertainty_m; t.confidence = c.confidence;
         const auto decIt = decisionOf.find(ci);
-        if (decIt != decisionOf.end()) t.state = decIt->second.state;
+        const auto serveIt = servesOf.find(ci);
+        if (serveIt != servesOf.end() &&
+            !(decIt != decisionOf.end() &&
+              decIt->second.state == WmState::Dismissed &&
+              decIt->second.fleet_ms > serveIt->second.fleet_ms))
+        {
+            // the payload already left the rail - 'served' overrides
+            // 'confirmed'/'candidate' at any t; only a LATER dismiss wins
+            t.state = WmState::Served;
+            t.state_by = "serves";
+        }
+        else if (decIt != decisionOf.end())
+        {
+            t.state = decIt->second.state;
+            t.state_by = "operator";
+        }
+        else
+        {
+            const WmPolicy* pol = nullptr;
+            if (policies)
+            {
+                const auto pit = policies->find(c.target_class);
+                if (pit != policies->end()) pol = &pit->second;
+            }
+            policyState(c, t.state, t.veto_clock);
+            t.state_by = pol != nullptr ? wmPolicyKindName(pol->kind)
+                                        : "operator_confirm";
+        }
         t.member_detection_ids.reserve(c.members.size());
         std::set<std::string> srcs;
         for (const auto& m : c.members)

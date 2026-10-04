@@ -280,6 +280,9 @@ class CSupervisor
         /// (WM_CAP/WM_NEW/WM_UPDATE/WM_STATE) and queue sys.target_*
         void wmRecomputeLocked (const int64_t now,
                                 std::vector<SvCommand>& cmds);
+        /// P4B-08: the class policies from pkg.confirm + the veto clock
+        /// (fleet form when tq>=1, local otherwise)
+        void wmConfigurePoliciesLocked ();
         /// WM_DIVERGE bookkeeping: a peer roster "wm" differing for
         /// more than 10 s journals once per episode
         void wmDivergenceLocked (const int64_t now);
@@ -471,6 +474,9 @@ class CSupervisor
         // the sets persisted as an append log (not in every run write)
         bool                     m_world_model_dirty = false;
         std::set<std::string>    m_world_model_update_held;   // rate-limited tids
+        // P4B-08: tid -> the last journaled veto clock form
+        // ("VETO_CLOCK <tid> fleet|local", once per form per target)
+        std::map<std::string, std::string> m_world_model_veto_clock_reported;
         std::string              m_world_model_digest;
         uint64_t                 m_world_model_digest_generation = 0;
         std::vector<std::string> m_world_model_log_pending;

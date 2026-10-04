@@ -39,12 +39,17 @@ public:
 
     void configure (const WmConfig& cfg) { m_config = cfg; }
     const WmConfig& config () const { return m_config; }
+    /// P4B-08: the per-class confirmation policies (pkg.confirm)
+    void configurePolicies (const std::map<std::string, WmPolicy>& policies)
+    { m_policies = policies; }
 
     /// store a detection (dedupe key: envelope id); false = duplicate
     /// or a capped-away id (its tombstone rejects a late resend)
     bool noteDetection (const WmDetection& d);
     /// store a decision (dedupe key: tid_ref|st|t|by|q); false = duplicate
     bool noteDecision (const WmDecision& d);
+    /// store a serves mark (dedupe key: envelope id); false = duplicate
+    bool noteServes (const WmServesMark& mark);
     /// replay a cap drop (log restore): the detection becomes a tombstone
     void noteTombstone (const std::string& id);
     /// replay a full tombstone record (a compacted log)
@@ -54,8 +59,13 @@ public:
     /// detection cap first - oldest (t, id) out, kept as tombstones
     /// (dropped ids land in *dropped_ids so the caller can journal
     /// WM_CAP). The diff is against the previous table, which is then
-    /// replaced.
-    WmDiff recompute (std::vector<std::string>* dropped_ids = nullptr);
+    /// replaced. `clock` feeds the auto_with_veto rule (P4B-08).
+    WmDiff recompute (const WmClock* clock = nullptr,
+                      std::vector<std::string>* dropped_ids = nullptr);
+
+    /// P4B-08: a candidate still inside an auto_with_veto window -
+    /// the supervisor re-evaluates it on every tick (time alone moves it)
+    bool vetoPending () const;
 
     const std::vector<WmTarget>& targets () const { return m_targets; }
     /// P4F-03: the held detections (incl. tombstones) - the replay
@@ -84,6 +94,8 @@ public:
     static bool    detectionFromJson (const Json_de& j, WmDetection& d);
     static Json_de decisionJson (const WmDecision& d);
     static bool    decisionFromJson (const Json_de& j, WmDecision& d);
+    static Json_de servesJson (const WmServesMark& mark);
+    static bool    servesFromJson (const Json_de& j, WmServesMark& mark);
     /// the snapshot as log records: d/x/o lines (compaction)
     std::vector<Json_de> logRecords () const;
 
@@ -108,6 +120,10 @@ private:
     uint64_t                           m_generation = 0;
     std::vector<WmDecision>          m_decisions;
     std::set<std::string>            m_decision_keys;   // tuple dedupe
+    // P4B-08: serves marks (dedupe by envelope id) + the class policies
+    std::vector<WmServesMark>        m_serves;
+    std::set<std::string>            m_serves_keys;
+    std::map<std::string, WmPolicy>  m_policies;
     std::vector<WmTarget>            m_targets;
     std::map<std::string, int64_t>   m_update_emit_ms;  // tid -> last emit
 

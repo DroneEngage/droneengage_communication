@@ -17,6 +17,45 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
     // deliver here again after START
     if (e.run.empty() || e.run != m_core.runId()) return;
 
+    // P4B-08: a "serves" event (declaration carries "serves": "<cls>")
+    // is a world-model mark, not a detection - its payload tid names
+    // the target it served. The op-wide map rides fleet.event_serves
+    // like event_targets; pkg.events is the fallback.
+    std::string serves_cls;
+    if (pkg.fleet.is_object() && pkg.fleet.contains("event_serves") &&
+        pkg.fleet["event_serves"].is_object())
+    {
+        const auto es = pkg.fleet["event_serves"].find(e.n);
+        if (es != pkg.fleet["event_serves"].end() && es->is_string())
+            serves_cls = es->get<std::string>();
+    }
+    if (serves_cls.empty())
+    {
+        const auto decl_it = pkg.events.find(e.n);
+        if (decl_it != pkg.events.end() && decl_it->is_object() &&
+            decl_it->contains("serves") && (*decl_it)["serves"].is_string())
+            serves_cls = (*decl_it)["serves"].get<std::string>();
+    }
+    if (!serves_cls.empty())
+    {
+        const std::string tid =
+            (e.p.is_object() && e.p.contains("tid") &&
+             e.p["tid"].is_string()) ? e.p["tid"].get<std::string>() : "";
+        if (tid.empty()) return;             // no anchor - nothing to mark
+        world::WmServesMark mark;
+        mark.id = e.id;
+        mark.target_ref = tid;
+        mark.fleet_ms = (double) e.t;
+        mark.source_party = e.src;
+        mark.fact_sequence = e.fq;
+        if (!m_world_model.noteServes(mark)) return;   // dedupe by envelope id
+        Json_de rec = world::CWorldModel::servesJson(mark);
+        rec["k"] = "sv";
+        wmLogLocked(rec);
+        m_world_model_dirty = true;
+        return;
+    }
+
     // the class map rides fleet.event_targets (op-wide - a vehicle must
     // classify a peer's detection even when its own role never uses that
     // event name); pkg.events (role-scoped) is the fallback
@@ -52,8 +91,11 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
         return;
     d.fact_sequence = e.fq;                 // P4F-03: replay metadata
     d.event_name    = e.n;
+    // P4B-08: receiver-local origin instant - the auto_with_veto local
+    // form measures its window from rx_mono - age (CLOCK.md)
+    d.origin_ms = now - e.age;
     if (!m_world_model.noteDetection(d)) return;         // dedupe by envelope id
-    (void) now; (void) cmds;
+    (void) cmds;
     // W8: one append-log line (not a full run-file rewrite), and the
     // recompute is batched to the next tick (a catch-up burst of
     // detections costs one recompute, not hundreds)
@@ -64,11 +106,34 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
 }
 
 
+void CSupervisor::wmConfigurePoliciesLocked ()
+{
+    // the per-class confirmation policies ride pkg.confirm verbatim;
+    // anything unreadable parses to operator_confirm (fail safe)
+    std::map<std::string, world::WmPolicy> policies;
+    if (m_core.hasPackage())
+    {
+        const Json_de& confirm = m_core.package().confirm;
+        if (confirm.is_object())
+            for (auto it = confirm.begin(); it != confirm.end(); ++it)
+                policies[it.key()] = world::wmPolicyFromConfirm(it.value());
+    }
+    m_world_model.configurePolicies(policies);
+}
+
+
 void CSupervisor::wmRecomputeLocked (const int64_t now,
                                      std::vector<SvCommand>& cmds)
 {
+    wmConfigurePoliciesLocked();
+    // the instants auto_with_veto evaluates against: the fleet form
+    // when the clock is synced-or-holdover, the local form otherwise
+    world::WmClock clock;
+    clock.tq = m_clock.clockQuality(now);
+    clock.now_fleet = clock.tq >= 1 ? (double) m_clock.nowFleet(now) : 0;
+    clock.now_mono = (double) now;
     std::vector<std::string> dropped;
-    const world::WmDiff diff = m_world_model.recompute(&dropped);
+    const world::WmDiff diff = m_world_model.recompute(&clock, &dropped);
     for (const std::string& id : dropped)
     {
         journalAppend("WM_CAP " + id + " dropped");
@@ -131,12 +196,40 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
     for (const world::WmDiff::StateChange& sc : diff.stateChanged)
     {
         journalAppend(std::string("WM_STATE ") + sc.target.target_id + " " +
-                      world::wmStateName(sc.to) + " by operator");
+                      world::wmStateName(sc.to) + " by " +
+                      sc.target.state_by);
         Json_de p = tpayload(sc.target);
         p["from"] = world::wmStateName(sc.from);
         std::vector<SvCommand> tc =
             onLocalEvent("sys.target_state", p, now);
         cmds.insert(cmds.end(), tc.begin(), tc.end());
+    }
+
+    // P4B-08: the veto clock form a pending/confirmed auto_with_veto
+    // target ran on - journaled once per (tid, form), so a peer falling
+    // back to local time does not spam the log every tick
+    for (const world::WmTarget& t : m_world_model.targets())
+    {
+        if (t.veto_clock.empty()) continue;
+        const auto it = m_world_model_veto_clock_reported.find(t.target_id);
+        if (it == m_world_model_veto_clock_reported.end() ||
+            it->second != t.veto_clock)
+        {
+            journalAppend("VETO_CLOCK " + t.target_id + " " + t.veto_clock);
+            m_world_model_veto_clock_reported[t.target_id] = t.veto_clock;
+        }
+    }
+    for (auto it = m_world_model_veto_clock_reported.begin();
+         it != m_world_model_veto_clock_reported.end(); )
+    {
+        // forget tids that left the table or the veto path - a later
+        // veto window journals its form again
+        const world::WmTarget* t = nullptr;
+        for (const world::WmTarget& x : m_world_model.targets())
+            if (x.target_id == it->first) { t = &x; break; }
+        if (t == nullptr || t->veto_clock.empty())
+            it = m_world_model_veto_clock_reported.erase(it);
+        else ++it;
     }
 }
 
@@ -168,7 +261,10 @@ void CSupervisor::onWorldDecision (const Json_de& ms, const std::string& sd)
             const std::string tid = op.value("tid", "");
             const std::string sts = op.value("st", "");
             world::WmState st;
-            if (tid.empty() || !world::wmStateParse(sts, st)) continue;
+            // 'served' is never an operator decision - it comes only
+            // from a serves-declared event (the GCS drops it too)
+            if (tid.empty() || !world::wmStateParse(sts, st) ||
+                st == world::WmState::Served) continue;
             world::WmDecision d;
             d.target_ref = tid;
             d.state    = st;
@@ -329,6 +425,7 @@ void CSupervisor::wmResetLocked ()
     m_world_model.reset();
     m_world_model_dirty = false;
     m_world_model_update_held.clear();
+    m_world_model_veto_clock_reported.clear();
     m_world_model_log_pending.clear();
     m_world_model_log_reset = true;          // next flush starts a fresh log
     m_world_model_log_lines = 0;
@@ -446,6 +543,7 @@ void CSupervisor::wmReplayLogLocked (const std::string& run)
         const std::string k = r.value("k", "");
         world::WmDetection d;
         world::WmDecision o;
+        world::WmServesMark mark;
         if (k == "d" && world::CWorldModel::detectionFromJson(r, d))
             m_world_model.noteDetection(d);
         else if (k == "t" && world::CWorldModel::detectionFromJson(r, d))
@@ -454,8 +552,15 @@ void CSupervisor::wmReplayLogLocked (const std::string& run)
             m_world_model.noteTombstone(r.value("id", ""));
         else if (k == "o" && world::CWorldModel::decisionFromJson(r, o))
             m_world_model.noteDecision(o);
+        else if (k == "sv" && world::CWorldModel::servesFromJson(r, mark))
+            m_world_model.noteServes(mark);
     }
     m_world_model.recompute();               // the restored table: no events
+    // P4B-08: the restore recompute ran without a clock - force one
+    // clocked recompute on the first tick so a restored auto_with_veto
+    // window picks its fleet/local form (and vetoPending() keeps it
+    // ticking until the flip)
+    m_world_model_dirty = true;
     m_world_model_log_reset = false;
     m_world_model_log_lines = lines;
 }

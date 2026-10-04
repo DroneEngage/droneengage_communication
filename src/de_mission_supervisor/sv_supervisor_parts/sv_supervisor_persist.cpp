@@ -140,6 +140,11 @@ void CSupervisor::bootResync (const Json_de& saved)
         m_resync.stage = 1;
         m_resync.deadline_ms = nowMs() + SV_RESYNC_HELLO_MS;
         m_resync.saved = saved;
+        // P4B-04: a saved paged marker for a DYNAMIC segment must find
+        // its mission - re-inject the persisted segments now (idempotent;
+        // onRestoreRun does it again inside the try block)
+        if (saved.contains("dyn"))
+            m_core.restoreDynamicSegments(saved);
         // a saved paged marker means the FC check verifies only that
         // mission's segment, not the whole package
         const Json_de pg = saved.value("paged", Json_de());
@@ -151,6 +156,18 @@ void CSupervisor::bootResync (const Json_de& saved)
             {
                 m_resync.paged = true;
                 m_resync.segment = svSegmentFor(it->second);
+                // a saved dynamic marker pins the instance - a different
+                // hash means the file and the package disagree (the
+                // item check catches a content drift; this catches the
+                // bookkeeping one)
+                if (pg.value("dyn", false) &&
+                    m_resync.segment.hash != pg.value("hash", ""))
+                {
+                    journalAppend("resync: dynamic segment " + mis +
+                                  " hash drift - pausing");
+                    m_resync.paged = false;
+                    m_resync.segment = SvLoadedSegment();
+                }
             }
         }
     }

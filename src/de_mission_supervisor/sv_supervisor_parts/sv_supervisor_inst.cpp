@@ -1,0 +1,65 @@
+/**
+ * @file sv_supervisor_inst.cpp
+ * @brief CSupervisor - P4B-04 instantiation context provider (X3).
+ *
+ * CSvInstCtx answers the two ctx roots the core cannot own: ctx.target
+ * (the world-model entry the triggering envelope names) and ctx.self
+ * (the vehicle snapshot). Both lanes call it under m_lock.
+ */
+
+#include "sv_supervisor_internal.hpp"
+
+using de::mission_supervisor::CSvInstCtx;
+
+
+Json_de CSvInstCtx::svInstTargetJson (const std::string& tid) const
+{
+    if (owner == nullptr || tid.empty()) return Json_de(nullptr);
+    for (const world::WmTarget& t : owner->m_world_model.targets())
+    {
+        if (t.target_id != tid) continue;
+        // the ctx.target shape the conformance vectors pin
+        return Json_de{{"tid", t.target_id}, {"cls", t.target_class},
+                       {"pos", {t.lat, t.lng}},
+                       {"unc_m", t.uncertainty_m},
+                       {"conf", t.confidence},
+                       {"st", world::wmStateName(t.state)},
+                       {"members", t.member_detection_ids},
+                       {"srcs", t.member_sources}};
+    }
+    return Json_de(nullptr);
+}
+
+
+Json_de CSvInstCtx::svInstSelfJson () const
+{
+    if (owner == nullptr) return Json_de(nullptr);
+
+    // pos [lat,lng,alt_rel_m] - the same numbers the roster reports;
+    // null when the FC never gave a fix (de_inst encodes 'here' as
+    // lat/lng 0 then, the "current position" encoding)
+    Json_de pos = Json_de(nullptr);
+    const ANDRUAV_UNIT_LOCATION& loc =
+        de::CAndruavUnitMe::getInstance().getUnitLocationInfo();
+    if (loc.is_valid)
+        pos = {loc.latitude / 1e7, loc.longitude / 1e7,
+               loc.altitude_relative == INT32_MIN ? 0.0
+                    : std::round(loc.altitude_relative * 0.01) / 10.0};
+
+    Json_de self;
+    self["pos"] = pos;
+    // -1 = no 9121 heard yet (SITUATION_UPDATE absent) -> null, so
+    // `self.bat < 20` can't trip on the sentinel
+    self["bat"] = owner->m_health_battery_pct >= 0
+                ? Json_de(owner->m_health_battery_pct) : Json_de(nullptr);
+    self["role"] = owner->m_core.hasPackage()
+                 ? owner->m_core.package().role : "";
+    self["party"] = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+    // alt_layer: the package's role layer index (P4B-07 binds it; -1
+    // = none). Null, not -1: expressions compare it against numbers.
+    self["alt_layer"] = (owner->m_core.hasPackage() &&
+                         owner->m_core.package().role_layer >= 0)
+                      ? Json_de(owner->m_core.package().role_layer)
+                      : Json_de(nullptr);
+    return self;
+}

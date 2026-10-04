@@ -72,8 +72,27 @@ class CSvGatePeers final : public ISvGatePeers
 };
 
 
+class CSupervisor;
+
+/**
+ * @brief P4B-04: the instantiation-ctx provider the nav core and the
+ *  sensor lane share (X3) - answers the world-model target entry and
+ *  the vehicle snapshot out of the supervisor's locked state. Read only
+ *  under m_lock.
+ */
+class CSvInstCtx final : public ISvInstCtx
+{
+    public:
+        const CSupervisor* owner = nullptr;
+        Json_de svInstTargetJson (const std::string& tid) const override;
+        Json_de svInstSelfJson () const override;
+};
+
+
 class CSupervisor
 {
+        // P4B-04: the ctx provider reads the locked supervisor state
+        friend class CSvInstCtx;
     public:
         static CSupervisor& getInstance()
         {
@@ -432,6 +451,9 @@ class CSupervisor
         // P4A-10: the peers view the cond evaluators use (deploy binding
         // + roster + self); bound in init
         CSvGatePeers     m_gate_peers;
+        // P4B-04/X3: the ctx provider both lanes share (world model +
+        // vehicle snapshot); bound in init
+        CSvInstCtx       m_inst_ctx;
         // P4A-08: the world model - detections + operator decisions of
         // the live run; its digest rides the roster "wm" field
         world::CWorldModel m_world_model;

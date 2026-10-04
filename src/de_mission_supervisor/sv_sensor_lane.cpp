@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "sv_sensor_lane.hpp"
+#include "inst/de_inst.hpp"
 
 using namespace de::mission_supervisor;
 
@@ -164,6 +165,47 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
             if (!m.is_sensor || m.trigger.type != SvTriggerType::EVENT ||
                 m.trigger.event != name)
                 continue;
+            // P4B-04/X3: the same when/once_per gate the nav lane
+            // applies - the same ctx, the same shared key set, the same
+            // journal codes (EXPR_ERR / ONCE_SKIP)
+            if (!m.trigger.when.empty() || m.trigger.once_per != SvOncePer::NONE)
+            {
+                static const std::set<std::string> NO_KEYS;
+                const Json_de ctx = instCtxFor(name, payload, src, meta);
+                const inst::SvTrigGateResult g =
+                    inst::svTriggerGate(m.trigger, m.id, ctx,
+                        m_once_keys != nullptr ? *m_once_keys : NO_KEYS);
+                if (g.gate == inst::SvTrigGate::WHEN_ERROR)
+                {
+                    cmds.push_back(SvCommand::journal(g.error));
+                    continue;
+                }
+                if (g.gate == inst::SvTrigGate::ONCE_USED)
+                {
+                    cmds.push_back(SvCommand::journal("ONCE_SKIP " + m.id +
+                                                      " key=" + g.once_key));
+                    continue;
+                }
+                if (g.gate != inst::SvTrigGate::PASS) continue;
+                // a successful activation consumes the key - a refused
+                // one (slots busy / claim conflict / already running)
+                // leaves it free for a later event
+                const auto inSlot = [this, &m] ()
+                {
+                    for (const SvSensorSlot& s : m_slots)
+                        if (s.mission != nullptr && s.mission->id == m.id)
+                            return true;
+                    return false;
+                };
+                const bool was_running = inSlot();
+                std::vector<SvCommand> ac = onActivate(m, name, payload,
+                                                       now_ms, meta);
+                cmds.insert(cmds.end(), ac.begin(), ac.end());
+                if (!g.once_key.empty() && m_once_keys != nullptr &&
+                    !was_running && inSlot())
+                    m_once_keys->insert(g.once_key);
+                continue;
+            }
             std::vector<SvCommand> ac = onActivate(m, name, payload, now_ms,
                                                    meta);
             cmds.insert(cmds.end(), ac.begin(), ac.end());
@@ -779,6 +821,35 @@ bool CSensorLane::evalCondGate (const int slot_index,
             " released by " + (r.arrive ? "arrive_at"
                               : (r.time_gate ? "time_at" : "cond"))));
     return true;
+}
+
+
+Json_de CSensorLane::instCtxFor (const std::string& name,
+                                 const Json_de& payload,
+                                 const std::string& src,
+                                 const SvEventMeta& meta) const
+{
+    // P4B-04/X3: identical shape to CSupervisorCore::instCtx - the
+    // envelope rebuilt from the delivery meta, the world-model target
+    // the envelope names, the vehicle snapshot, the package op metadata
+    const Json_de event = {
+        {"id", meta.id}, {"n", name},
+        {"p", payload.is_object() ? payload : Json_de::object()},
+        {"src", !meta.source_party.empty() ? meta.source_party : src},
+        {"t", meta.fleet_time_ms}, {"tgt", meta.target_id}};
+    Json_de target = Json_de(nullptr);
+    const std::string tid = inst::svInstEventTid(event);
+    if (!tid.empty() && m_inst_ctx != nullptr)
+        target = m_inst_ctx->svInstTargetJson(tid);
+    const Json_de self = (m_inst_ctx != nullptr)
+                       ? m_inst_ctx->svInstSelfJson() : Json_de(nullptr);
+    Json_de op = Json_de(nullptr);
+    if (m_package != nullptr)
+        op = {{"area",   m_package->area.is_null()   ? Json_de(nullptr)
+                                                     : m_package->area},
+              {"params", m_package->params.is_null() ? Json_de(nullptr)
+                                                     : m_package->params}};
+    return {{"event", event}, {"target", target}, {"self", self}, {"op", op}};
 }
 
 

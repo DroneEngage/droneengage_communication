@@ -84,10 +84,24 @@ inline const char* svMissionStateName (const SvMissionState s)
 }
 
 
+/// P4B-01: the once_per dedup scope on an event trigger ("target" |
+/// "event" | "run" in the package)
+enum class SvOncePer
+{
+    NONE,
+    TARGET,     // key "<mission>|target|<tid>"
+    EVENT,      // key "<mission>|event|<envelope id>"
+    RUN         // key "<mission>|run"
+};
+
 struct SvTrigger
 {
     SvTriggerType type = SvTriggerType::MANUAL;
     std::string event;      // EVENT only
+    // P4B-01: optional "${…}" gate (EVENT triggers) evaluated against the
+    // instantiation ctx - false or an expression error skips the candidate
+    std::string when;
+    SvOncePer   once_per = SvOncePer::NONE;
 };
 
 // one ArduPilot mission item; its seq on the FC is (index + 1)
@@ -213,7 +227,73 @@ struct SvMission
     std::vector<SvExitAction> on_exit;      // best-effort exit actions (S7)
     double      repeat_min_s = 5;           // S10: min seconds between pass starts
 
+    // P4B-04: a runtime-injected template instance (its items/rows were
+    // appended to the package by the instantiator, not the compiler).
+    // `id` is then the instance key ("<template>|<envelope id|0>") and
+    // the mission sits in the map under it, so a template can have
+    // several live instances; dynamic_* identify it for the loaded-
+    // segment check and the run file
+    bool        is_dynamic = false;
+    std::string dynamic_instance_key;
+    std::string dynamic_hash;
+
     inline bool hasSegment() const { return seg_start >= 1; }
+};
+
+
+// ------------------------------------------------------------------ P4B-01/04
+// mission templates (de.package/2.3) and the dynamic segments they
+// instantiate at trigger time
+
+/// one each_point action on a template: anchored to every generated
+/// wp/loiter item as an 'action' at_seq row (P4B-04)
+struct SvTemplateAction
+{
+    std::string on;         // "start" | "reached" (as declared)
+    std::string action;     // wire "do": "<ns>.<act>"
+    Json_de     with;       // verbatim; "${…}" values evaluate at instantiation
+    Json_de     approval;   // verbatim (P4B-09 action-level gating)
+};
+
+/// a compiled template (package.templates.<id>): static metadata only -
+/// the generated body does not exist until the supervisor instantiates it
+struct SvTemplate
+{
+    std::string id;
+    SvTrigger   trigger;            // event trigger (+when/once_per)
+    int         priority = 0;
+    std::vector<std::string> precheck;   // "${…}" expressions, all must be true
+    Json_de     approval;           // "auto" | "operator" | {auto_with_veto}
+    Json_de     allocate;           // verbatim (P4B-05 - unused here)
+    bool        transit = true;
+    std::string gen_type;           // gen.type (a P4B-03 generator name)
+    Json_de     gen_params;         // gen.params verbatim; "${…}" evaluated per key
+    std::vector<SvTemplateAction> each_actions;
+    // the compiled position-independent end block: items appended behind
+    // the generated ones, rows shifted by the generated count
+    std::vector<SvFcItem> post_items;
+    std::vector<SvRow>    post_rows;
+    std::string end_state = "hold";
+    int         backstop_timeout = 300;
+    std::string backstop_then = "rtl";
+};
+
+/// one instantiated template: the FC items + manifest rows the package
+/// gains when it is injected (P4B-04). `items` includes post_items;
+/// `rows` carry package-relative seqs only AFTER injection - as created
+/// they are segment-relative (1..n, at_seq anchored the same way).
+struct SvDynamicSegment
+{
+    std::string mission;            // template id
+    std::string instance_key;       // "<mission>|<envelope id|0>"
+    int         seg_start = -1;     // package seq of item 1 once injected
+    std::vector<SvFcItem> items;
+    std::vector<SvRow>    rows;
+    std::string hash;               // "sha256:<hex>" over canonical items JSON
+    // the triggering envelope kept for the activation (ctx.event, P4B-04
+    // review X2): persisted so preemption/restore keep it
+    Json_de     trigger_event;
+    Json_de     warnings;           // generator warnings (journal only)
 };
 
 // one entry on the preemption stack (P2-07)
@@ -231,6 +311,9 @@ struct SvFrame
     int last_reached_seq = -1;      // reached-dedup is activation scoped
     std::string ended_kind;         // manifest kind of the seq at preemption
                                     // when resume_seq < 1
+    // P4B-04: the triggering envelope ({id,n,p,src,t,tgt}) the activation
+    // keeps - ctx.event survives preemption and restore
+    Json_de     trigger_event;
 };
 
 // max preemption depth; exceeding it is a FAULT
@@ -288,6 +371,9 @@ struct SvEventSeen
     int64_t     fleet_time_ms = 0;  // event fleet ms
     std::string target_id;
     Json_de     payload;
+    // P4B-04: the 1090 envelope id ("" on legacy/local paths) - ctx.event
+    // carries it for once_per:event keys and the instance_key
+    std::string envelope_id;
 };
 
 
@@ -341,6 +427,19 @@ struct SvPackage
     // ({n,a,o,r,t,c,"0".."c-1"}), installed verbatim through the DE
     // fence path at load/PREPARE
     Json_de fences;
+
+    // P4B-01: de.package/2.3 template missions + the op-level metadata
+    // the instantiator/allocator reads at runtime. `templates` keys are
+    // template ids; `area`/`params`/`alt_layers`/`confirm` stay verbatim
+    // JSON (they feed the expression ctx op.{area,params}).
+    std::map<std::string, SvTemplate> templates;
+    Json_de     area;               // [[lat,lng],...] or null
+    Json_de     alt_layers;         // {base,step,count} or null
+    Json_de     confirm;            // ConfirmPolicy verbatim or null
+    Json_de     params;             // op params verbatim or null
+    std::string role_start;         // "air" | "ground" ("" = not a 2.3 pkg)
+    bool        auto_launch = false;
+    int         role_layer = -1;    // P4B-07 altitude-layer index (-1 none)
 
     SvPackage() = default;
     // the indexes hold pointers into missions/rows - a copy must rebuild
@@ -424,6 +523,11 @@ struct SvPackage
                 if (s.kind == SvSensorStepKind::EMIT && s.event == name)
                     return true;
         }
+        // P4B-04: a template's trigger event is declared like any mission's
+        for (const auto& kv : templates)
+            if (kv.second.trigger.type == SvTriggerType::EVENT &&
+                kv.second.trigger.event == name)
+                return true;
         return false;
     }
 

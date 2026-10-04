@@ -30,6 +30,7 @@
 #include "sv_commands.hpp"
 #include "sv_evidence.hpp"
 #include "sv_cond.hpp"
+#include "inst/de_inst.hpp"
 
 namespace de
 {
@@ -77,6 +78,11 @@ struct SvLoadedSegment
     int         start = 0;  // pkg seq of loaded FC seq 1
     int         end = 0;    // pkg seq of the last loaded FC item
     int         count = 0;  // end - start + 1
+    // P4B-04: a dynamic segment's identity is its instantiation hash -
+    // the resync proves the FC still runs this exact instance
+    bool        dynamic = false;
+    std::string instance_key;
+    std::string hash;
 };
 
 /// FC seq -> package seq through `loaded`; -1 when the FC seq is outside
@@ -101,6 +107,12 @@ struct SvNavPlan
 
 SvNavPlan svNavPlanForSeq (const SvPackage& pkg, bool paged,
                            const SvLoadedSegment& loaded, int pkg_seq);
+
+/// P4B-04: the plan for a dynamic mission - never on the FC layout, so
+/// it rides upload_start unless that exact instance (same hash) is
+/// already loaded. fc_seq is the segment-relative seq.
+SvNavPlan svNavPlanForSeqDynamic (const SvMission& mission,
+                                  const SvLoadedSegment& loaded, int pkg_seq);
 
 /// the mission whose segment gets loaded first in paged mode: the
 /// op.start mission, else the lowest-seg_start mission with a segment.
@@ -137,6 +149,36 @@ bool svModeIsFailsafe (const std::string& name);
 /// (default "continue" for a missing key; unknown values also degrade to
 /// "continue" - TASK-01 rule 9 validates them at authoring time)
 std::string svHandlerPolicy (const SvPackage& pkg, const std::string& name);
+
+
+// ------------------------------------------------------------------ P4B-04
+
+/// P4B-04: supplies the instantiation-ctx inputs the core cannot own -
+/// the world-model target table and the vehicle snapshot. The IO layer
+/// owns the object and calls the getters on its locked thread; the same
+/// provider feeds the sensor lane (X3). nullptr = no live context (unit
+/// tests drive svInstantiate with a literal ctx instead).
+class ISvInstCtx
+{
+    public:
+        virtual ~ISvInstCtx() = default;
+        /// the world-model entry for tid ({tid,cls,pos,unc_m,conf,st,
+        /// members,srcs}) or null when absent
+        virtual Json_de svInstTargetJson (const std::string& tid) const = 0;
+        /// {pos:[lat,lng,alt_m]|null, bat, role, party, alt_layer}
+        virtual Json_de svInstSelfJson () const = 0;
+};
+
+/// P4B-04: a trigger candidate - a static mission or a template.
+/// `order` is the deterministic tiebreak inside a priority level
+/// (seg_start for missions, declaration order for templates).
+struct SvTrigCandidate
+{
+    const SvMission*  mission = nullptr;
+    const SvTemplate* tmpl    = nullptr;
+    int priority = 0;
+    int order    = 0;
+};
 
 
 // ------------------------------------------------------------------ P2-11
@@ -284,6 +326,20 @@ class CSupervisorCore
         /// budget instead of the in-layout goto budget
         inline void setPagedUploads (const bool on) { m_paged_uploads = on; }
 
+        /// P4B-04: the ctx provider (world model + vehicle snapshot) -
+        /// bound by the IO layer after every package load
+        inline void setInstCtx (const ISvInstCtx* p) { m_inst_ctx = p; }
+        /// P4B-04: the run's consumed once_per keys (shared with the
+        /// sensor lane; persisted in the run file)
+        inline std::set<std::string>& onceKeys () { return m_once_keys; }
+        /// P4B-04: the instantiated dynamic segments, injection order
+        inline const std::vector<SvDynamicSegment>& dynamicSegments () const
+        { return m_dyn_segments; }
+        /// P4B-04: re-register the run file's dynamic segments so the
+        /// resync check and every seq lookup see the package seq space
+        /// the run was saved with. Idempotent (keyed by instance_key).
+        void restoreDynamicSegments (const Json_de& saved);
+
         /// P2-11: restore a persisted run after a de_comm reboot. `saved`
         /// is the run-file JSON (hash already matched by the IO layer);
         /// fc_* is the FC state collected after the adapter `check`.
@@ -423,16 +479,23 @@ class CSupervisorCore
     protected:
 
         /// P2-07: resolve and apply a trigger event (activate / preempt /
-        /// suppress / pend while ACTIVATING)
+        /// suppress / pend while ACTIVATING). P4B-04: candidates include
+        /// templates and pass through the when/once_per gate first.
         void evaluateTriggers (const std::string& event, const int64_t now_ms,
                                std::vector<SvCommand>& cmds);
-        /// highest-priority event-triggered mission matching `event`,
-        /// excluding the active mission and missions on the stack
-        const SvMission* bestTriggerCandidate (const std::string& event) const;
+        /// any mission or template whose trigger event is `name` (the
+        /// paused-queue check; gates are evaluated at replay time)
+        bool triggerNameMatch (const std::string& event) const;
+        /// P4B-04: candidates matching `event` in priority order, the
+        /// when/once_per gate applied per candidate - the first PASS wins
+        SvTrigCandidate bestTriggerCandidate (const std::string& event,
+                                              const Json_de& ctx,
+                                              std::vector<SvCommand>& cmds);
         /// apply the trigger/preemption rules to a resolved candidate
-        void maybeActivate (const SvMission& cand, const std::string& cause,
-                            const bool manual, const int64_t now_ms,
-                            std::vector<SvCommand>& cmds);
+        /// (mission or template; ctx is the gate's context)
+        void maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
+                            const bool manual, const Json_de& ctx,
+                            const int64_t now_ms, std::vector<SvCommand>& cmds);
         /// evaluate the one-slot pending trigger after an activation
         /// confirms (nav result or, P2-09, a guided-end current match)
         void evaluatePending (const int64_t now_ms, std::vector<SvCommand>& cmds);
@@ -466,6 +529,31 @@ class CSupervisorCore
         void beginActivation (const SvMission& mission, const int64_t now_ms,
                               std::vector<SvCommand>& cmds,
                               const char* reason = nullptr);
+        /// P4B-04: instantiate a template and activate the resulting
+        /// dynamic segment. Precheck/approval/generator failures journal
+        /// their code and do not activate (never a FAULT).
+        void beginTemplateActivation (const SvTemplate& tmpl,
+                                      const std::string& cause,
+                                      const bool manual, const Json_de& ctx,
+                                      const int64_t now_ms,
+                                      std::vector<SvCommand>& cmds);
+        /// P4B-04: the expression ctx for trigger gates + instantiation:
+        /// {event,target,self,op} built from the triggering envelope,
+        /// the bound provider and the package op metadata
+        Json_de instCtx (const SvEventSeen* ev) const;
+        /// the newest stored envelope for `name` (the triggering
+        /// envelope ctx.event is built from), nullptr when never seen
+        const SvEventSeen* newestEventSeen (const std::string& name) const;
+        /// P4B-04: consume the once_per key of an activation that
+        /// actually starts ("" = nothing to consume)
+        void consumeOnceKey (const std::string& key);
+        /// register an instantiated segment in the package (records the
+        /// static bases so a fresh run can strip the injections again)
+        void injectSegment (SvDynamicSegment& seg);
+        /// a fresh run drops the runtime-injected dynamic additions:
+        /// fc_items/rows truncate at the recorded bases and dynamic
+        /// missions leave the map
+        void stripDynamicFromPackage ();
         /// run every not-yet-fired emit/action row anchored at seq (P2-05)
         void dispatchAnchored (const int seq, const std::string& on,
                                std::vector<SvCommand>& cmds);
@@ -570,6 +658,25 @@ class CSupervisorCore
         int64_t         m_activation_deadline_ms = -1;
         // P2-08: paged mode - activations ride upload_start (20 s budget)
         bool            m_paged_uploads = false;
+
+        // P4B-04: instantiation context + once_per dedup state. The
+        // provider (IO layer) answers world-model targets and the
+        // vehicle snapshot; the key set is shared with the sensor lane
+        // and persisted with the run.
+        const ISvInstCtx* m_inst_ctx = nullptr;
+        std::set<std::string> m_once_keys;
+        // P4B-04: every dynamic segment instantiated this run, in
+        // injection order (segment-relative rows; the package copy keeps
+        // the rebased ones). Persisted so a reboot rebuilds the same
+        // package seq space.
+        std::vector<SvDynamicSegment> m_dyn_segments;
+        // P4B-04/X2: the active activation's triggering envelope
+        // ({id,n,p,src,t,tgt} or null) - pushed into frames on preemption
+        Json_de         m_active_trigger_event;
+        // P4B-04: the package sizes before the first dynamic injection
+        // this run - stripDynamicFromPackage() truncates back to them
+        int             m_dyn_fc_base = -1;
+        int             m_dyn_rows_base = -1;
 
         std::set<std::string> m_latched_events; // D5: latched for the run
         // P4F-02: the fact store. Every accepted event lands here;

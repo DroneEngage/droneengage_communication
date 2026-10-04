@@ -131,6 +131,12 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_phase_index = -1;
     m_phase_entered.clear();
     m_operation_ended = false;
+    // P4B-04
+    m_once_keys.clear();
+    m_dyn_segments.clear();
+    m_active_trigger_event = Json_de(nullptr);
+    m_dyn_fc_base = -1;
+    m_dyn_rows_base = -1;
     // m_comm_offline_since_ms / m_fc_* survive a reload - they are the
     // physical line/vehicle state, not run state
 
@@ -196,6 +202,12 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_phase_index = -1;
     m_phase_entered.clear();
     m_operation_ended = false;
+    // P4B-04
+    m_once_keys.clear();
+    m_dyn_segments.clear();
+    m_active_trigger_event = Json_de(nullptr);
+    m_dyn_fc_base = -1;
+    m_dyn_rows_base = -1;
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
@@ -281,6 +293,9 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     }
     m_seen_events.clear();               // P4A-04: fresh run, fresh log
     m_preemption_stack.clear();
+    // P4B-04: a fresh run drops the previous run's dynamic segments and
+    // once_per keys - the package strips back to its static layout
+    stripDynamicFromPackage();
     // P4A-10
     m_hold_release_mono_ms = -1;
     m_time_unarmed_logged = false;
@@ -318,8 +333,11 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
         cmds.push_back(SvCommand::status());
     }
     else if (first != nullptr)
-        maybeActivate(*first, first->id, true, now_ms, cmds);   // the op.start
-                                                                 // mission stays idle
+        // the op.start mission stays idle until the operator starts it -
+        // a P4B-04 template start runs the when/once gate against the
+        // event-less ctx like any manual activation
+        maybeActivate({first, nullptr, first->priority, first->seg_start},
+                      first->id, true, instCtx(nullptr), now_ms, cmds);
     else
         evaluateTriggers("op.start", now_ms, cmds);
     return finish(std::move(cmds));
@@ -586,6 +604,7 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         seen.fleet_time_ms = meta.fleet_time_ms;
         seen.target_id    = meta.target_id;
         seen.payload = payload;
+        seen.envelope_id   = meta.id;
         m_seen_events.push_back(std::move(seen));
         while (m_seen_events.size() > SV_EVENT_SEEN_MAX)
             m_seen_events.pop_front();
@@ -617,7 +636,7 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         // P4A-11: an ended operation activates nothing - the queue stays
         // empty so a resume replays nothing (evaluateTriggers would
         // journal the suppression either way)
-        if (!m_operation_ended && bestTriggerCandidate(name) != nullptr)
+        if (!m_operation_ended && triggerNameMatch(name))
         {
             if (m_paused_events.size() < SV_PAUSED_QUEUE_MAX)
             {
@@ -1744,7 +1763,8 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
         return finish(std::move(cmds));
     }
     const auto it = m_package.missions.find(mission_id);
-    if (it == m_package.missions.end())
+    const auto tit = m_package.templates.find(mission_id);
+    if (it == m_package.missions.end() && tit == m_package.templates.end())
     {
         cmds.push_back(SvCommand::error("activate rejected: unknown mission '" +
                                         mission_id + "'"));
@@ -1752,7 +1772,7 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
     }
     // SU-02: a sensor mission goes to the sensor lane - it never
     // occupies the nav mission state or sends an FC command
-    if (it->second.is_sensor)
+    if (it != m_package.missions.end() && it->second.is_sensor)
     {
         SvCommand sa;
         sa.kind = SvCmdKind::SENSOR_ACTIVATE;
@@ -1763,7 +1783,7 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
     }
     // P2-07: manual activation follows the trigger rules with the
     // mission's own priority (manual missions can start only this way)
-    if (it->second.id == m_active_mission)
+    if (mission_id == m_active_mission)
     {
         cmds.push_back(SvCommand::journal("activate " + mission_id +
                                           " suppressed (already active)"));
@@ -1775,7 +1795,16 @@ std::vector<SvCommand> CSupervisorCore::onActivateMission (const std::string& mi
                                           " suppressed (on preemption stack)"));
         return finish(std::move(cmds));
     }
-    maybeActivate(it->second, mission_id, true, now_ms, cmds);
+    // P4B-04: a manual template activation runs without a triggering
+    // envelope - ctx.event is null and once_per resolves to 'event'
+    const Json_de ctx = instCtx(nullptr);
+    if (tit != m_package.templates.end())
+        maybeActivate({nullptr, &tit->second, tit->second.priority, 0},
+                      mission_id, true, ctx, now_ms, cmds);
+    else
+        maybeActivate({&it->second, nullptr, it->second.priority,
+                       it->second.seg_start},
+                      mission_id, true, ctx, now_ms, cmds);
     return finish(std::move(cmds));
 }
 
@@ -1790,28 +1819,214 @@ bool CSupervisorCore::missionOnStack (const std::string& mission_id) const
 }
 
 
-const SvMission* CSupervisorCore::bestTriggerCandidate (const std::string& event) const
+// ---------------------------------------------------------------- P4B-04 ctx
+
+Json_de CSupervisorCore::instCtx (const SvEventSeen* ev) const
 {
-    const SvMission* best = nullptr;
+    // event = the triggering envelope {id,n,p,src,t,tgt} (null for a
+    // manual/op.start activation)
+    Json_de event = Json_de(nullptr);
+    if (ev != nullptr)
+        event = {{"id", ev->envelope_id}, {"n", ev->name},
+                 {"p", ev->payload.is_object() ? ev->payload : Json_de::object()},
+                 {"src", ev->source_party}, {"t", ev->fleet_time_ms},
+                 {"tgt", ev->target_id}};
+
+    // target = the world-model entry the envelope names (payload tid,
+    // else envelope tgt) - null when there is no match
+    Json_de target = Json_de(nullptr);
+    const std::string tid = inst::svInstEventTid(event);
+    if (!tid.empty() && m_inst_ctx != nullptr)
+        target = m_inst_ctx->svInstTargetJson(tid);
+
+    const Json_de self = (m_inst_ctx != nullptr)
+                       ? m_inst_ctx->svInstSelfJson() : Json_de(nullptr);
+    const Json_de op = {
+        {"area",   m_package.area.is_null()   ? Json_de(nullptr) : m_package.area},
+        {"params", m_package.params.is_null() ? Json_de(nullptr) : m_package.params}};
+
+    return {{"event", event}, {"target", target},
+            {"self", self}, {"op", op}};
+}
+
+
+const SvEventSeen* CSupervisorCore::newestEventSeen (const std::string& name) const
+{
+    for (auto it = m_seen_events.rbegin(); it != m_seen_events.rend(); ++it)
+        if (it->name == name) return &*it;
+    return nullptr;
+}
+
+
+void CSupervisorCore::consumeOnceKey (const std::string& key)
+{
+    if (!key.empty()) m_once_keys.insert(key);
+}
+
+
+void CSupervisorCore::injectSegment (SvDynamicSegment& seg)
+{
+    if (m_dyn_fc_base < 0)
+    {
+        // remember the static layout end - a fresh run strips the
+        // injections back to these bases
+        m_dyn_fc_base = (int) m_package.fc_items.size();
+        m_dyn_rows_base = (int) m_package.rows.size();
+    }
+    inst::svInjectDynamicSegment(m_package, seg);
+}
+
+
+void CSupervisorCore::stripDynamicFromPackage ()
+{
+    if (m_dyn_fc_base >= 0)
+    {
+        m_package.fc_items.resize((size_t) m_dyn_fc_base);
+        m_dyn_fc_base = -1;
+    }
+    if (m_dyn_rows_base >= 0)
+    {
+        m_package.rows.resize((size_t) m_dyn_rows_base);
+        m_dyn_rows_base = -1;
+    }
+    for (auto it = m_package.missions.begin(); it != m_package.missions.end();)
+        it = it->second.is_dynamic ? m_package.missions.erase(it)
+                                   : std::next(it);
+    m_package.buildIndexes();
+    m_dyn_segments.clear();
+    m_once_keys.clear();
+    m_active_trigger_event = Json_de(nullptr);
+}
+
+
+void CSupervisorCore::restoreDynamicSegments (const Json_de& saved)
+{
+    if (!saved.is_object() || !saved.contains("dyn") ||
+        !saved["dyn"].is_array()) return;
+    for (const Json_de& dj : saved["dyn"])
+    {
+        SvDynamicSegment seg;
+        if (!inst::svDynamicSegmentFromJson(dj, seg)) continue;
+        // idempotent: bootResync and onRestoreRun both call this
+        bool have = false;
+        for (const SvDynamicSegment& s : m_dyn_segments)
+            if (s.instance_key == seg.instance_key) { have = true; break; }
+        if (have) continue;
+        const int declared_base = seg.seg_start;
+        injectSegment(seg);
+        if (declared_base >= 1 && declared_base != seg.seg_start)
+        {
+            // the package the run file was written against differs -
+            // the saved seqs cannot be trusted
+            m_last_error = "dynamic segment " + seg.instance_key +
+                           " rebased " + std::to_string(declared_base) + " -> " +
+                           std::to_string(seg.seg_start);
+        }
+        m_dyn_segments.push_back(seg);
+    }
+}
+
+
+bool CSupervisorCore::triggerNameMatch (const std::string& event) const
+{
+    for (const auto& kv : m_package.missions)
+    {
+        const SvMission& m = kv.second;
+        if (m.is_sensor || m.is_dynamic) continue;
+        const bool match =
+            (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+            (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
+        if (!match) continue;
+        if (m.id == m_active_mission) continue;
+        if (missionOnStack(m.id)) continue;
+        return true;
+    }
+    for (const auto& kv : m_package.templates)
+    {
+        const SvTemplate& t = kv.second;
+        const bool match =
+            (t.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+            (t.trigger.type == SvTriggerType::EVENT    && t.trigger.event == event);
+        if (!match) continue;
+        if (t.id == m_active_mission) continue;
+        if (missionOnStack(t.id)) continue;
+        return true;
+    }
+    return false;
+}
+
+
+SvTrigCandidate CSupervisorCore::bestTriggerCandidate (const std::string& event,
+                                                     const Json_de& ctx,
+                                                     std::vector<SvCommand>& cmds)
+{
+    // candidates in declaration order: missions by segment start, then
+    // templates by id (the map order) - the list is then stable-sorted
+    // by priority so ties keep that order (P2-07's earlier-segment rule)
+    std::vector<SvTrigCandidate> cands;
     for (const auto& kv : m_package.missions)
     {
         const SvMission& m = kv.second;
         if (m.is_sensor) continue;   // SU-02: the sensor lane owns its
                                      // missions' triggers
+        if (m.is_dynamic) continue;  // P4B-04: the instance records the
+                                     // template's trigger; the template
+                                     // itself is the candidate (a new
+                                     // instance), never the old segment
         const bool match =
             (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
             (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
         if (!match) continue;
         if (m.id == m_active_mission) continue;       // already active
         if (missionOnStack(m.id)) continue;           // on the preemption stack
-        if (best == nullptr ||
-            m.priority > best->priority ||
-            (m.priority == best->priority && m.seg_start < best->seg_start))
+        cands.push_back({&m, nullptr, m.priority, m.seg_start});
+    }
+    {
+        int order = (int) m_package.fc_items.size() + 1; // after every
+                                                       // static segment
+        for (const auto& kv : m_package.templates)
         {
-            best = &m;      // ties -> the earlier segment (declaration order)
+            const SvTemplate& t = kv.second;
+            const bool match =
+                (t.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+                (t.trigger.type == SvTriggerType::EVENT    && t.trigger.event == event);
+            if (!match) continue;
+            if (t.id == m_active_mission) continue;
+            if (missionOnStack(t.id)) continue;
+            cands.push_back({nullptr, &t, t.priority, order++});
         }
     }
-    return best;
+    std::stable_sort(cands.begin(), cands.end(),
+        [] (const SvTrigCandidate& a, const SvTrigCandidate& b)
+        { return a.priority > b.priority; });
+
+    // P4B-04: the when/once_per gate - a failed gate skips the candidate
+    // and the next one in priority order is tried
+    for (const SvTrigCandidate& c : cands)
+    {
+        const SvTrigger& trig = (c.mission != nullptr) ? c.mission->trigger
+                                                       : c.tmpl->trigger;
+        const std::string& id = (c.mission != nullptr) ? c.mission->id
+                                                       : c.tmpl->id;
+        const inst::SvTrigGateResult g =
+            inst::svTriggerGate(trig, id, ctx, m_once_keys);
+        switch (g.gate)
+        {
+            case inst::SvTrigGate::PASS:
+                return c;
+            case inst::SvTrigGate::WHEN_ERROR:
+                cmds.push_back(SvCommand::journal(g.error));   // EXPR_ERR ...
+                break;
+            case inst::SvTrigGate::ONCE_USED:
+                cmds.push_back(SvCommand::journal("ONCE_SKIP " + id +
+                                                  " key=" + g.once_key));
+                break;
+            case inst::SvTrigGate::WHEN_FALSE:
+            default:
+                break;      // a false `when` is the common case - silent
+        }
+    }
+    return SvTrigCandidate{};
 }
 
 
@@ -1826,7 +2041,7 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
         for (const auto& kv : m_package.missions)
         {
             const SvMission& m = kv.second;
-            if (m.is_sensor) continue;
+            if (m.is_sensor || m.is_dynamic) continue;
             const bool match =
                 (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
                 (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
@@ -1835,17 +2050,32 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
             cmds.push_back(SvCommand::journal("trigger " + event + " for " +
                                               m.id + " suppressed (op ended)"));
         }
+        for (const auto& kv : m_package.templates)
+        {
+            const SvTemplate& t = kv.second;
+            const bool match =
+                (t.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+                (t.trigger.type == SvTriggerType::EVENT    && t.trigger.event == event);
+            if (!match) continue;
+            if (t.id == m_active_mission || missionOnStack(t.id)) continue;
+            cmds.push_back(SvCommand::journal("trigger " + event + " for " +
+                                              t.id + " suppressed (op ended)"));
+        }
         return;
     }
-    const SvMission* cand = bestTriggerCandidate(event);
-    if (cand == nullptr)
+
+    // P4B-04: the ctx is built once per trigger event - every candidate's
+    // `when` and the winning template's instantiation share it
+    const Json_de ctx = instCtx(newestEventSeen(event));
+    const SvTrigCandidate cand = bestTriggerCandidate(event, ctx, cmds);
+    if (cand.mission == nullptr && cand.tmpl == nullptr)
     {
         // no candidate: journal the suppression when a matching mission
         // exists but is already active or preempted on the stack
         for (const auto& kv : m_package.missions)
         {
             const SvMission& m = kv.second;
-            if (m.is_sensor) continue;
+            if (m.is_sensor || m.is_dynamic) continue;
             const bool match =
                 (m.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
                 (m.trigger.type == SvTriggerType::EVENT    && m.trigger.event == event);
@@ -1857,9 +2087,23 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
                 cmds.push_back(SvCommand::journal("trigger " + event + " for " +
                                                   m.id + " suppressed (on preemption stack)"));
         }
+        for (const auto& kv : m_package.templates)
+        {
+            const SvTemplate& t = kv.second;
+            const bool match =
+                (t.trigger.type == SvTriggerType::OP_START && event == "op.start") ||
+                (t.trigger.type == SvTriggerType::EVENT    && t.trigger.event == event);
+            if (!match) continue;
+            if (t.id == m_active_mission)
+                cmds.push_back(SvCommand::journal("trigger " + event + " for " +
+                                                  t.id + " suppressed (already active)"));
+            else if (missionOnStack(t.id))
+                cmds.push_back(SvCommand::journal("trigger " + event + " for " +
+                                                  t.id + " suppressed (on preemption stack)"));
+        }
         return;
     }
-    maybeActivate(*cand, event, false, now_ms, cmds);
+    maybeActivate(cand, event, false, ctx, now_ms, cmds);
 }
 
 
@@ -1897,8 +2141,22 @@ void CSupervisorCore::evaluatePending (const int64_t now_ms,
     if (manual)
     {
         const auto it = m_package.missions.find(mid);
-        if (it != m_package.missions.end())
-            maybeActivate(it->second, mid, true, now_ms, cmds);
+        if (it != m_package.missions.end() && !it->second.is_dynamic)
+        {
+            const Json_de ctx = instCtx(nullptr);
+            maybeActivate({&it->second, nullptr, it->second.priority,
+                           it->second.seg_start}, mid, true, ctx, now_ms, cmds);
+        }
+        else
+        {
+            const auto tt = m_package.templates.find(mid);
+            if (tt != m_package.templates.end())
+            {
+                const Json_de ctx = instCtx(nullptr);
+                maybeActivate({nullptr, &tt->second, tt->second.priority, 0},
+                              mid, true, ctx, now_ms, cmds);
+            }
+        }
     }
     else
     {
@@ -1907,11 +2165,14 @@ void CSupervisorCore::evaluatePending (const int64_t now_ms,
 }
 
 
-void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& cause,
-                                     const bool manual, const int64_t now_ms,
+void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
+                                     const bool manual, const Json_de& ctx,
+                                     const int64_t now_ms,
                                      std::vector<SvCommand>& cmds)
 {
     const char* reason = manual ? "manual" : "trigger";
+    const std::string cand_id = (cand.mission != nullptr) ? cand.mission->id
+                                                          : cand.tmpl->id;
 
     // SU-02 (D7): a flight mission can never activate while the vehicle
     // is disarmed - the run continues, the trigger is refused. The check
@@ -1919,7 +2180,7 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
     // reports one and never gets here (its sensor missions are elsewhere)
     if (m_fc_state_known && !m_fc_armed)
     {
-        cmds.push_back(SvCommand::journal("flight mission '" + cand.id +
+        cmds.push_back(SvCommand::journal("flight mission '" + cand_id +
                                           "' needs an armed vehicle"));
         return;
     }
@@ -1934,32 +2195,32 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
             m_pending_valid = true;
             m_pending_manual = manual;
             m_pending_key = cause;
-            m_pending_mission = cand.id;
+            m_pending_mission = cand_id;
             m_pending_priority = cand.priority;
-            m_pending_seg_start = cand.seg_start;
+            m_pending_seg_start = cand.order;
             cmds.push_back(SvCommand::journal("trigger " + cause + " -> " +
-                                              cand.id + " pending (activation in progress)"));
+                                              cand_id + " pending (activation in progress)"));
             return;
         }
         const bool replace =
             cand.priority > m_pending_priority ||
-            (cand.priority == m_pending_priority && cand.seg_start < m_pending_seg_start);
+            (cand.priority == m_pending_priority && cand.order < m_pending_seg_start);
         if (replace)
         {
             cmds.push_back(SvCommand::journal("trigger " + m_pending_key + " for " +
                                               m_pending_mission +
-                                              " superseded by " + cand.id +
+                                              " superseded by " + cand_id +
                                               " (higher priority)"));
             m_pending_manual = manual;
             m_pending_key = cause;
-            m_pending_mission = cand.id;
+            m_pending_mission = cand_id;
             m_pending_priority = cand.priority;
-            m_pending_seg_start = cand.seg_start;
+            m_pending_seg_start = cand.order;
         }
         else
         {
             cmds.push_back(SvCommand::journal("trigger " + cause + " for " +
-                                              cand.id + " suppressed (pending " +
+                                              cand_id + " suppressed (pending " +
                                               m_pending_mission + " wins)"));
         }
         return;
@@ -1968,15 +2229,21 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
     if (m_mission_state == SvMissionState::NONE)
     {
         if (!manual)
-            cmds.push_back(SvCommand::journal("trigger " + cause + " -> mission " + cand.id));
-        activateMissionById(cand.id, reason, now_ms, cmds);
+            cmds.push_back(SvCommand::journal("trigger " + cause + " -> mission " + cand_id));
+        // P4B-04/X2: the activation keeps its triggering envelope
+        m_active_trigger_event = ctx.contains("event") ? ctx["event"]
+                                                       : Json_de(nullptr);
+        if (cand.tmpl != nullptr)
+            beginTemplateActivation(*cand.tmpl, cause, manual, ctx, now_ms, cmds);
+        else
+            activateMissionById(cand_id, reason, now_ms, cmds);
         return;
     }
 
     if (m_mission_state == SvMissionState::CONTINGENCY)
     {
         // the vehicle is on an rtl/land backstop - never take over
-        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand.id +
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
                                           " suppressed (mission in contingency)"));
         return;
     }
@@ -1986,20 +2253,23 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
     const int cur_prio = (it != m_package.missions.end()) ? it->second.priority : 0;
     if (cand.priority <= cur_prio)
     {
-        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand.id +
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
                                           " suppressed (priority " +
                                           std::to_string(cand.priority) +
                                           " <= active " + std::to_string(cur_prio) + ")"));
         return;
     }
 
-    // preempt: park the active mission with a safe resume point (D6)
+    // preempt: park the active mission with a safe resume point (D6).
+    // P4B-04: the frame keeps the triggering envelope - ctx.event
+    // survives the preemption (and the run file).
     SvFrame f;
     f.mission = m_active_mission;
     f.activation_no = m_activation_no;
     f.fired_rows = m_fired_rows;
     f.hold_acted = m_hold_acted;
     f.last_reached_seq = m_last_reached_seq;
+    f.trigger_event = m_active_trigger_event;
     // no FC position yet (preempted before the first current report):
     // resume the mission at its own segment start
     f.resume_seq = (m_current_seq < 1 && it != m_package.missions.end())
@@ -2027,7 +2297,12 @@ void CSupervisorCore::maybeActivate (const SvMission& cand, const std::string& c
         cmds.insert(cmds.end(), pc.begin(), pc.end());
         if (m_engine == SvEngineState::FAULT) return;
     }
-    activateMissionById(cand.id, "preempt", now_ms, cmds);
+    m_active_trigger_event = ctx.contains("event") ? ctx["event"]
+                                                   : Json_de(nullptr);
+    if (cand.tmpl != nullptr)
+        beginTemplateActivation(*cand.tmpl, "preempt", manual, ctx, now_ms, cmds);
+    else
+        activateMissionById(cand_id, "preempt", now_ms, cmds);
 }
 
 
@@ -2055,6 +2330,7 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         m_fired_rows = f.fired_rows;            // anchored rows do not refire
         m_hold_acted = f.hold_acted;
         m_last_reached_seq = f.last_reached_seq;
+        m_active_trigger_event = f.trigger_event;   // P4B-04/X2: restore ctx.event
         m_mission_state = SvMissionState::ACTIVATING;
         m_current_step.clear();
         m_hold_since_ms = -1;
@@ -2068,9 +2344,14 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         go.auto_mode = true;
         m_pending_nav_id = go.nav_id;
         m_awaiting_start_seq = f.resume_seq;
+        // a dynamic resume always rides upload_start (P4B-04) - paged
+        // deadline even if the flag was somehow lost
+        const auto rm = m_package.missions.find(f.mission);
+        const bool resume_dynamic =
+            (rm != m_package.missions.end() && rm->second.is_dynamic);
         m_activation_deadline_ms = now_ms +
-            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
-                             : SV_ACTIVATION_TIMEOUT_MS);
+            ((m_paged_uploads || resume_dynamic) ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                                                 : SV_ACTIVATION_TIMEOUT_MS);
         cmds.push_back(go);
         cmds.push_back(SvCommand::status());
         return;
@@ -2163,7 +2444,10 @@ static bool svIsContingencyKind (const std::string& kind)
 // positioned NAV items are the only legal resume/jump targets (R1)
 static bool svIsNavKind (const std::string& kind)
 {
+    // gen.* = P4B-04 dynamic rows - same semantics as nav.* for
+    // resume/re-anchoring; every generated item is a positioned item
     return kind.rfind("nav.", 0) == 0 ||
+           kind.rfind("gen.", 0) == 0 ||
            kind == "gate.approach" || kind == "branch.approach";
 }
 
@@ -2282,6 +2566,12 @@ SvLoadedSegment de::mission_supervisor::svSegmentFor (const SvMission& mission)
     seg.start   = mission.seg_start;
     seg.end     = mission.seg_end;
     seg.count   = mission.seg_end - mission.seg_start + 1;
+    // P4B-04: a dynamic segment's identity is its instantiation hash -
+    // the tracking row carries it so a resume/resync can prove the FC
+    // still runs this exact instance
+    seg.dynamic      = mission.is_dynamic;
+    seg.instance_key = mission.dynamic_instance_key;
+    seg.hash         = mission.dynamic_hash;
     return seg;
 }
 
@@ -2293,6 +2583,7 @@ const SvMission* de::mission_supervisor::svPagedStartMission (const SvPackage& p
     {
         const SvMission& m = kv.second;
         if (!m.hasSegment()) continue;
+        if (m.is_dynamic) continue;   // P4B-04: never the initial segment
         if (m.trigger.type == SvTriggerType::OP_START) return &m;
         if (first == nullptr || m.seg_start < first->seg_start) first = &m;
     }
@@ -2327,6 +2618,29 @@ SvNavPlan de::mission_supervisor::svNavPlanForSeq (const SvPackage& pkg,
 }
 
 
+// P4B-04: same plan for a dynamic mission - the segment is never part of
+// the on-FC layout, so it always rides upload_start UNLESS that exact
+// instance (same hash) is already loaded. FC seq = segment-relative seq.
+SvNavPlan de::mission_supervisor::svNavPlanForSeqDynamic (const SvMission& mission,
+                                                         const SvLoadedSegment& loaded,
+                                                         const int pkg_seq)
+{
+    SvNavPlan plan;
+    plan.fc_seq = pkg_seq - (mission.seg_start - 1);
+    if (plan.fc_seq < 1) { plan.fc_seq = -1; return plan; }
+    if (loaded.valid && loaded.dynamic &&
+        loaded.mission == mission.id &&
+        loaded.hash == mission.dynamic_hash &&
+        pkg_seq >= loaded.start && pkg_seq <= loaded.end)
+    {
+        return plan;    // in-segment: plain goto
+    }
+    plan.upload  = true;
+    plan.mission = &mission;
+    return plan;
+}
+
+
 // P2-09: see sv_core.hpp - the on_end policy for a guided behaviour
 Json_de de::mission_supervisor::svGuidedOnEnd (const SvPackage& pkg,
                                                const bool paged,
@@ -2339,7 +2653,11 @@ Json_de de::mission_supervisor::svGuidedOnEnd (const SvPackage& pkg,
         note = "no resume point (preempted row was ending) - on_end rtl";
         return Json_de("rtl");
     }
-    const SvNavPlan plan = svNavPlanForSeq(pkg, paged, loaded, resume_pkg_seq);
+    const SvMission* rm = pkg.missionOfSeq(resume_pkg_seq);
+    const SvNavPlan plan =
+        (rm != nullptr && rm->is_dynamic)
+      ? svNavPlanForSeqDynamic(*rm, loaded, resume_pkg_seq)
+      : svNavPlanForSeq(pkg, paged, loaded, resume_pkg_seq);
     if (plan.upload)
     {
         // the resumed mission's segment is not on the FC - there is
@@ -2559,6 +2877,16 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
                                            const int64_t now_ms,
                                            std::vector<SvCommand>& cmds)
 {
+    // P4B-04: a named template instantiates a fresh dynamic segment -
+    // the id resolves against templates before missions so a branch or
+    // manual activation gets the same path a trigger takes
+    const auto tit = m_package.templates.find(mission_id);
+    if (tit != m_package.templates.end())
+    {
+        const Json_de ctx = instCtx(nullptr);   // no triggering envelope
+        beginTemplateActivation(tit->second, mission_id, true, ctx, now_ms, cmds);
+        return;
+    }
     const auto it = m_package.missions.find(mission_id);
     if (it == m_package.missions.end())
     {
@@ -2622,6 +2950,10 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     // report current == seg_start within the activation deadline. In paged
     // mode the IO layer turns this into an upload_start when the segment
     // is not loaded, so the deadline covers the adapter's 20 s budget.
+    // A dynamic segment ALWAYS rides upload_start (it is never part of
+    // the on-FC layout) - its deadline is the paged one even before the
+    // IO layer flips m_paged_uploads for the first dynamic segment.
+    const bool will_upload = m_paged_uploads || mission.is_dynamic;
     SvCommand go;
     go.kind = SvCmdKind::NAV_GOTO;
     go.nav_id = nextNavId();
@@ -2630,11 +2962,88 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     m_pending_nav_id = go.nav_id;
     m_awaiting_start_seq = mission.seg_start;
     m_activation_deadline_ms = now_ms +
-        (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
-                         : SV_ACTIVATION_TIMEOUT_MS);
+        (will_upload ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                     : SV_ACTIVATION_TIMEOUT_MS);
     expectModes({"auto"}, now_ms);      // P2-10
     cmds.push_back(go);
     cmds.push_back(SvCommand::status());
+}
+
+
+void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
+                                               const std::string& cause,
+                                               const bool manual, const Json_de& ctx,
+                                               const int64_t now_ms,
+                                               std::vector<SvCommand>& cmds)
+{
+    (void) cause;
+    (void) manual;
+
+    // P4B-04: a dynamic activation while DE-Pilot owns the vehicle is
+    // refused cleanly - the trigger stays consumable for a later event
+    if (m_depilot_active)
+    {
+        cmds.push_back(SvCommand::journal("GEN_BLOCKED depilot"));
+        return;
+    }
+
+    const inst::SvInstResult res =
+        inst::svInstantiate(tmpl.id, tmpl, ctx, m_once_keys);
+
+    if (!res.ok)
+    {
+        if (!res.skip.empty())
+        {
+            // when/once skips were already journaled by the gate; the
+            // rest journal their own code (spec §Instantiation)
+            if (res.skip == "precheck")
+            {
+                cmds.push_back(SvCommand::journal("SKIP precheck " +
+                                                  std::to_string(res.index)));
+                if (!res.error.empty())
+                    cmds.push_back(SvCommand::journal(res.error));
+            }
+            else if (res.skip == "approval")
+            {
+                cmds.push_back(SvCommand::journal("APPROVAL_REQUIRED " + tmpl.id));
+            }
+            else if (res.skip == "once")
+            {
+                cmds.push_back(SvCommand::journal("ONCE_SKIP " + tmpl.id +
+                                                  " key=" + res.once_key));
+            }
+            else if (!res.error.empty())
+            {
+                cmds.push_back(SvCommand::journal(res.error));
+            }
+        }
+        else if (!res.error.empty())
+        {
+            cmds.push_back(SvCommand::journal(res.error));   // GEN_ERR/EXPR_ERR
+        }
+        return;
+    }
+
+    // a successful instantiation consumes the once_per key
+    consumeOnceKey(res.once_key);
+    for (const std::string& w : res.warnings)
+        cmds.push_back(SvCommand::journal("GEN_WARN " + w));
+
+    // register the segment in the package: items + rebased rows + the
+    // synthetic mission (keyed by instance key), then activate it like
+    // any other segment
+    SvDynamicSegment seg = res.segment;
+    seg.trigger_event = ctx.contains("event") ? ctx["event"] : Json_de(nullptr);
+    const std::string hash8 = (seg.hash.size() > 15) ? seg.hash.substr(7, 8)
+                                                   : seg.hash;
+    injectSegment(seg);
+    m_dyn_segments.push_back(seg);
+    cmds.push_back(SvCommand::journal("GEN " + tmpl.id + " " +
+                                      std::to_string(seg.items.size()) +
+                                      " items " + hash8));
+
+    m_active_trigger_event = seg.trigger_event;
+    beginActivation(m_package.missions[seg.instance_key], now_ms, cmds, "gen");
 }
 
 
@@ -2872,6 +3281,14 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
     {
         m_run_id = saved.value("run", "");
         m_latched_events = svJsonStrSet(saved, "latched");
+        // P4B-04: once_per keys + dynamic segments. The segments are
+        // re-injected into the package BEFORE any seq is interpreted -
+        // the saved seqs only make sense in that seq space. A segment
+        // whose declared base no longer matches is recorded in
+        // m_last_error so the FC check can fail it.
+        m_once_keys = svJsonStrSet(saved, "once");
+        m_dyn_segments.clear();
+        restoreDynamicSegments(saved);
         // P4A-10: rebuild the run start on this boot's mono clock so
         // after_start_s gates stay sane - the downtime counts as elapsed
         m_run_start_ms = (saved.contains("rs_age_s") &&
@@ -2930,6 +3347,7 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 e.at_ms   = svJsonInt(se, "at", 0);
                 e.fleet_time_ms = svJsonInt(se, "t", 0);
                 e.target_id     = se.value("tgt", "");
+                e.envelope_id   = se.value("eid", "");
                 e.payload = (se.contains("p") && se["p"].is_object())
                           ? se["p"] : Json_de::object();
                 if (!e.name.empty()) m_seen_events.push_back(std::move(e));
@@ -2964,6 +3382,9 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 f.hold_acted = svJsonIntSet(sf, "hold_acted");
                 f.last_reached_seq = svJsonInt(sf, "reached", -1);
                 f.ended_kind = sf.value("ended", "");
+                // P4B-04/X2: the frame's triggering envelope
+                f.trigger_event = sf.contains("trig") ? sf["trig"]
+                                                      : Json_de(nullptr);
                 m_preemption_stack.push_back(f);
                 m_activation_serial = std::max(m_activation_serial, f.activation_no);
             }
@@ -3000,6 +3421,8 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
             m_fired_rows = svJsonIntSet(act, "fired");
             m_hold_acted = svJsonIntSet(act, "hold_acted");
             m_last_reached_seq = svJsonInt(act, "reached", -1);
+            m_active_trigger_event = act.contains("trig") ? act["trig"]
+                                                          : Json_de(nullptr);
             const SvRow* r = m_package.rowBySeq(m_current_seq);
             m_current_step = (r != nullptr && r->mission == m_active_mission)
                            ? r->step : "";
@@ -3059,6 +3482,7 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                         m_fired_rows = f.fired_rows;
                         m_hold_acted = f.hold_acted;
                         m_last_reached_seq = f.last_reached_seq;
+                        m_active_trigger_event = f.trigger_event;
                         guided_resume = f.resume_seq;
                     }
                     else install_active(sj_active);
@@ -3160,22 +3584,63 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     active["state"] = svMissionStateName(m_mission_state);
     active["seq"] = m_current_seq;
     active["reached"] = m_last_reached_seq;
+    // P4B-04/X2: the activation's triggering envelope (ctx.event)
+    if (!m_active_trigger_event.is_null())
+        active["trig"] = m_active_trigger_event;
     j["active"] = active;
 
     Json_de stack = Json_de::array();
     for (const SvFrame& f : m_preemption_stack)
-        stack.push_back({{"mis", f.mission},
-                         {"resume", f.resume_seq},
-                         {"act", f.activation_no},
-                         {"fired", f.fired_rows},
-                         {"hold_acted", f.hold_acted},
-                         {"reached", f.last_reached_seq},
-                         {"ended", f.ended_kind}});
+    {
+        Json_de sf = {{"mis", f.mission},
+                      {"resume", f.resume_seq},
+                      {"act", f.activation_no},
+                      {"fired", f.fired_rows},
+                      {"hold_acted", f.hold_acted},
+                      {"reached", f.last_reached_seq},
+                      {"ended", f.ended_kind}};
+        if (!f.trigger_event.is_null()) sf["trig"] = f.trigger_event;
+        stack.push_back(sf);
+    }
     j["stack"] = stack;
 
-    j["paged"] = (paged != nullptr && paged->valid)
-               ? Json_de{{"mis", paged->mission}, {"offset", paged->offset}}
-               : Json_de(nullptr);
+    if (paged != nullptr && paged->valid)
+    {
+        Json_de pg = {{"mis", paged->mission}, {"offset", paged->offset}};
+        // P4B-04: a paged dynamic segment persists its instance identity
+        if (paged->dynamic)
+        {
+            pg["dyn"] = true;
+            pg["key"] = paged->instance_key;
+            pg["hash"] = paged->hash;
+        }
+        j["paged"] = pg;
+    }
+    else
+    {
+        j["paged"] = Json_de(nullptr);
+    }
+
+    // P4B-04: dynamic segments + the once_per keys that produced them -
+    // a restore re-injects the segments BEFORE the run state reads seqs,
+    // so the package's seq space is the one the run was written against
+    if (!m_dyn_segments.empty())
+    {
+        Json_de dyn = Json_de::array();
+        for (const SvDynamicSegment& seg : m_dyn_segments)
+        {
+            Json_de dj = inst::svDynamicSegmentToJson(seg);
+            if (!seg.trigger_event.is_null()) dj["trig"] = seg.trigger_event;
+            dyn.push_back(dj);
+        }
+        j["dyn"] = dyn;
+    }
+    if (!m_once_keys.empty())
+    {
+        Json_de once = Json_de::array();
+        for (const std::string& k : m_once_keys) once.push_back(k);
+        j["once"] = once;
+    }
     j["guided"] = m_guided_active ? Json_de{{"k", m_guided_kind}}
                                   : Json_de(nullptr);
     j["handlers_fired"] = m_handlers_fired;
@@ -3194,10 +3659,15 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     {
         Json_de seen = Json_de::array();
         for (const SvEventSeen& e : m_seen_events)
-            seen.push_back({{"n", e.name}, {"src", e.source_party},
-                            {"role", e.role}, {"at", e.at_ms},
-                            {"t", e.fleet_time_ms}, {"tgt", e.target_id},
-                            {"p", e.payload}});
+        {
+            Json_de se = {{"n", e.name}, {"src", e.source_party},
+                          {"role", e.role}, {"at", e.at_ms},
+                          {"t", e.fleet_time_ms}, {"tgt", e.target_id},
+                          {"p", e.payload}};
+            // P4B-04: the envelope id feeds once_per:'event' + ctx.event.id
+            if (!e.envelope_id.empty()) se["eid"] = e.envelope_id;
+            seen.push_back(se);
+        }
         j["seen"] = seen;
     }
     if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;

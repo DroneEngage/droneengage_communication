@@ -4408,6 +4408,268 @@ static bool test_p4a11_persist ()
 }
 
 
+// ------------------------------------------------------------------ P4B-04
+
+// the fake ctx provider (world-model target + vehicle snapshot) the
+// template's when/precheck/gen expressions consult
+class FakeInstCtx final : public ISvInstCtx
+{
+    public:
+        std::map<std::string, Json> targets;    // tid -> world-model entry
+        Json self = Json::object();
+        Json_de svInstTargetJson (const std::string& tid) const override
+        {
+            const auto it = targets.find(tid);
+            return (it != targets.end()) ? it->second : Json_de(nullptr);
+        }
+        Json_de svInstSelfJson () const override { return self; }
+};
+
+// static op.start mission "main" + one event-triggered orbit template
+// (when on the target class, once_per target)
+static const char* TEST_PACKAGE_P4B04 = R"json(
+{
+  "schema": "de.package/2.3",
+  "op": "dyn_op",
+  "role": "scout",
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "area": [[30.0, 31.0], [30.01, 31.0], [30.01, 31.01], [30.0, 31.01]],
+  "params": { "survey": true },
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [120,0,0,0,30.1,31.1,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.1,31.1,50] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": { "type": "op.start" },
+      "priority": 0,
+      "segment": { "start": 1, "end": 4 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "w",   "kind": "nav.wp" },
+    { "seq": 2, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 3, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 4, "mission": "main", "step": "end", "kind": "end.guard" }
+  ],
+  "templates": {
+    "orbit_track": {
+      "trigger": { "type": "event", "event": "sys.target_new",
+                   "when": "${target.cls == 'person'}",
+                   "once_per": "target" },
+      "priority": 5,
+      "precheck": [],
+      "approval": "auto",
+      "transit": false,
+      "gen": { "type": "orbit",
+               "params": { "center": "${target.pos}", "r": 30,
+                           "turns": 2, "alt": 40 } },
+      "each_point": { "actions": [] },
+      "post_items": [
+        { "c": 19, "ft": 3, "mv": [120,0,0,0,0,0,0] },
+        { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+        { "c": 17, "ft": 3, "mv": [0,0,0,0,0,0,0] }
+      ],
+      "post_rows": [
+        { "seq": 1, "mission": "orbit_track", "step": "end", "kind": "end.hold" },
+        { "seq": 2, "mission": "orbit_track", "step": "end", "kind": "end.contingency" },
+        { "seq": 3, "mission": "orbit_track", "step": "end", "kind": "end.guard" }
+      ],
+      "end_state": "hold",
+      "end_backstop": { "timeout": 120, "then": "rtl" }
+    }
+  },
+  "events": { "sys.target_new": {} },
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static SvPackage loadP4b04Package ()
+{
+    return svPackageFromJson(Json::parse(TEST_PACKAGE_P4B04));
+}
+
+
+bool test_p4b04_template_lifecycle ()
+{
+    std::cout << "Testing: P4B-04 template gate -> instantiate -> preempt "
+                 "-> once + persist..." << std::endl;
+
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"unc_m":2.0,"conf":0.9,"st":"confirmed","members":["x"],"srcs":["u2"]})");
+    ictx.targets["d2"] = Json::parse(
+        R"({"tid":"d2","cls":"car","pos":[30.002,31.002],"conf":0.7})");
+
+    CSupervisorCore sv;
+    sv.setInstCtx(&ictx);
+    sv.onPackageLoaded(loadP4b04Package());
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+    sv.onFcCurrent(1, 1200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // `when` false (target d2 is a car): silently filtered - no goto, no
+    // journal, the static mission keeps running and the once key is NOT
+    // consumed
+    {
+        SvEventMeta meta; meta.id = "e2"; meta.fleet_time_ms = 5000;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d2"}}),
+                          "u2", 2000, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_FALSE(hasJournalContaining(cmds, "GEN"));
+        ASSERT_TRUE(sv.onceKeys().empty());
+        ASSERT_EQ(sv.activeMissionId(), "main");
+    }
+
+    // `when` true: the template instantiates a dynamic segment and
+    // preempts main (priority 5 > 0)
+    {
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 3000, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds, "GEN orbit_track"));
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                    "activating mission orbit_track|e1"));
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(go != nullptr);
+        ASSERT_EQ(go->seq, 6);          // appended after the 5 static items
+        ASSERT_EQ(sv.activeMissionId(), "orbit_track|e1");
+        ASSERT_EQ(sv.dynamicSegments().size(), 1u);
+        const SvDynamicSegment& seg = sv.dynamicSegments()[0];
+        ASSERT_EQ(seg.instance_key, "orbit_track|e1");
+        ASSERT_EQ(seg.seg_start, 6);
+        ASSERT_TRUE(seg.hash.find("sha256:") == 0);
+        ASSERT_TRUE(seg.trigger_event.is_object());   // ctx.event kept
+        // the once key for the TARGET is consumed only on success
+        ASSERT_TRUE(sv.onceKeys().count("orbit_track|target|d1") == 1);
+        // main is preempted with its own resume point + trigger env
+        ASSERT_EQ(sv.stack().size(), 1u);
+        ASSERT_EQ(sv.stack()[0].mission, "main");
+        // the injected mission is a synthetic dynamic record
+        const auto dm = sv.package().missions.find("orbit_track|e1");
+        ASSERT_TRUE(dm != sv.package().missions.end());
+        ASSERT_TRUE(dm->second.is_dynamic);
+        ASSERT_EQ(dm->second.dynamic_hash, seg.hash);
+        ASSERT_EQ(dm->second.priority, 5);
+        // the package rows/items were rebased into package space
+        ASSERT_TRUE(sv.package().fc_items.size() > 5u);
+        const SvRow* r = sv.package().rowBySeq(dm->second.seg_end);
+        ASSERT_TRUE(r != nullptr);
+        ASSERT_EQ(r->mission, "orbit_track|e1");
+    }
+
+    // a second event for the same target hits the consumed once key
+    {
+        SvEventMeta meta; meta.id = "e3"; meta.fleet_time_ms = 5002;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 4000, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                    "ONCE_SKIP orbit_track key=orbit_track|target|d1"));
+    }
+
+    // dynamic nav planning: never on the FC layout -> upload_start,
+    // unless that exact instance is already loaded
+    {
+        const SvMission& dm = sv.package().missions.at("orbit_track|e1");
+        SvLoadedSegment loaded;
+        SvNavPlan plan = svNavPlanForSeqDynamic(dm, loaded, dm.seg_start);
+        ASSERT_TRUE(plan.upload);
+        ASSERT_EQ(plan.fc_seq, 1);
+        loaded = svSegmentFor(dm);
+        plan = svNavPlanForSeqDynamic(dm, loaded, dm.seg_start + 1);
+        ASSERT_FALSE(plan.upload);
+        ASSERT_EQ(plan.fc_seq, 2);
+        // a different hash (stale segment on the FC) forces a re-upload
+        loaded.hash = "sha256:deadbeef";
+        plan = svNavPlanForSeqDynamic(dm, loaded, dm.seg_start + 1);
+        ASSERT_TRUE(plan.upload);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p4b04_persist ()
+{
+    std::cout << "Testing: P4B-04 run file carries dyn/once/paged..." << std::endl;
+
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+
+    CSupervisorCore sv;
+    sv.setInstCtx(&ictx);
+    sv.onPackageLoaded(loadP4b04Package());
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+    sv.onFcCurrent(1, 1200);
+    SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+    cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                      "u2", 3000, meta);
+    ASSERT_EQ(sv.dynamicSegments().size(), 1u);
+
+    // the paged marker: the loaded segment is the dynamic instance
+    const SvMission& dm = sv.package().missions.at("orbit_track|e1");
+    const SvLoadedSegment paged = svSegmentFor(dm);
+    const Json_de saved = sv.serializeRunState(&paged, 1700000000, 60000);
+    ASSERT_TRUE(saved.contains("dyn") && saved["dyn"].is_array() &&
+                saved["dyn"].size() == 1);
+    ASSERT_EQ(saved["dyn"][0].value("ikey", ""), "orbit_track|e1");
+    ASSERT_EQ(saved["dyn"][0].value("hash", ""), dm.dynamic_hash);
+    ASSERT_TRUE(saved["dyn"][0].contains("items"));
+    ASSERT_TRUE(saved.contains("once") && saved["once"].size() == 1);
+    ASSERT_EQ(saved["once"][0].get<std::string>(), "orbit_track|target|d1");
+    ASSERT_TRUE(saved["paged"].is_object());
+    ASSERT_TRUE(saved["paged"].value("dyn", false));
+    ASSERT_EQ(saved["paged"].value("key", ""), "orbit_track|e1");
+    ASSERT_EQ(saved["paged"].value("hash", ""), dm.dynamic_hash);
+    // the dynamic activation's trigger envelope is on the active entry
+    ASSERT_TRUE(saved["active"].contains("trig"));
+
+    // restore: a fresh core + package re-injects the segment BEFORE the
+    // seq state is read (idempotent - bootResync + onRestoreRun both call)
+    CSupervisorCore sv2;
+    sv2.onPackageLoaded(loadP4b04Package());
+    ASSERT_TRUE(sv2.dynamicSegments().empty());
+    ASSERT_EQ(sv2.package().fc_items.size(), 5u);
+    sv2.restoreDynamicSegments(saved);
+    ASSERT_EQ(sv2.dynamicSegments().size(), 1u);
+    ASSERT_EQ(sv2.dynamicSegments()[0].hash, dm.dynamic_hash);
+    ASSERT_TRUE(sv2.package().missions.count("orbit_track|e1") == 1);
+    ASSERT_EQ(sv2.package().fc_items.size(), sv.package().fc_items.size());
+    sv2.restoreDynamicSegments(saved);          // idempotent
+    ASSERT_EQ(sv2.dynamicSegments().size(), 1u);
+
+    // corrupt entries are skipped, not fatal
+    {
+        Json_de bad = saved;
+        bad["dyn"].push_back(Json_de{{"mis", ""}});   // no ikey/items
+        CSupervisorCore sv3;
+        sv3.onPackageLoaded(loadP4b04Package());
+        sv3.restoreDynamicSegments(bad);
+        ASSERT_EQ(sv3.dynamicSegments().size(), 1u);  // the good one only
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -4500,6 +4762,9 @@ int main ()
     if (!test_p4a11_peer_lost())                  return 1;
     if (!test_p4a11_fleet_comm_lost())            return 1;
     if (!test_p4a11_persist())                    return 1;
+
+    if (!test_p4b04_template_lifecycle())         return 1;
+    if (!test_p4b04_persist())                    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

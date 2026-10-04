@@ -165,6 +165,10 @@ void CSupervisor::init ()
     m_gate_peers.roster = &m_roster;
     m_gate_peers.core   = &m_core;
     m_core.setGatePeers(&m_gate_peers);
+    // P4B-04/X3: the instantiation ctx - the same provider feeds the
+    // nav core and (at package bind) the sensor lane
+    m_inst_ctx.owner = this;
+    m_core.setInstCtx(&m_inst_ctx);
     if (jsonConfig.contains("sv_accel_s") &&
         jsonConfig["sv_accel_s"].is_number())
         m_core.setAccelS(jsonConfig["sv_accel_s"].get<double>());
@@ -2085,17 +2089,36 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 std::vector<SvCommand> fault_cmds;
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
-                    const SvNavPlan plan = svNavPlanForSeq(
-                        m_core.package(), m_paged, m_loaded_segment, c.seq);
+                    // P4B-04: a dynamic mission never lives on the FC
+                    // layout - it rides upload_start unless that exact
+                    // instance is already loaded
+                    const SvMission* tgt_m =
+                        m_core.package().missionOfSeq(c.seq);
+                    const SvNavPlan plan =
+                        (tgt_m != nullptr && tgt_m->is_dynamic)
+                      ? svNavPlanForSeqDynamic(*tgt_m, m_loaded_segment, c.seq)
+                      : svNavPlanForSeq(m_core.package(), m_paged,
+                                        m_loaded_segment, c.seq);
                     if (plan.upload)
                     {
                         m_upload_pending = {true, c.nav_id,
                                             svSegmentFor(*plan.mission), c.seq,
                                             nowMs() + SV_LOAD_TIMEOUT_MS};
+                        // P4B-04 §5: the first dynamic segment flips the
+                        // run to paged mode - every later activation
+                        // (static or dynamic) rides upload_start too
+                        if (plan.mission->is_dynamic && !m_paged)
+                        {
+                            m_paged = true;
+                            m_core.setPagedUploads(true);
+                            journalAppend("first dynamic segment - run is now paged");
+                        }
                         // P2-10: the adapter holds LOITER/BRAKE during the
                         // upload - those mode reports are expected
                         m_core.noteUploadStartInFlight();
-                        journalAppend("paged upload_start: mission " +
+                        journalAppend(std::string(plan.mission->is_dynamic
+                                                  ? "dynamic" : "paged") +
+                                      " upload_start: mission " +
                                       plan.mission->id + " seqs " +
                                       std::to_string(plan.mission->seg_start) + "-" +
                                       std::to_string(plan.mission->seg_end) +
@@ -2623,6 +2646,10 @@ void CSupervisor::bindSensorLane ()
     m_sensor_lane.bindPackage(&m_core.package());
     m_sensor_lane.bindEvidence(&m_core.evidence());
     m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
+    // P4B-04/X3, X4: the same inst ctx + the same once table the nav
+    // core owns, so once_per survives lane switches and restarts
+    m_sensor_lane.bindInstCtx(&m_inst_ctx);
+    m_sensor_lane.bindOnceKeys(&m_core.onceKeys());
     m_package_needs_fc = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;

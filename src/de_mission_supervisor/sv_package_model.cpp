@@ -64,7 +64,10 @@ SvPackage::SvPackage (const SvPackage& o)
       phases(o.phases), op_end(o.op_end),
       required_caps(o.required_caps), fc_items(o.fc_items),
       missions(o.missions), rows(o.rows), events(o.events),
-      handlers(o.handlers), fences(o.fences)
+      handlers(o.handlers), fences(o.fences),
+      templates(o.templates), area(o.area), alt_layers(o.alt_layers),
+      confirm(o.confirm), params(o.params), role_start(o.role_start),
+      auto_launch(o.auto_launch), role_layer(o.role_layer)
 {
     buildIndexes();
 }
@@ -78,6 +81,9 @@ SvPackage& SvPackage::operator= (const SvPackage& o)
     required_caps = o.required_caps; fc_items = o.fc_items;
     missions = o.missions; rows = o.rows; events = o.events;
     handlers = o.handlers; fences = o.fences;
+    templates = o.templates; area = o.area; alt_layers = o.alt_layers;
+    confirm = o.confirm; params = o.params; role_start = o.role_start;
+    auto_launch = o.auto_launch; role_layer = o.role_layer;
     buildIndexes();
     return *this;
 }
@@ -152,6 +158,9 @@ bool SvPackage::hasFlightMissions () const
 {
     for (const auto& kv : missions)
         if (!kv.second.is_sensor) return true;
+    // P4B-04: a template generates flight segments at trigger time - a
+    // template package needs the nav adapter + arming gate too
+    if (!templates.empty()) return true;
     return false;
 }
 
@@ -173,6 +182,19 @@ static SvTrigger parseTrigger (const Json_de& j, const std::string& path)
     }
     else
         fail(path, "unknown trigger type '" + type + "'");
+    // P4B-01: the optional "${…}" gate + once_per dedup scope (event
+    // triggers only; the compiler ignores them on other types, so does
+    // the runtime)
+    if (j.contains("when") && j["when"].is_string())
+        t.when = j["when"].get<std::string>();
+    if (j.contains("once_per") && j["once_per"].is_string())
+    {
+        const std::string op = j["once_per"].get<std::string>();
+        if (op == "target")      t.once_per = SvOncePer::TARGET;
+        else if (op == "event")  t.once_per = SvOncePer::EVENT;
+        else if (op == "run")    t.once_per = SvOncePer::RUN;
+        else fail(path, "unknown once_per '" + op + "'");
+    }
     return t;
 }
 
@@ -191,9 +213,8 @@ static SvFcItem parseFcItem (const Json_de& j, const std::string& path)
     return it;
 }
 
-static SvRow parseRow (const Json_de& j, const int index)
+static SvRow parseRow (const Json_de& j, const std::string& path)
 {
-    const std::string path = "manifest[" + std::to_string(index) + "]";
     SvRow r;
     const bool has_seq   = j.contains("seq");
     const bool has_atseq = j.contains("at_seq");
@@ -404,6 +425,82 @@ static void validateSensorMission (const SvMission& m, const SvPackage& pkg)
 }
 
 
+// P4B-01: one compiled template (templates.<id>) - static metadata only,
+// no FC layout (P4B-04 instantiates the generated body at trigger time)
+static SvTemplate parseTemplate (const Json_de& j, const std::string& id)
+{
+    const std::string path = "templates." + id;
+    SvTemplate t;
+    t.id = id;
+    if (!j.contains("trigger") || !j["trigger"].is_object())
+        fail(path, "missing object 'trigger'");
+    t.trigger = parseTrigger(j["trigger"], path + ".trigger");
+    t.priority = optInt(j, "priority", 0);
+    if (j.contains("precheck") && j["precheck"].is_array())
+        for (const Json_de& e : j["precheck"])
+        {
+            if (!e.is_string()) fail(path + ".precheck", "entries must be strings");
+            t.precheck.push_back(e.get<std::string>());
+        }
+    // approval stays verbatim JSON: "auto" | "operator" |
+    // {auto_with_veto:s} (P4B-09 interprets anything non-auto)
+    t.approval = j.contains("approval") ? j["approval"] : Json_de("auto");
+    if (j.contains("allocate")) t.allocate = j["allocate"];
+    t.transit = !(j.contains("transit") && j["transit"].is_boolean() &&
+                  !j["transit"].get<bool>());
+    if (!j.contains("gen") || !j["gen"].is_object())
+        fail(path, "missing object 'gen'");
+    t.gen_type = reqString(j["gen"], (path + ".gen").c_str(), "type");
+    t.gen_params = (j["gen"].contains("params") && j["gen"]["params"].is_object())
+                 ? j["gen"]["params"] : Json_de::object();
+    if (j.contains("each_point") && j["each_point"].is_object() &&
+        j["each_point"].contains("actions") && j["each_point"]["actions"].is_array())
+    {
+        int i = 0;
+        for (const Json_de& a : j["each_point"]["actions"])
+        {
+            const std::string apath = path + ".each_point.actions[" +
+                                      std::to_string(i++) + "]";
+            SvTemplateAction act;
+            act.on = reqString(a, apath.c_str(), "on");
+            if (act.on != "start" && act.on != "reached")
+                fail(apath, "'on' must be 'start' or 'reached'");
+            act.action = reqString(a, apath.c_str(), "do");
+            if (a.contains("with") && a["with"].is_object())
+                act.with = a["with"];
+            if (a.contains("approval")) act.approval = a["approval"];
+            t.each_actions.push_back(std::move(act));
+        }
+    }
+    if (j.contains("post_items") && j["post_items"].is_array())
+    {
+        int i = 0;
+        for (const Json_de& it : j["post_items"])
+            t.post_items.push_back(parseFcItem(it, path + ".post_items[" +
+                                            std::to_string(i++) + "]"));
+    }
+    if (j.contains("post_rows") && j["post_rows"].is_array())
+    {
+        int i = 0;
+        for (const Json_de& r : j["post_rows"])
+        {
+            SvRow row = parseRow(r, path + ".post_rows[" +
+                                 std::to_string(i++) + "]");
+            // post_rows seqs are relative to the post block; the
+            // instantiator shifts them behind the generated items
+            t.post_rows.push_back(std::move(row));
+        }
+    }
+    t.end_state = optString(j, "end_state", "hold");
+    if (j.contains("end_backstop") && j["end_backstop"].is_object())
+    {
+        t.backstop_timeout = optInt(j["end_backstop"], "timeout", 300);
+        t.backstop_then = optString(j["end_backstop"], "then", "rtl");
+    }
+    return t;
+}
+
+
 SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
 {
     if (!j.is_object()) fail("$", "package must be an object");
@@ -412,10 +509,12 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // SU-02: 2.1 is the 2.0 format plus sensor missions
     // P4A-01/04: 2.2 is 2.1 plus fleet metadata (op_hash + fleet{roles,
     // phases, event_ttl}) - the 1090 event envelope activates on it
+    // P4B-01: 2.3 adds templates + dynamic-mission metadata (a 2.3
+    // package carries fleet metadata only when the op uses 4A features)
     if (schema != "de.package/2" && schema != "de.package/2.1" &&
-        schema != "de.package/2.2")
-        fail("$.schema", "expected 'de.package/2', 'de.package/2.1' or "
-             "'de.package/2.2', got '" + schema + "'");
+        schema != "de.package/2.2" && schema != "de.package/2.3")
+        fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
+             "'de.package/2.2' or 'de.package/2.3', got '" + schema + "'");
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");
@@ -426,7 +525,10 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // P4A-01: 2.2 fleet metadata. op_hash is required on a fleet package
     // (the 1090 envelope's "oh" must match it); the fleet object holds
     // roles/phases/event_ttl verbatim.
-    if (schema == "de.package/2.2")
+    const bool fleet_schema = (schema == "de.package/2.2") ||
+        (schema == "de.package/2.3" &&
+         (j.contains("op_hash") || j.contains("fleet")));
+    if (fleet_schema)
     {
         pkg.has_fleet = true;
         pkg.operation_hash = reqString(j, "$", "op_hash");
@@ -490,7 +592,7 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
         fail("$.manifest", "missing array 'manifest'");
     i = 0;
     for (const Json_de& r : j["manifest"])
-        pkg.rows.push_back(parseRow(r, i++));
+        pkg.rows.push_back(parseRow(r, "manifest[" + std::to_string(i++) + "]"));
 
     // every row mission must exist; every seq must be inside fc_items
     const int fc_count = (int) pkg.fc_items.size();
@@ -532,6 +634,35 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     pkg.handlers = (j.contains("handlers") && j["handlers"].is_object()) ? j["handlers"] : Json_de::object();
     // P4A-12: operation fences - the v1 wire form, copied verbatim
     pkg.fences   = (j.contains("fences")   && j["fences"].is_array())    ? j["fences"]   : Json_de::array();
+
+    // P4B-01: de.package/2.3 - template missions + op-level metadata the
+    // instantiator/allocator reads. `templates` is required on a 2.3
+    // package (the schema exists for templates); the op metadata fields
+    // stay verbatim JSON (ctx.op.{area,params}).
+    if (schema == "de.package/2.3")
+    {
+        if (!j.contains("templates") || !j["templates"].is_object() ||
+            j["templates"].empty())
+            fail("$.templates", "a 2.3 package must carry templates");
+        for (auto it = j["templates"].begin(); it != j["templates"].end(); ++it)
+        {
+            if (!it.value().is_object())
+                fail("templates." + it.key(), "template must be an object");
+            // a template id must not collide with a library mission
+            if (pkg.missions.count(it.key()) != 0)
+                fail("templates." + it.key(), "id collides with a mission");
+            pkg.templates[it.key()] = parseTemplate(it.value(), it.key());
+        }
+        if (j.contains("area"))        pkg.area = j["area"];
+        if (j.contains("alt_layers"))  pkg.alt_layers = j["alt_layers"];
+        if (j.contains("confirm"))     pkg.confirm = j["confirm"];
+        if (j.contains("params"))      pkg.params = j["params"];
+        pkg.role_start  = optString(j, "role_start", "air");
+        pkg.auto_launch = j.contains("auto_launch") &&
+                          j["auto_launch"].is_boolean() &&
+                          j["auto_launch"].get<bool>();
+        pkg.role_layer  = optInt(j, "role_layer", -1);
+    }
 
     pkg.buildIndexes();
     return pkg;

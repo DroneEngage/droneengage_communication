@@ -26,6 +26,7 @@
 #include "sv_commands.hpp"
 #include "sv_evidence.hpp"
 #include "sv_cond.hpp"
+#include "sv_core.hpp"          // ISvInstCtx (P4B-04/X3)
 
 namespace de
 {
@@ -105,6 +106,13 @@ class CSensorLane
         /// P4A-10: the roster/binding view cond roster terms consult -
         /// owned by the IO layer, read on its locked thread.
         void bindGatePeers (const ISvGatePeers* peers) { m_gate_peers = peers; }
+
+        /// P4B-04/X3: the instantiation-ctx provider and the run's shared
+        /// once_per key set - the same objects the nav core holds, so a
+        /// sensor trigger's `when`/`once_per` gates identically. Null
+        /// provider = no live ctx (unit tests).
+        void bindInstCtx (const ISvInstCtx* p) { m_inst_ctx = p; }
+        void bindOnceKeys (std::set<std::string>* keys) { m_once_keys = keys; }
         /// P4A-10: the fleet-clock snapshot (same one the nav core gets)
         void setFleetClock (const int tq, const int64_t offset_ms)
         { m_fleet_time_quality = tq; m_fleet_offset_ms = offset_ms; }
@@ -249,6 +257,12 @@ class CSensorLane
         /// evidence received at/after step_entered_ms)
         SvCondCtx condCtx (const int64_t step_entered_ms,
                            const int64_t now_ms) const;
+        /// P4B-04/X3: the {event,target,self,op} ctx a sensor trigger's
+        /// `when`/`once_per` evaluates against - same shape the nav core
+        /// builds for its candidates
+        Json_de instCtxFor (const std::string& name, const Json_de& payload,
+                            const std::string& src,
+                            const SvEventMeta& meta) const;
 
     protected:
 
@@ -265,6 +279,9 @@ class CSensorLane
         uint64_t         m_slot_uid_serial = 0;
         // P4A-11: the operation ended (sys.op_end) - activations refuse
         bool             m_operation_ended = false;
+        // P4B-04/X3: ctx provider + the run's shared once_per keys
+        const ISvInstCtx* m_inst_ctx = nullptr;
+        std::set<std::string>* m_once_keys = nullptr;
         std::vector<SvSensorSlot> m_slots;
 };
 

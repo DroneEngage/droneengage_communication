@@ -61,6 +61,10 @@ void CSupervisor::sendStatus ()
                 // P4F-02: the sticky evidence this unit holds
                 j["facts"] = {{"n", (int64_t) m_core.evidence().stickyCount()},
                               {"bytes", (int64_t) m_core.evidence().stickyBytes()}};
+                // P4B-07: the separation monitor's live hits
+                // [{party,h,v}] - absent while clear (compact)
+                if (m_sep_active.is_array() && !m_sep_active.empty())
+                    j["sep"] = m_sep_active;
             }
         }
         // P2-08: paged mode - the FC holds only one mission segment

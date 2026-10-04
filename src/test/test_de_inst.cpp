@@ -157,6 +157,12 @@ int main (int argc, char** argv)
                           << std::endl;
             if (expect.contains("once_key"))
                 CHECK_TRUE(r.once_key == expect["once_key"].get<std::string>());
+
+            // P4B-07: SEP_NEAR_AT_CLIMB peers (absent expect = none)
+            Json near = Json::array();
+            for (const std::string& p : r.near_at_climb) near.push_back(p);
+            CHECK_TRUE(near == expect.value("near_at_climb",
+                                            Json::array()));
         }
 
         if (g_failures == before) { ++passed; }

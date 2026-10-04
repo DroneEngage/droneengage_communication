@@ -265,7 +265,8 @@ struct SvTemplate
     std::vector<std::string> precheck;   // "${…}" expressions, all must be true
     Json_de     approval;           // "auto" | "operator" | {auto_with_veto}
     Json_de     allocate;           // verbatim (P4B-05 - unused here)
-    bool        transit = true;
+    bool        transit = false;    // P4B-07 climb-first; parse resolves
+                                    // (explicit field, else on when allocated)
     std::string gen_type;           // gen.type (a P4B-03 generator name)
     Json_de     gen_params;         // gen.params verbatim; "${…}" evaluated per key
     std::vector<SvTemplateAction> each_actions;
@@ -440,6 +441,8 @@ struct SvPackage
     std::string role_start;         // "air" | "ground" ("" = not a 2.3 pkg)
     bool        auto_launch = false;
     int         role_layer = -1;    // P4B-07 altitude-layer index (-1 none)
+    Json_de     reserved_layers;    // P4B-07: every role's `layer` claim
+                                    // (sorted unique ints) or absent
 
     SvPackage() = default;
     // the indexes hold pointers into missions/rows - a copy must rebuild

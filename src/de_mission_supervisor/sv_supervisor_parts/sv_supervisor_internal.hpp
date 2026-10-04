@@ -144,12 +144,17 @@ inline const char* svJournalKind (const std::string& l)
     // P4B-05: the allocation state machine (spec §5 claim rules)
     if (pre("ALLOC_BID"))                                 return "ALLOC_BID";
     if (pre("ALLOC_ASSIGN"))                              return "ALLOC_ASSIGN";
+    if (pre("ALLOC_LAYER_LIMIT"))                         return "ALLOC_LAYER_LIMIT";
     if (pre("ALLOC_REPLACED"))                            return "ALLOC_REPLACED";
     if (pre("ALLOC_FALLBACK"))                            return "ALLOC_FALLBACK";
     if (pre("ALLOC_NOT_SELECTED"))                        return "ALLOC_NOT_SELECTED";
     if (pre("ALLOC_ERR"))                                 return "ALLOC_ERR";
     if (pre("CLAIM_LOST"))                                return "CLAIM_LOST";
     if (pre("CLAIM"))                                     return "CLAIM";
+    // P4B-07: the separation monitor + the climb-first near report
+    if (pre("SEP_NEAR_AT_CLIMB"))                         return "SEP_NEAR_AT_CLIMB";
+    if (pre("SEP_ALERT"))                                 return "SEP_ALERT";
+    if (pre("SEP_BLOCK"))                                 return "SEP_BLOCK";
     // P4A-12: package fence erase/install
     if (pre("FENCES"))                                    return "FENCES";
     if (pre("FAULT"))                                     return "FAULT";

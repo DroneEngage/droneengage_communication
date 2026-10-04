@@ -270,6 +270,21 @@ void CSvAlloc::reset ()
 }
 
 
+int CSvAlloc::activeLayer () const
+{
+    for (const auto& kv : m_states)
+    {
+        const SvAllocState& st = kv.second;
+        if (st.phase != SvAllocPhase::ACTIVE ||
+            !st.alloc_ctx.is_object() ||
+            !st.alloc_ctx.contains("layer") ||
+            !st.alloc_ctx["layer"].is_number()) continue;
+        return (int) st.alloc_ctx["layer"].get<double>();
+    }
+    return -1;
+}
+
+
 /* ================================================================== *
  *  envelope handlers                                                  *
  * ================================================================== */
@@ -292,6 +307,10 @@ void CSvAlloc::onBid (SvAllocState* st, const Json_de& p)
         {"bat",      p.contains("bat") ? p["bat"] : Json_de(nullptr)},
         {"cur_prio", p.contains("cur_prio") ? p["cur_prio"] : Json_de(nullptr)},
         {"idle",     boolField(p, "idle", false)},
+        // P4B-07: the layers the bidder's roster snapshot sees in use -
+        // verbatim so the assignment excludes them (P4B-07 step 5)
+        {"al_used",  (p.contains("al_used") && p["al_used"].is_array())
+                   ? p["al_used"] : Json_de::array()},
     };
 }
 
@@ -382,6 +401,12 @@ void CSvAlloc::acceptAssign (SvAllocState& st, const Json_de& p,
                 std::to_string(st.assign_prec) + " coord " +
                 strField(p, "coord") + " sectors " +
                 std::to_string(p["sectors"].size()));
+    // P4B-07: the assignment shrank to the free altitude layers
+    if (p.contains("layer_limit") && p["layer_limit"].is_object())
+        journalLine("ALLOC_LAYER_LIMIT", st.aid + " wanted " +
+            std::to_string((int) numField(p["layer_limit"], "wanted", 0.0)) +
+            " free " +
+            std::to_string((int) numField(p["layer_limit"], "free", 0.0)));
 
     const Json_de* mine = nullptr;
     for (const Json_de& s : p["sectors"])
@@ -478,6 +503,10 @@ Json_de CSvAlloc::runAssign (SvAllocState& st, std::string& error_out)
         {"max_n",      numField(st.spec, "max_n", 0.0)},
         {"alt_layers", m_hooks.alt_layers ? m_hooks.alt_layers()
                                           : Json_de::object()},
+        // P4B-07: the op roles' reserved layers come from the package,
+        // the in-use ones ride each bid's al_used
+        {"reserved",   m_hooks.reserved ? m_hooks.reserved()
+                                        : Json_de::array()},
     };
     if (!clip.is_null()) input["clip"] = clip;
 
@@ -527,6 +556,8 @@ void CSvAlloc::sendOwnBid (SvAllocState& st, const int cur_prio, const bool idle
     const std::string party = strField(self, "party").empty()
         ? (m_hooks.self_party ? m_hooks.self_party() : "")
         : strField(self, "party");
+    const Json_de al_used = m_hooks.al_used ? m_hooks.al_used()
+                                          : Json_de::array();
     Json_de bid = {
         {"aid",      st.aid},
         {"party",    party},
@@ -534,6 +565,9 @@ void CSvAlloc::sendOwnBid (SvAllocState& st, const int cur_prio, const bool idle
         {"bat",      self.contains("bat") ? self["bat"] : Json_de(nullptr)},
         {"cur_prio", cur_prio},
         {"idle",     idle},
+        // P4B-07: the layers our roster snapshot sees in use - every
+        // coordinator runs the assignment over the same claim set
+        {"al_used",  al_used},
         {"t",        m_hooks.now_fleet_ms ? m_hooks.now_fleet_ms() : 0},
     };
     st.bids[party] = {
@@ -542,6 +576,7 @@ void CSvAlloc::sendOwnBid (SvAllocState& st, const int cur_prio, const bool idle
         {"bat",      bid["bat"]},
         {"cur_prio", cur_prio},
         {"idle",     idle},
+        {"al_used",  al_used},
     };
     st.own_bid = true;
     if (m_hooks.publish) m_hooks.publish("sys.alloc.bid", bid);

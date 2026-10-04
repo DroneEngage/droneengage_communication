@@ -38,6 +38,9 @@ echo "synced inst_vectors.json -> $DST"
 # P4B-05: the allocation assignment vectors (alloc/ <-> alloc/assign.ts)
 cp "$SRC"/alloc_vectors.json "$DST"/alloc_vectors.json
 echo "synced alloc_vectors.json -> $DST"
+
+cp "$SRC"/sep_vectors.json "$DST"/sep_vectors.json
+echo "synced sep_vectors.json -> $DST"
 # P4B-03A: the pattern goldens live in __golden__ next to the op sources;
 # the concave-terrain package is the supervisor fixture for
 # set.cam_trigg / lane-action / mid-lane-resume behaviour.

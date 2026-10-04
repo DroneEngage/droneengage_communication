@@ -1854,12 +1854,16 @@ Json_de CSupervisorCore::buildInstCtx (const Json_de& event) const
 
     const Json_de self = (m_inst_ctx != nullptr)
                        ? m_inst_ctx->svInstSelfJson() : Json_de(nullptr);
+    // P4B-07: the roster peer snapshot the climb-first transit's near
+    // check consults (ctx.peers; null on a context-free test core)
+    const Json_de peers = (m_inst_ctx != nullptr)
+                        ? m_inst_ctx->svInstPeersJson() : Json_de(nullptr);
     const Json_de op = {
         {"area",   m_package.area.is_null()   ? Json_de(nullptr) : m_package.area},
         {"params", m_package.params.is_null() ? Json_de(nullptr) : m_package.params}};
 
     return {{"event", event}, {"target", target},
-            {"self", self}, {"op", op}};
+            {"self", self}, {"op", op}, {"peers", peers}};
 }
 
 
@@ -2186,6 +2190,15 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     const char* reason = manual ? "manual" : "trigger";
     const std::string cand_id = (cand.mission != nullptr) ? cand.mission->id
                                                           : cand.tmpl->id;
+
+    // P4B-07: sep_policy "block_new" - a fresh SEP_ALERT refuses new
+    // activations for 30 s; the trigger is refused, never consumed (it
+    // can win a later event)
+    if (now_ms < m_sep_block_until_ms)
+    {
+        cmds.push_back(SvCommand::journal("SEP_BLOCK " + cand_id));
+        return;
+    }
 
     // SU-02 (D7): a flight mission can never activate while the vehicle
     // is disarmed - the run continues, the trigger is refused. The check
@@ -3073,6 +3086,10 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
     consumeOnceKey(res.once_key);
     for (const std::string& w : res.warnings)
         cmds.push_back(SvCommand::journal("GEN_WARN " + w));
+    // P4B-07: a fresh peer inside min_hsep at climb time is a journal
+    // fact only - the climb still runs, the layers differ
+    for (const std::string& p : res.near_at_climb)
+        cmds.push_back(SvCommand::journal("SEP_NEAR_AT_CLIMB " + p));
 
     // register the segment in the package: items + rebased rows + the
     // synthetic mission (keyed by instance key), then activate it like

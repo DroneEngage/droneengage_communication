@@ -239,3 +239,17 @@ bool CEvRoster::lost (const std::string& party) const
     const auto it = m_peers.find(party);
     return it != m_peers.end() && it->second.state == EvPeerState::LOST;
 }
+
+
+std::vector<EvRosterPeerView> CEvRoster::peerViews (const int64_t now) const
+{
+    // P4B-07: the raw views - the caller decides freshness (the
+    // separation <3 s rule is far tighter than the stale/lost ladder)
+    std::vector<EvRosterPeerView> out;
+    out.reserve(m_peers.size());
+    for (const auto& kv : m_peers)
+        out.push_back({&kv.second.entry,
+                       std::max((int64_t) 0, now - kv.second.rx_mono_ms),
+                       kv.second.state});
+    return out;
+}

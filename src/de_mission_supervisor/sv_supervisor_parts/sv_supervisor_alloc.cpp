@@ -33,6 +33,27 @@ void CSupervisor::allocBindHooks ()
         return (m_core.hasPackage() && m_core.package().alt_layers.is_object())
              ? m_core.package().alt_layers : Json_de::object();
     };
+    // P4B-07: the op's reserved layers ride the package; the in-use
+    // ones come from this unit's roster snapshot (non-LOST peers' al)
+    h.reserved = [this] ()
+    {
+        return (m_core.hasPackage() &&
+                m_core.package().reserved_layers.is_array())
+             ? m_core.package().reserved_layers : Json_de::array();
+    };
+    h.al_used = [this] ()
+    {
+        Json_de layers = Json_de::array();
+        for (const bus::EvRosterPeerView& v : m_roster.peerViews(nowMs()))
+        {
+            if (v.state == bus::EvPeerState::LOST || v.entry == nullptr)
+                continue;
+            const Json_de& al = v.entry->value("al", Json_de());
+            if (al.is_number_integer() && al.get<int>() >= 0)
+                layers.push_back(al.get<int>());
+        }
+        return layers;
+    };
     h.now_fleet_ms = [this] ()
     {
         const int64_t n = nowMs();

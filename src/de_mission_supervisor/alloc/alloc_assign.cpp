@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <vector>
 
 #include "alloc_assign.hpp"
@@ -107,6 +108,48 @@ bool bidPos (const Json_de& bid, geo::GeoLla& pos)
     return true;
 }
 
+/// a valid layer index is an integer in 0..count-1 (fn_layerIndex)
+int layerIndexOf (const Json_de& v, const int count)
+{
+    if (!v.is_number()) return -1;
+    const double d = v.get<double>();
+    if (std::trunc(d) != d || d < 0 || d >= count) return -1;
+    return (int) d;
+}
+
+/**
+ * P4B-07 — the ascending free-layer list: 0..count-1 minus the reserved
+ * layers (`reserved` = the op roles' layer fields) minus every layer any
+ * bid reports in use (`al_used` — the layers the bidder sees on other
+ * alive vehicles, so every coordinator works on the same snapshot).
+ * `bids` is the full party-sorted set — a layer is excluded even when its
+ * holder never made the selection cut.
+ */
+std::vector<int> freeLayers (const int count, const Json_de& reserved,
+                             const std::vector<Json_de>& bids)
+{
+    std::set<int> taken;
+    if (reserved.is_array())
+        for (const Json_de& v : reserved)
+        {
+            const int i = layerIndexOf(v, count);
+            if (i >= 0) taken.insert(i);
+        }
+    for (const Json_de& bid : bids)
+    {
+        if (!bid.contains("al_used") || !bid["al_used"].is_array()) continue;
+        for (const Json_de& v : bid["al_used"])
+        {
+            const int i = layerIndexOf(v, count);
+            if (i >= 0) taken.insert(i);
+        }
+    }
+    std::vector<int> free_;
+    for (int i = 0; i < count; ++i)
+        if (taken.count(i) == 0) free_.push_back(i);
+    return free_;
+}
+
 /**
  * Hungarian (Munkres) minimum-cost matching on a square n x n integer
  * matrix. Returns sigma[i] = column assigned to row i. The classic
@@ -195,7 +238,29 @@ de::mission_supervisor::alloc::svAllocAssign (const Json_de& input) noexcept
         const std::string split = input.value("split", "");
         if (split != "strips" && split != "grid")
             return allocError("alloc: split must be 'strips' or 'grid'");
-        const size_t n = std::min((size_t) max_n_d, bids.size());
+
+        // P4B-07: with a declared layer count, only the free layers may
+        // be handed out - n shrinks to the free count and the assign
+        // carries layer_limit so the caller journals the reduction
+        int count = 0;
+        if (input.contains("alt_layers") && input["alt_layers"].is_object() &&
+            input["alt_layers"].contains("count"))
+        {
+            const Json_de& cj = input["alt_layers"]["count"];
+            if (cj.is_number())
+            {
+                const double d = cj.get<double>();
+                if (std::trunc(d) == d && d > 0) count = (int) d;
+            }
+        }
+        const std::vector<int> free_layers =
+            (count > 0) ? freeLayers(count, input.value("reserved",
+                                              Json_de::array()), bids)
+                        : std::vector<int>();
+        const size_t wanted = std::min((size_t) max_n_d, bids.size());
+        const size_t n = (count > 0)
+                       ? std::min(wanted, free_layers.size()) : wanted;
+        if (n < 1) return allocError("alloc: no free altitude layers");
 
         // 1) select the n best bidders, then restore party order for the
         //    cost-matrix rows (the bidset order is part of the contract)
@@ -271,12 +336,13 @@ de::mission_supervisor::alloc::svAllocAssign (const Json_de& input) noexcept
         Json_de sectors = Json_de::array();
         for (size_t j = 0; j < n; ++j)
         {
+            const int layer = (count > 0) ? free_layers[j] : (int) j;
             sectors.push_back({
                 {"index",     (int) j},
                 {"poly",      gen_sectors[j]["poly"]},
                 {"party",     ranked[(size_t) owner[j]]["party"]},
-                {"layer",     (int) j},
-                {"layer_alt", base + (double) j * step},
+                {"layer",     layer},
+                {"layer_alt", base + (double) layer * step},
             });
         }
 
@@ -292,6 +358,9 @@ de::mission_supervisor::alloc::svAllocAssign (const Json_de& input) noexcept
             {"region",      region_out},
             {"sectors",     sectors},
         };
+        if (count > 0 && n < wanted)
+            r.assign["layer_limit"] = {{"wanted", (int64_t) wanted},
+                                       {"free",   (int64_t) free_layers.size()}};
         return r;
     }
     catch (...)

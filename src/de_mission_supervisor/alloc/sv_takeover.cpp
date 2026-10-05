@@ -236,7 +236,20 @@ void CSvTakeover::onPeerLost (const std::string& party, const uint64_t now_ms) n
 
 void CSvTakeover::onPeerBack (const std::string& party, const uint64_t now_ms) noexcept
 {
-    (void) party;
+    // P4B-10: an owner that is back before anyone claimed its sector was
+    // never really gone - typically WE were the partitioned side and saw
+    // every peer LOST. Clearing the orphan keeps a returning unit from
+    // out-ranking a live owner's plain claim with a 'remaining' one.
+    for (auto& kv : m_sectors)
+    {
+        Sector& sec = kv.second;
+        if (sec.owner != party || !sec.orphan || sec.resolved) continue;
+        if (sec.reason != "lost" || sec.we_claimed) continue;
+        if (strField(sec.claim, "part") == "remaining") continue;
+        sec.orphan = false;
+        journal("ORPHAN", sec.aid + ":" + std::to_string(sec.index) +
+                          " owner " + party + " back - cleared");
+    }
     // a peer returning may re-broadcast claims we missed — the own-
     // sector check is cheap and covers our own link coming back too
     for (auto& kv : m_sectors) checkOwnClaim(kv.second, now_ms);

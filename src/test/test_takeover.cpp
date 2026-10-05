@@ -746,6 +746,38 @@ void smTestNoOrphanWithoutLost ()
     CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
 }
 
+/* ---- the owner is back before anyone claimed: orphan cleared ------ */
+
+void smTestOwnerBackBeforeClaimClearsOrphan ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    // we are busy on our own sector - no claim while the owner is lost
+    h.posture["mission"] = "ACTIVE";
+    h.posture["active"] = "other|0";
+
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    h.tick(1000);
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == true);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
+
+    // the owner (or our own link) comes back - it was never gone
+    h.tko.onPeerBack("u5", 2000);
+    h.drain();
+    CHECK_TRUE(h.journaled("ORPHAN a1:0 owner u5 back - cleared"));
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == false);
+
+    // once we are free nothing is claimed off the live owner
+    h.posture["mission"] = "NONE";
+    h.posture["active"] = "";
+    h.tick(3000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
+    CHECK_TRUE(h.cmdCount("activate") == 0);
+}
+
 } // anonymous namespace
 
 
@@ -770,6 +802,7 @@ int main ()
     smTestReleaseOrphans();
     smTestTakeoverClaimConflict();
     smTestNoOrphanWithoutLost();
+    smTestOwnerBackBeforeClaimClearsOrphan();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " takeover" << std::endl;

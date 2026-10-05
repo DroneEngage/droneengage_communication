@@ -223,6 +223,10 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
             if (!(m_cfg_allow_auto_launch &&
                   pkg.role_start == "ground" && pkg.auto_launch))
             {
+                if (pkg.role_start == "ground" && pkg.auto_launch)
+                    journalAppend("START " + s.run_id +
+                                  ": refused - auto-launch disabled by "
+                                  "site config (not armed)");
                 opReply(sender, svOpReplyFail(s.run_id, "not armed"));
                 return;
             }

@@ -159,6 +159,17 @@ void CSupervisor::wmRecomputeLocked (const int64_t now,
         std::vector<SvCommand> tc =
             onLocalEvent("sys.target_new", tpayload(t), now);
         cmds.insert(cmds.end(), tc.begin(), tc.end());
+        // a born-confirmed target (e.g. k_sources_within with enough
+        // sources in its first detection) has no continuing cluster, so
+        // no stateChanged entry - the initial state still belongs in the
+        // journal and on sys.target_state for gates keyed on it
+        journalAppend(std::string("WM_STATE ") + t.target_id + " " +
+                      world::wmStateName(t.state) + " by " +
+                      t.state_by);
+        Json_de p = tpayload(t);
+        p["from"] = "-";
+        tc = onLocalEvent("sys.target_state", p, now);
+        cmds.insert(cmds.end(), tc.begin(), tc.end());
     }
     for (const world::WmTarget& t : diff.updated)
     {

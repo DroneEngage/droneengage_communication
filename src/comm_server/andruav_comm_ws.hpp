@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>         // std::thread
 #include <atomic>
+#include <deque>
 
 #include <boost/beast/core.hpp>
 #include <boost/beast/ssl.hpp>
@@ -49,7 +50,7 @@ class CWSASession
             //https://stackoverflow.com/questions/1008019/c-singleton-design-pattern
 
 
-            CWSASession(boost::asio::io_context& io_context, const std::string& host, const std::string& port, const std::string& url_param, CCallBack_WSASession &callback): io_context_(io_context), host_(host), port_(port), url_param_(url_param), resolver_(io_context), ws_(io_context, ssl_ctx_), m_callback (callback)
+            CWSASession(boost::asio::io_context& io_context, const std::string& host, const std::string& port, const std::string& url_param, CCallBack_WSASession &callback): io_context_(io_context), host_(host), port_(port), url_param_(url_param), resolver_(m_ioc), ws_(m_ioc, ssl_ctx_), m_callback (callback)
             {
 
             };
@@ -57,9 +58,10 @@ class CWSASession
         public:
 
             ~CWSASession (){
-                if (m_thread_receiver.joinable()) {
-                    m_thread_receiver.join();
-                }
+                shutdown();
+                // destroyed from its own io thread (the last reference
+                // dropped inside a callback): it cannot join itself
+                if (m_thread_receiver.joinable()) m_thread_receiver.detach();
             };
 
         public:
@@ -75,6 +77,14 @@ class CWSASession
         private:
             void sendAuthFrame();
             bool waitForAuthAck();
+            // every stream operation after the handshake runs on m_ioc's
+            // single thread (m_thread_receiver): a beast/OpenSSL stream is
+            // not thread-safe, and a blocking write from a caller thread
+            // racing the blocking read corrupted the TLS records
+            void doRead();
+            void doWrite();
+            void enqueue(std::string&& data, const bool binary);
+            void stopIo();
 
         public:
             // Security item 2.1: auth-frame credentials (sent as first WS
@@ -88,6 +98,7 @@ class CWSASession
         private:
             std::atomic<bool> m_connected{false};
             boost::asio::io_context& io_context_;
+            boost::asio::io_context m_ioc;
             const std::string host_;
             const std::string port_;
             const std::string url_param_;
@@ -97,6 +108,17 @@ class CWSASession
             std::thread m_thread_receiver;
             de::andruav_servers::CCallBack_WSASession &m_callback;
             std::mutex g_i_mutex_writeText, g_i_mutex_on_read;
+            std::mutex m_join_mutex;        // watchdog + reconnect may both shut down
+
+            struct COutMsg
+            {
+                std::string data;
+                bool binary;
+            };
+            std::deque<COutMsg> m_out;      // io thread only
+            bool m_writing = false;         // io thread only
+            beast::flat_buffer m_rbuf;      // io thread only
+            std::unique_ptr<net::executor_work_guard<net::io_context::executor_type>> m_work;
 };
 
 class CWSAProxy

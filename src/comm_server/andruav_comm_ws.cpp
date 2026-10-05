@@ -94,7 +94,11 @@ void de::andruav_servers::CWSASession::run()
             PLOG(plog::info) << "Auth frame accepted by server";
         }
 
-        // Start receiver thread
+        // Start the io thread: it owns the stream from here on - the read
+        // loop and the queued writes all run on it
+        m_work = std::make_unique<net::executor_work_guard<net::io_context::executor_type>>(
+            net::make_work_guard(m_ioc));
+        net::post(m_ioc, [this]() { doRead(); });
         m_thread_receiver = std::thread{[this]() {
             receive_message();
         }};
@@ -111,84 +115,141 @@ void de::andruav_servers::CWSASession::run()
 
 void de::andruav_servers::CWSASession::receive_message()
 {
-    beast::flat_buffer buffer;
-    beast::error_code ec;
+    try
+    {
+        m_ioc.run();
+    }
+    catch (const std::exception& ex) {
+        PLOG(plog::error) << "Exception in the websocket io loop: " << ex.what();
+    }
+    catch (...) {
+        PLOG(plog::error) << "Unknown exception in the websocket io loop.";
+    }
+    m_connected.store(false);
+    m_callback.onSocketClosed(); // Notify when the receive loop ends
+}
 
-    while (m_connected.load()) {
-        std::lock_guard<std::mutex> lock(g_i_mutex_on_read); // Lock the mutex
-        
-        // Check again after acquiring lock
-        if (!m_connected.load()) break;
-        
+
+void de::andruav_servers::CWSASession::doRead()
+{
+    ws_.async_read(m_rbuf, [this](beast::error_code ec, std::size_t)
+    {
+        if (ec) {
+            if (ec == beast::websocket::error::closed) {
+                PLOG(plog::info) << "WebSocket connection closed by the server.";
+                std::cout <<  "WebSocket connection closed by the server." << std::endl;
+            } else if (ec == boost::asio::error::timed_out) {
+                PLOG(plog::warning) << "WebSocket read timeout.";
+                std::cout <<  "WebSocket read timeout." << std::endl;
+            } else if (ec == boost::asio::error::connection_reset) {
+                PLOG(plog::warning) << "Connection reset by peer.";
+                std::cout << "Connection reset by peer." << std::endl;
+            } else if (ec == boost::asio::error::eof) {
+                PLOG(plog::info) << "End of file reached on WebSocket.";
+                std::cout << "WebSocket connection closed by the server." << std::endl;
+            } else if (ec == boost::asio::error::operation_aborted) {
+                PLOG(plog::info) << "WebSocket read operation aborted (likely due to closing).";
+                std::cout << "WebSocket read operation aborted (likely due to closing)." << std::endl;
+            } else {
+                PLOG(plog::error) << "WebSocket read error: " << ec.message();
+                std::cout <<  "WebSocket read error: " << ec.message() << std::endl;
+            }
+            stopIo();
+            return;
+        }
+
         try
         {
-            ws_.read(buffer, ec);
-            if (ec) {
-                if (ec == beast::websocket::error::closed) {
-                    PLOG(plog::info) << "WebSocket connection closed by the server.";
-                    std::cout <<  "WebSocket connection closed by the server." << std::endl;
-                } else if (ec == boost::asio::error::timed_out) {
-                    PLOG(plog::warning) << "WebSocket read timeout.";
-                    std::cout <<  "WebSocket read timeout." << std::endl;
-                    // Consider if you want to try to recover or break
-                } else if (ec == boost::asio::error::connection_reset) {
-                    PLOG(plog::warning) << "Connection reset by peer.";
-                    std::cout << "Connection reset by peer." << std::endl;
-                } else if (ec == boost::asio::error::eof) {
-                    PLOG(plog::info) << "End of file reached on WebSocket.";
-                    std::cout << "WebSocket connection closed by the server." << std::endl;
-                } else if (ec == boost::asio::error::operation_aborted) {
-                    PLOG(plog::info) << "WebSocket read operation aborted (likely due to closing).";
-                    std::cout << "WebSocket read operation aborted (likely due to closing)." << std::endl;
-                } else {
-                    PLOG(plog::error) << "WebSocket read error: " << ec.message();
-                    std::cout <<  "WebSocket read error: " << ec.message() << std::endl;
-                }
-                m_connected.store(false);
-                break; // Exit the loop on read error
-            }
-
             std::ostringstream os;
-            os << beast::make_printable(buffer.data());
+            os << beast::make_printable(m_rbuf.data());
             std::string output = os.str();
 
             #ifdef DEBUG
             #ifdef DEBUG_MSG
-            std::cout << "Received message: " << buffer.size() << ":" << output << std::endl;
+            std::cout << "Received message: " << m_rbuf.size() << ":" << output << std::endl;
             #endif
             #endif
 
             if (ws_.got_binary())
             {
-                m_callback.onBinaryMessageRecieved(output.c_str(), buffer.size());
+                m_callback.onBinaryMessageRecieved(output.c_str(), m_rbuf.size());
             }
             else
             {
                 m_callback.onTextMessageRecieved(output);
             }
-
-            buffer.consume(buffer.size());
-        }
-        catch (const boost::system::system_error& e) {
-            PLOG(plog::error) << "Boost system error during read: " << e.what();
-            m_connected.store(false);
-            break;
         }
         catch (const std::exception& ex) {
-            PLOG(plog::error) << "Exception during read: " << ex.what();
-            m_connected.store(false);
-            break;
+            PLOG(plog::error) << "Exception while handling a received message: " << ex.what();
         }
         catch (...) {
-            PLOG(plog::error) << "Unknown exception during read.";
-            std::cout << "Unknown exception during read." << std::endl;
-            m_connected.store(false);
-            break;
+            PLOG(plog::error) << "Unknown exception while handling a received message.";
         }
-    }
-    m_callback.onSocketClosed(); // Notify when the receive loop ends
+
+        m_rbuf.consume(m_rbuf.size());
+        if (m_connected.load()) doRead();
+        else stopIo();
+    });
 }
-    
+
+
+void de::andruav_servers::CWSASession::enqueue(std::string&& data, const bool binary)
+{
+    if (!m_connected.load()) return ;
+    net::post(m_ioc, [this, msg = COutMsg{std::move(data), binary}]() mutable
+    {
+        if (!m_connected.load()) return;
+        m_out.push_back(std::move(msg));
+        if (!m_writing) doWrite();
+    });
+}
+
+
+void de::andruav_servers::CWSASession::doWrite()
+{
+    m_writing = true;
+    const COutMsg& msg = m_out.front();
+    ws_.binary(msg.binary);
+    ws_.async_write(net::buffer(msg.data), [this](beast::error_code ec, std::size_t)
+    {
+        if (ec)
+        {
+            const bool was_binary = !m_out.empty() && m_out.front().binary;
+            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WebSocket Disconnected with Communication Server on "
+                      << (was_binary ? "writeBinary: " : "writeText: ") << ec.message() << _NORMAL_CONSOLE_TEXT_ << std::endl;
+            PLOG(plog::error) << "WebSocket Disconnected with Communication Server on "
+                              << (was_binary ? "writeBinary: " : "writeText: ") << ec.message();
+            m_writing = false;
+            const bool was_connected = m_connected.load();
+            stopIo();
+            if (was_connected) m_callback.onSocketError();
+            return;
+        }
+        m_out.pop_front();
+        if (!m_out.empty() && m_connected.load()) doWrite();
+        else m_writing = false;
+    });
+}
+
+
+/**
+ * io thread only: drop the link. Closing the TCP socket aborts the
+ * pending async read/write (their handlers run with operation_aborted)
+ * and, with the work guard gone, m_ioc.run() returns.
+ */
+void de::andruav_servers::CWSASession::stopIo()
+{
+    m_connected.store(false);
+    beast::error_code ec;
+    auto& sock = get_lowest_layer(ws_);
+    if (sock.is_open())
+    {
+        sock.shutdown(tcp::socket::shutdown_both, ec);
+        sock.close(ec);
+    }
+    m_out.clear();
+    m_work.reset();
+}
 
 
 
@@ -304,37 +365,29 @@ bool de::andruav_servers::CWSASession::waitForAuthAck()
 
 void de::andruav_servers::CWSASession::close(beast::websocket::close_code code)
 {
-    // Use exchange to atomically set to false and check previous value
-    // This ensures close() is only executed once even if called from multiple threads
-    if (!m_connected.exchange(false)) return;
-
-    beast::error_code ec;
+    m_connected.store(false);
     try
     {
-        // close() runs on another thread than the receiver (the ping
-        // watchdog on a dead link, uninit, a failed write) while the
-        // receiver is blocked in ws_.read() on the same stream. A beast
-        // stream is not thread-safe: ws_.close() from here wrote the close
-        // frame and set the stream's wr_close while read() was inside it,
-        // and when the server's close reply arrived the reader aborted the
-        // process on beast's `! impl.wr_close` assertion (seen in SITL on a
-        // link cut). So never touch the websocket layer from here: shut the
-        // TCP socket down both ways - the blocked read() returns with an
-        // error, the receiver thread leaves its loop, and the session is
-        // torn down from there. The server sees the TCP close.
-        auto& sock = get_lowest_layer(ws_);
-        if (sock.is_open())
+        // never touch the stream from a caller thread: hand the close to
+        // the io thread (stopIo shuts the TCP socket, the pending read and
+        // write abort and the io loop ends). Before the io thread exists
+        // (a failed connect) nothing else uses the socket.
+        if (m_thread_receiver.joinable() && !m_ioc.stopped())
         {
-            sock.shutdown(tcp::socket::shutdown_both, ec);
-            if (ec && ec != boost::asio::error::not_connected)
-                PLOG(plog::warning) << "Error shutting the socket down: " << ec.message();
-            else
-                PLOG(plog::info) << "WebSocket closed (socket shutdown, code "
-                                 << static_cast<int>(code) << ")";
+            net::post(m_ioc, [this]() { stopIo(); });
         }
-    }
-    catch (const boost::exception& ex) {
-        PLOG(plog::error) << "Caught BOOST_THROW_EXCEPTION during close.";
+        else
+        {
+            beast::error_code ec;
+            auto& sock = get_lowest_layer(ws_);
+            if (sock.is_open())
+            {
+                sock.shutdown(tcp::socket::shutdown_both, ec);
+                sock.close(ec);
+            }
+        }
+        PLOG(plog::info) << "WebSocket closed (socket shutdown, code "
+                         << static_cast<int>(code) << ")";
     }
     catch (const std::exception& ex) {
         PLOG(plog::error) << "Caught std::exception during close: " << ex.what();
@@ -351,83 +404,24 @@ void de::andruav_servers::CWSASession::close()
 
 void de::andruav_servers::CWSASession::writeText (const std::string& message)
 {
-    const std::lock_guard<std::mutex> lock(g_i_mutex_writeText);
-    
-    if (!m_connected.load()) return ;
-    
-    try
-    {
-        boost::system::error_code ec;
-        ws_.binary(false);
-        ws_.write(boost::asio::buffer(message), ec);  // Pass ec to capture errors
-        if (ec)
-        {
-            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WebSocket Disconnected with Communication Server on writeText: " << ec.message() << _NORMAL_CONSOLE_TEXT_ << std::endl;
-            PLOG(plog::error) << "WebSocket Disconnected with Communication Server on writeText: " << ec.message();
-            m_connected.store(false);
-            m_callback.onSocketError();
-            return;
-        }
-    } catch (const boost::exception& ex) {
-        PLOG(plog::error) << "Caught BOOST_THROW_EXCEPTION on writeText";
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    } catch (const std::exception& ex) {
-        PLOG(plog::error) << "Caught std::exception on writeText: " << ex.what();
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    } catch (...) {
-        PLOG(plog::error) << "Caught unknown exception on writeText";
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    }
+    enqueue(std::string(message), false);
 }
 
 void de::andruav_servers::CWSASession::writeBinary (const char * bmsg, const int& length)
 {
-    const std::lock_guard<std::mutex> lock(g_i_mutex_writeText);
-    
-    if (!m_connected.load()) return ;
-    
-    try
-    {
-        boost::system::error_code ec;
-        ws_.binary(true);
-        ws_.write(boost::asio::buffer(bmsg, length), ec);
-        if (ec)
-        {
-            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WebSocket Disconnected with Communication Server on writeBinary: " << ec.message() << _NORMAL_CONSOLE_TEXT_ << std::endl;
-            PLOG(plog::error) << "WebSocket Disconnected with Communication Server on writeBinary: " << ec.message();
-            m_connected.store(false);
-            m_callback.onSocketError();
-            return;
-        }
-    } catch (const boost::exception& ex) {
-        PLOG(plog::error) << "Caught BOOST_THROW_EXCEPTION on writeBinary";
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    } catch (const std::exception& ex) {
-        PLOG(plog::error) << "Caught std::exception on writeBinary: " << ex.what();
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    } catch (...) {
-        PLOG(plog::error) << "Caught unknown exception on writeBinary";
-        m_connected.store(false);
-        m_callback.onSocketError();
-        return ;
-    }
+    if (bmsg == nullptr || length <= 0) return ;
+    enqueue(std::string(bmsg, (size_t) length), true);
 }
 
 void de::andruav_servers::CWSASession::shutdown ()
 {
     close(); // Initiate a graceful close
     try {
-        if (m_thread_receiver.joinable()) {
+        const std::lock_guard<std::mutex> lock(m_join_mutex);
+        // a callback running on the io thread may end up here - it cannot
+        // join itself; the loop ends on its own once stopIo has run
+        if (m_thread_receiver.joinable() &&
+            m_thread_receiver.get_id() != std::this_thread::get_id()) {
             m_thread_receiver.join(); // Wait for the receiver thread to finish
             PLOG(plog::info) << "Receiver thread joined.";
         }

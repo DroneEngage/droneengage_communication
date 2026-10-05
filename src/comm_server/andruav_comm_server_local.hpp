@@ -1,6 +1,8 @@
 #ifndef ANDRUAV_COMM_SERVER_LOCAL_H_
 #define ANDRUAV_COMM_SERVER_LOCAL_H_
 
+#include <memory>
+#include <vector>
 #include "andruav_unit.hpp"
 #include "andruav_comm_ws.hpp"
 #include "andruav_comm_server_base.hpp" // Include the base class header
@@ -72,7 +74,13 @@ namespace andruav_servers
         
     private:
         de::andruav_servers::CWSAProxy& _cwsa_proxy = de::andruav_servers::CWSAProxy::getInstance();
-        std::unique_ptr<de::andruav_servers::CWSASession> _cwsa_session;
+        // shared + accessed only through std::atomic_load/store: the
+        // watchdog thread, the senders and the main loop's reconnect all
+        // reach the session; replacing a unique_ptr under them freed it
+        // while the watchdog was inside shutdown() (double free)
+        std::shared_ptr<de::andruav_servers::CWSASession> _cwsa_session;
+        // shut-down sessions kept until no other thread holds them
+        std::vector<std::shared_ptr<de::andruav_servers::CWSASession>> m_retired_sessions;
 
         CAndruavUnits& m_andruav_units = CAndruavUnits::getInstance();
         de::comm::CAndruavMessage& m_andruav_message = de::comm::CAndruavMessage::getInstance();

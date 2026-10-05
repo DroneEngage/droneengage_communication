@@ -1,3 +1,4 @@
+#include <algorithm>
 
 
 #include <chrono>
@@ -90,9 +91,10 @@ void CAndruavCommServerLocal::startWatchDogThread()
             off_count++;
             m_lasttime_access = get_time_usec_monotonic();
             std::cout << "BOFT:" << diff << std::endl;
-            if (_cwsa_session) 
+            const auto cwsa = std::atomic_load(&_cwsa_session);
+            if (cwsa) 
             {
-                _cwsa_session.get()->shutdown();
+                cwsa->shutdown();
                 onSocketError();    
             }
         }
@@ -221,12 +223,23 @@ void CAndruavCommServerLocal::connectToCommServer (const std::string& server_ip,
         m_url_param = "/";
 
         // Launch Synchronous Socket
-        if (_cwsa_session)
+        const auto old_session = std::atomic_load(&_cwsa_session);
+        if (old_session)
         {
-            _cwsa_session.get()->shutdown();
+            old_session->shutdown();
+            m_retired_sessions.push_back(old_session);
         }
 
-        _cwsa_session = _cwsa_proxy.run2(m_host.c_str(), m_port.c_str(), m_url_param.c_str(), m_key, m_party_id, "d", *this);
+        std::atomic_store(&_cwsa_session,
+            std::shared_ptr<de::andruav_servers::CWSASession>(_cwsa_proxy.run2(m_host.c_str(), m_port.c_str(), m_url_param.c_str(), m_key, m_party_id, "d", *this)));
+
+        // free the retired sessions nobody else holds any more (their io
+        // thread was joined by shutdown) - here, on the reconnect thread
+        m_retired_sessions.erase(
+            std::remove_if(m_retired_sessions.begin(), m_retired_sessions.end(),
+                [] (const std::shared_ptr<de::andruav_servers::CWSASession>& r)
+                { return r.use_count() == 1; }),
+            m_retired_sessions.end());
         
         // To delay the auto retry
         m_lasttime_access = get_time_usec_monotonic();
@@ -240,9 +253,9 @@ void CAndruavCommServerLocal::connectToCommServer (const std::string& server_ip,
         std::cerr << "Error: " << e.what() << std::endl;
         PLOG(plog::error) << "Connecting to Communication Server IP (" << m_host << ") Port(" << m_port << ") PartyID (" << m_party_id << ") failed with error:" << e.what(); 
         m_status = SOCKET_STATUS_ERROR;
-        if (_cwsa_session) {
-            _cwsa_session.reset();
-        }
+        const auto failed = std::atomic_exchange(&_cwsa_session,
+            std::shared_ptr<de::andruav_servers::CWSASession>());
+        if (failed) m_retired_sessions.push_back(failed);
         return ;
     }
 }
@@ -526,18 +539,18 @@ void CAndruavCommServerLocal::uninit(const bool exit_mode)
     // Shutdown WebSocket session first
     try
     {
-        if (_cwsa_session) {
-            _cwsa_session->shutdown();
-            _cwsa_session.reset();
+        const auto cwsa = std::atomic_exchange(&_cwsa_session,
+            std::shared_ptr<de::andruav_servers::CWSASession>());
+        if (cwsa) {
+            cwsa->shutdown();
         } 
     }
     catch(const std::exception& e)
     {
         PLOG(plog::error) << "Exception during session shutdown: " << e.what();
         // Force reset even on exception
-        if (_cwsa_session) {
-            _cwsa_session.reset();
-        }
+        std::atomic_store(&_cwsa_session,
+            std::shared_ptr<de::andruav_servers::CWSASession>());
     }
     
     #ifdef DEBUG
@@ -603,11 +616,12 @@ void CAndruavCommServerLocal::API_pingServer(const int64_t burst_id)
 void CAndruavCommServerLocal::API_sendSystemMessage(const int command_type, const Json_de& msg) const 
 {
     if (m_status != SOCKET_STATUS_REGISTERED) return ;
-    if (!_cwsa_session)  return ;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    if (!cwsa)  return ;
 
 
     Json_de json_msg  = m_andruav_message.generateJSONSystemMessage (command_type, msg);
-    _cwsa_session.get()->writeText(json_msg.dump());
+    cwsa->writeText(json_msg.dump());
     
 }
             
@@ -628,7 +642,8 @@ void CAndruavCommServerLocal::API_sendCMD (const std::string& target_name, const
     const std::lock_guard<std::mutex> lock(g_i_mutex);
     
     if (m_status != SOCKET_STATUS_REGISTERED) return ;
-    if (!_cwsa_session)  return ;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    if (!cwsa)  return ;
 
     
     std::string message_routing;
@@ -642,7 +657,7 @@ void CAndruavCommServerLocal::API_sendCMD (const std::string& target_name, const
     }
 
     Json_de json_msg  = m_andruav_message.generateJSONMessage (message_routing, m_party_id, target_name, command_type, msg);
-    _cwsa_session.get()->writeText(json_msg.dump());
+    cwsa->writeText(json_msg.dump());
 
 }
 
@@ -690,7 +705,8 @@ void CAndruavCommServerLocal::API_sendBinaryCMD (const std::string& target_party
     const std::lock_guard<std::mutex> lock(g_i_mutex);
     
     if (m_status != SOCKET_STATUS_REGISTERED) return ;
-    if (!_cwsa_session)  return ;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    if (!cwsa)  return ;
 
     #ifdef DDEBUG_MSG        
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "API_sendCMD " << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -714,9 +730,9 @@ void CAndruavCommServerLocal::API_sendBinaryCMD (const std::string& target_party
     strcpy(msg_ptr,json_msg.c_str());
     msg_ptr[json_msg.length()] = 0;
     memcpy(&msg_ptr[json_msg.length()+1], bmsg, bmsg_length);
-    if (_cwsa_session) 
+    if (cwsa) 
     {
-        _cwsa_session.get()->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length);
+        cwsa->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length);
     }
 
     delete[] msg_ptr;

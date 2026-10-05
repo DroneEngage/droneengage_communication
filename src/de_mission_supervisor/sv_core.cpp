@@ -3787,7 +3787,11 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
         // whose declared base no longer matches is recorded in
         // m_last_error so the FC check can fail it.
         m_once_keys = svJsonStrSet(saved, "once");
-        m_dyn_segments.clear();
+        // no m_dyn_segments.clear() here: the boot resync already
+        // re-injected these segments into the package (bootResync), and
+        // clearing the list made this second call inject them AGAIN at
+        // a new base - the active mission's seqs moved off the FC's and
+        // the run parked as resync:unexpected_segment
         restoreDynamicSegments(saved);
         // P4A-10: rebuild the run start on this boot's mono clock so
         // after_start_s gates stay sane - the downtime counts as elapsed

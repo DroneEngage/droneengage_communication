@@ -412,6 +412,9 @@ class CSupervisorCore
         inline SvMissionState missionState() const { return m_mission_state; }
         inline const std::string& runId() const   { return m_run_id; }
         inline const std::string& activeMissionId() const { return m_active_mission; }
+        /// P4B-10: the paged activation deadline for the active mission's
+        /// segment size (svPagedActivationTimeoutMs)
+        int64_t pagedActivationTimeoutMs () const;
         inline const std::string& lastError() const { return m_last_error; }
         inline int currentSeq() const             { return m_current_seq; }
         inline const std::string& currentStep() const { return m_current_step; }

@@ -498,7 +498,7 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
         // supersedes the resume goto; re-arm the frozen deadline
         if (m_awaiting_start_seq >= 0)
             m_activation_deadline_ms = now_ms +
-                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                (m_paged_uploads ? pagedActivationTimeoutMs()
                                  : SV_ACTIVATION_TIMEOUT_MS);
     }
     else if (m_awaiting_start_seq >= 0 && m_current_seq == m_awaiting_start_seq)
@@ -530,7 +530,7 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
             m_pending_nav_id = go.nav_id;
             m_awaiting_start_seq = target;
             m_activation_deadline_ms = now_ms +
-                (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                (m_paged_uploads ? pagedActivationTimeoutMs()
                                  : SV_ACTIVATION_TIMEOUT_MS);
             m_mission_state = SvMissionState::ACTIVATING;
             expectModes({"auto"}, now_ms);
@@ -548,14 +548,14 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
                 ") - mission stays parked"));
             if (m_awaiting_start_seq >= 0)
                 m_activation_deadline_ms = now_ms +
-                    (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+                    (m_paged_uploads ? pagedActivationTimeoutMs()
                                      : SV_ACTIVATION_TIMEOUT_MS);
         }
     }
     else if (m_awaiting_start_seq >= 0)
     {
         m_activation_deadline_ms = now_ms +
-            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+            (m_paged_uploads ? pagedActivationTimeoutMs()
                              : SV_ACTIVATION_TIMEOUT_MS);
     }
     return finish(std::move(cmds));
@@ -1638,7 +1638,7 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
         m_mission_state = SvMissionState::ACTIVATING;
         m_awaiting_start_seq = f.resume_seq;
         m_activation_deadline_ms = now_ms +
-            (m_paged_uploads ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+            (m_paged_uploads ? pagedActivationTimeoutMs()
                              : SV_ACTIVATION_TIMEOUT_MS);
         // P2-10: AUTO at the resume seq is our commanded transition
         if (m_engine == SvEngineState::RUNNING)
@@ -2686,7 +2686,7 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         const bool resume_dynamic =
             (rm != m_package.missions.end() && rm->second.is_dynamic);
         m_activation_deadline_ms = now_ms +
-            ((m_paged_uploads || resume_dynamic) ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+            ((m_paged_uploads || resume_dynamic) ? pagedActivationTimeoutMs()
                                                  : SV_ACTIVATION_TIMEOUT_MS);
         cmds.push_back(go);
         cmds.push_back(SvCommand::status());
@@ -3259,6 +3259,15 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
 }
 
 
+int64_t CSupervisorCore::pagedActivationTimeoutMs () const
+{
+    const auto it = m_package.missions.find(m_active_mission);
+    const int items = (it != m_package.missions.end() && it->second.hasSegment())
+                    ? it->second.seg_end - it->second.seg_start + 1 : 0;
+    return svPagedActivationTimeoutMs(items);
+}
+
+
 void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t now_ms,
                                        std::vector<SvCommand>& cmds,
                                        const char* reason)
@@ -3322,7 +3331,7 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     m_awaiting_start_seq = mission.seg_start;
     m_activation_deadline_ms = now_ms +
         (launch ? SV_LAUNCH_ACTIVATION_TIMEOUT_MS
-        : will_upload ? SV_PAGED_ACTIVATION_TIMEOUT_MS
+        : will_upload ? pagedActivationTimeoutMs()
                       : SV_ACTIVATION_TIMEOUT_MS);
     expectModes({"auto"}, now_ms);      // P2-10
     cmds.push_back(go);

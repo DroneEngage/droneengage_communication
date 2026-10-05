@@ -329,6 +329,17 @@ constexpr int64_t SV_ACTIVATION_TIMEOUT_MS = 5000;
 // P2-08: paged mode - an activation is an upload_start (20 s adapter
 // budget) + slack for the current==start report
 constexpr int64_t SV_PAGED_ACTIVATION_TIMEOUT_MS = 25000;
+// P4B-10: the adapter's transfer budget grows by 500 ms per item past
+// 20 (de_mavlink navActionDeadlineMs) - the paged deadline follows it so
+// a long segment (a 54-item survey resume) is not cut off at 25 s
+constexpr int64_t SV_PAGED_ITEM_ALLOWANCE_MS = 500;
+constexpr int     SV_PAGED_ITEMS_IN_BASE     = 20;
+inline int64_t svPagedActivationTimeoutMs (const int segment_items)
+{
+    const int extra = segment_items - SV_PAGED_ITEMS_IN_BASE;
+    return SV_PAGED_ACTIVATION_TIMEOUT_MS +
+           (extra > 0 ? (int64_t) extra * SV_PAGED_ITEM_ALLOWANCE_MS : 0);
+}
 
 // P4B-09: a controlled launch activation covers the load-only upload
 // (30 s adapter budget) + preflight + a non-forced arm (8 s) + the

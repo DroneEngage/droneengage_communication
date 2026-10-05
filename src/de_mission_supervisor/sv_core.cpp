@@ -406,7 +406,8 @@ std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
     }
 
     pauseRun("operator", cmds);
-    // P2-10: NavMode LOITER only when the operator explicitly asks for it;
+    // P2-10: NavMode "loiter" (the adapter's hold mode - copter GUIDED)
+    // only when the operator explicitly asks for it;
     // hold modes are never an implicit fault/pause response
     if (hold)
     {
@@ -1114,8 +1115,8 @@ void CSupervisorCore::expectModes (const std::set<std::string>& names,
 void CSupervisorCore::noteUploadStartInFlight ()
 {
     // the adapter holds the vehicle while it swaps the mission - copter
-    // GUIDED (P4B-10: stick-free, LOITER sank with no RC), plane LOITER,
-    // rover HOLD->BRAKE - those reports are ours, not the pilot's
+    // GUIDED with no target (P4B-10: stick-free; LOITER sank with no RC),
+    // plane LOITER, rover HOLD->BRAKE - those reports are ours
     m_expected_modes.insert("guided");
     m_expected_modes.insert("loiter");
     m_expected_modes.insert("brake");
@@ -1680,10 +1681,11 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
         }
         else if (m_engine == SvEngineState::RUNNING && end_name == "hold")
         {
-            // a "hold" on_end leaves the FC in LOITER/BRAKE - expected.
+            // a "hold" on_end leaves the FC in its hold mode (copter
+            // GUIDED, plane LOITER, rover HOLD->BRAKE) - expected.
             // rtl/land resolutions stay unexpected: a failsafe-class mode
             // reports through the CONTINGENCY table even when we asked.
-            expectModes({"loiter", "brake"}, now_ms);
+            expectModes({"guided", "loiter", "brake"}, now_ms);
         }
     }
     cmds.push_back(SvCommand::status());

@@ -1301,9 +1301,22 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             // to the unit, not a module - a package-declared one may
             // republish to the fleet bus (P4A-04). A module-targeted
             // event stays unit-local.
-            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
+            const DRONE_EVENT_DISPATCH dispatch = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
-            if (!intermodule_msg && !fleet_republished)
+            if (dispatch.accepted)
+            {
+                // GE-06: a locally accepted event is also forwarded to
+                // the ONE module owning its namespace in the capability
+                // registry - never back to the sender, never to remote
+                // units. The original bytes keep "n", "ed", the sender
+                // key and the permission field.
+                const MODULE_ITEM_TYPE* sender_module = findModuleByAddress(ssock);
+                forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
+                    sender_module != nullptr ? sender_module->module_id : std::string(),
+                    full_message, full_message_length);
+            }
+
+            if (!intermodule_msg && !dispatch.fleet_republished)
             {
                 // broadcast to other units on the system. Skipped when
                 // the P4A-04 bus republished the event as a 1090
@@ -1706,9 +1719,22 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             // to the unit, not a module - a package-declared one may
             // republish to the fleet bus (P4A-04). A module-targeted
             // event stays unit-local.
-            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
+            const DRONE_EVENT_DISPATCH dispatch = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
-            if (!intermodule_msg && !fleet_republished)
+            if (dispatch.accepted)
+            {
+                // GE-06: a locally accepted event is also forwarded to
+                // the ONE module owning its namespace in the capability
+                // registry - never back to the sender, never to remote
+                // units. The original bytes keep "n", "ed", the sender
+                // key and the permission field.
+                const MODULE_ITEM_TYPE* sender_module = findModuleByAddress(ssock);
+                forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
+                    sender_module != nullptr ? sender_module->module_id : std::string(),
+                    full_message, full_message_length);
+            }
+
+            if (!intermodule_msg && !dispatch.fleet_republished)
             {
                 // broadcast to other units on the system. Skipped when
                 // the P4A-04 bus republished the event as a 1090
@@ -2399,6 +2425,99 @@ bool de::comm::CUavosModulesManager::sendIntermoduleToModule (const std::string&
 
 
 /**
+ * @brief GE-06: the namespace owner of @p d that may receive a locally
+ * accepted event ("" = none). The owner must exist in the capability
+ * registry, be alive and licensed, be subscribed to Sync_EventFire and
+ * not be the sender; a de_comm-owned namespace (the static "detect"
+ * projector) is not a module and never matches.
+ */
+std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::string& d, const std::string& sender_module_id)
+{
+    // caller holds g_i_mutex (or races a registration harmlessly)
+    return mission_supervisor::bus::evLocalForwardTarget(
+        d, sender_module_id,
+        [](const std::string& ns)
+        {
+            return CCapabilityRegistry::getInstance().ownerModule(ns);
+        },
+        [this](const std::string& module_id)
+        {
+            if (module_id == m_module_id) return false;
+            const std::vector<std::string>& subscribers =
+                m_module_messages[TYPE_AndruavMessage_Sync_EventFire];
+            if (std::find(subscribers.begin(), subscribers.end(), module_id) == subscribers.end())
+            {
+                return false;
+            }
+            const auto module_entry = m_modules_list.find(module_id);
+            return (module_entry != m_modules_list.end())
+                && !module_entry->second->is_dead
+                && (module_entry->second->licence_status != LICENSE_VERIFIED_BAD);
+        });
+}
+
+
+/**
+ * @brief GE-06: forward a locally accepted event to the one module
+ * owning its namespace - the shared leg of the module-bus
+ * Sync_EventFire cases (the original message bytes, keeping "n", "ed",
+ * the sender key and the permission) and the 1086 operator fire (a
+ * fresh CMD_COMM_INDIVIDUAL envelope).
+ */
+void de::comm::CUavosModulesManager::forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
+                                                                   const char * message, const std::size_t datalength)
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    const std::string target = eventForwardTarget(d, sender_module_id);
+    if (target.empty()) return ;
+
+    if (forwardEventToModule(target, message, datalength))
+    {
+        PLOG(plog::debug) << "Sync_EventFire " << d << " forwarded to module " << target;
+    }
+}
+
+
+/**
+ * @brief GE-06: send event bytes to ONE module by id - the forward
+ * leg's last step over forwardMessageToModule.
+ */
+bool de::comm::CUavosModulesManager::forwardEventToModule (const std::string& module_id, const char * message, const std::size_t datalength)
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    auto it = m_modules_list.find(module_id);
+    if (it == m_modules_list.end() || it->second->is_dead)
+    {
+        return false;
+    }
+
+    forwardMessageToModule(message, datalength, it->second.get());
+    return true;
+}
+
+
+/**
+ * @brief GE-06: an operator 1086 "fire" is a locally accepted event -
+ * forward it to the namespace owner module with a fresh nonce so
+ * receivers can drop duplicate deliveries. Runs with or without a v2
+ * package loaded; the 1086 permission gate already ran upstream.
+ */
+void de::comm::CUavosModulesManager::forwardOperatorEventToOwner (const std::string& d, const Json_de& payload)
+{
+    const Json_de event_msg = {{"d", d}, {"ed", payload},
+                               {"n", mission::makeEventNonce()}};
+    const Json_de json_msg = CAndruavMessage::getInstance().generateJSONMessage(
+        CMD_COMM_INDIVIDUAL, std::string(), std::string(),
+        TYPE_AndruavMessage_Sync_EventFire, event_msg);
+    const std::string text = json_msg.dump();
+
+    forwardEventToNamespaceOwner(d, std::string(), text.c_str(), text.length());
+}
+
+
+/**
  * @brief fills the unit location from a module-reported 9102 message.
  * Shared by parseIntermoduleMessage (UDP) and parseIntermoduleMessageUnix
  * (Unix dgram); also stamps m_last_module_location_time so
@@ -2560,15 +2679,15 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
  * and locally-generated unit events (TASK-SU-04). sender is the
  * envelope's sender for bus traffic and "de_comm" for local ones.
  */
-bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender,
+DRONE_EVENT_DISPATCH de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender,
                                                         const bool allow_fleet)
 {
-    if (!validateField(cmd, "d", Json_de::value_t::string)) return false;
+    if (!validateField(cmd, "d", Json_de::value_t::string)) return {false, false};
 
     // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
     if (!mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
     {
-        return false;
+        return {false, false};
     }
 
     // string droneengage event format.
@@ -2589,8 +2708,8 @@ bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
         // 1090 envelope sourced to this unit; anything else stays local.
         // true = the fleet bus owns the inter-unit leg (suppress the
         // caller's Sync_EventFire broadcast or peers deliver twice)
-        return mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
-                                                                           allow_fleet);
+        return {true, mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
+                                                                                 allow_fleet)};
     }
     else
     {
@@ -2614,7 +2733,7 @@ bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
             mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
         }
     }
-    return false;
+    return {true, false};
 }
 
 

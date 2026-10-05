@@ -15,11 +15,7 @@
 
 using namespace de::mission;
 
-/**
- * @brief fresh nonce for a new Sync_EventFire occurrence:
- * "<ms-since-epoch>-<counter>".
- */
-static std::string fn_makeEventNonce ()
+std::string de::mission::makeEventNonce ()
 {
     static uint64_t s_counter = 0;
     const uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -304,7 +300,7 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, c
                 // Broadcast to other units so they can trigger their own waiting logical waypoints.
                 // "n" is a fresh nonce so receivers can drop duplicate deliveries;
                 // "sc" carries the plan event scope when one is set.
-                Json_de event_msg = {{"d", ef}, {"n", fn_makeEventNonce()}};
+                Json_de event_msg = {{"d", ef}, {"n", makeEventNonce()}};
                 if (m_event_scope.empty() == false)
                 {
                     event_msg["sc"] = m_event_scope;

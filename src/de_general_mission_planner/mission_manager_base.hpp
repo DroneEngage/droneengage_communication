@@ -15,6 +15,12 @@ namespace de
 {
 namespace mission
 {
+    /**
+     * @brief fresh nonce for a new Sync_EventFire occurrence:
+     *  "<ms-since-epoch>-<counter>".
+     */
+    std::string makeEventNonce ();
+
     class CMissionManagerBase
     {
         public:

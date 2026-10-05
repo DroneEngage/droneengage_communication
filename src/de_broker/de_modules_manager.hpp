@@ -119,6 +119,20 @@ typedef std::map <std::string, std::unique_ptr<std::map
                               <std::string,std::unique_ptr
                               <MODULE_CAMERA_ENTRY>>>> MODULE_CAMERA_LIST;
 
+
+/**
+ * @brief outcome of dispatchDroneEvent. accepted: the event passed
+ * acceptExternalEvent (not a duplicate, in scope) - only an accepted
+ * event may be forwarded to its namespace owner (GE-06).
+ * fleet_republished: the P4A-04 bus republished it as a 1090 envelope,
+ * so the caller must not broadcast the legacy message too.
+ */
+typedef struct DRONE_EVENT_DISPATCH_TAG
+{
+    bool accepted           = false;
+    bool fleet_republished  = false;
+} DRONE_EVENT_DISPATCH;
+
 namespace de
 {
 namespace comm
@@ -250,6 +264,14 @@ namespace comm
              */
             void fireUnitEvent (const std::string& d, const Json_de& payload);
 
+            /**
+             * @brief GE-06: an operator 1086 "fire" is a locally accepted
+             * event - forward it to the one module owning the event's
+             * namespace in the capability registry. Runs with or without
+             * a v2 package; the 1086 permission gate already ran upstream.
+             */
+            void forwardOperatorEventToOwner (const std::string& d, const Json_de& payload);
+
         public:
 
             void setMessageOnReceive (void (*onReceive)(const char *, int len))
@@ -310,14 +332,43 @@ namespace comm
              * @brief shared Sync_EventFire handling used by both
              * parseIntermoduleMessage variants and fireUnitEvent():
              * dedupe/scope via acceptExternalEvent, then v2 supervisor or
-             * the v1 fireWaitingCommands path. Returns true when the
-             * P4A-04 fleet bus republished the event as a 1090 envelope -
-             * the caller must not broadcast the legacy message too.
-             * allow_fleet=false (an intermodule-only message) keeps the
-             * event on this unit.
+             * the v1 fireWaitingCommands path. fleet_republished is set
+             * when the P4A-04 fleet bus republished the event as a 1090
+             * envelope - the caller must not broadcast the legacy message
+             * too. allow_fleet=false (an intermodule-only message) keeps
+             * the event on this unit.
              */
-            bool dispatchDroneEvent (const Json& cmd, const std::string& sender,
+            DRONE_EVENT_DISPATCH dispatchDroneEvent (const Json& cmd, const std::string& sender,
                                      const bool allow_fleet = true);
+
+            /**
+             * @brief GE-06: forward a locally accepted Sync_EventFire to
+             * the ONE module owning the event's namespace in the
+             * capability registry - when that owner exists, is alive and
+             * licensed, is subscribed to Sync_EventFire and is not the
+             * sender. Anything else forwards nowhere; remote sources
+             * never reach here.
+             * @param d event name "<ns>.<rest>"
+             * @param sender_module_id firing module's id ("" for an
+             *        operator fire or an unknown sender)
+             * @param message the wire bytes the owner receives
+             */
+            void forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
+                                               const char * message, const std::size_t datalength);
+
+            /**
+             * @brief the namespace owner of @p d when it may receive the
+             * event ("" = none) - GE-06 gate over the capability registry,
+             * the Sync_EventFire subscription list and the module table.
+             */
+            std::string eventForwardTarget (const std::string& d, const std::string& sender_module_id);
+
+            /**
+             * @brief send the event bytes to ONE module by id - the
+             * forward leg's last step over forwardMessageToModule.
+             * @return false when the module is unknown or dead.
+             */
+            bool forwardEventToModule (const std::string& module_id, const char * message, const std::size_t datalength);
 
         private:
 

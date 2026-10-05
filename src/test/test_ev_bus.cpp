@@ -1652,6 +1652,66 @@ static bool test_routing_start_run_id ()
     return true;
 }
 
+static bool test_local_forward_target ()
+{
+    // GE-06: registry fake - "gpio" is a module's, "detect" is de_comm's
+    // own in-process projector, everything else is unclaimed
+    auto owner_of = [] (const std::string& ns) -> std::string
+    {
+        if (ns == "gpio")   return "GPIO_MOD";
+        if (ns == "detect") return "de_comm";
+        return std::string();
+    };
+    // subscription + liveness: everything but "de_comm" is subscribed
+    auto subscribed_alive = [] (const std::string& module_id)
+    { return module_id != "de_comm"; };
+
+    // a subscribed live owner gets the event
+    ASSERT_EQ(evLocalForwardTarget("gpio.7.on", "OTHER_MOD",
+                                   owner_of, subscribed_alive),
+              std::string("GPIO_MOD"));
+
+    // the owner never gets its own event back
+    ASSERT_TRUE(evLocalForwardTarget("gpio.7.went_on", "GPIO_MOD",
+                                     owner_of, subscribed_alive).empty());
+
+    // a namespace nobody owns forwards nowhere
+    ASSERT_TRUE(evLocalForwardTarget("camera.start", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+
+    // reserved namespaces never forward
+    ASSERT_TRUE(evLocalForwardTarget("sys.tick", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+    ASSERT_TRUE(evLocalForwardTarget("op.start", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+    ASSERT_TRUE(evLocalForwardTarget("v1.5", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+
+    // no dot -> no namespace -> none (also a leading dot / empty name)
+    ASSERT_TRUE(evLocalForwardTarget("plain", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+    ASSERT_TRUE(evLocalForwardTarget(".x", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+    ASSERT_TRUE(evLocalForwardTarget("", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+
+    // a dead / unsubscribed owner gets nothing
+    auto not_subscribed = [] (const std::string&) { return false; };
+    ASSERT_TRUE(evLocalForwardTarget("gpio.7.on", "OTHER_MOD",
+                                     owner_of, not_subscribed).empty());
+
+    // a de_comm-owned namespace (static "detect") is not a module
+    ASSERT_TRUE(evLocalForwardTarget("detect.detected", "OTHER_MOD",
+                                     owner_of, subscribed_alive).empty());
+
+    // operator fires carry a party id, never a module id: still forward
+    ASSERT_EQ(evLocalForwardTarget("gpio.7.on", "gcs",
+                                   owner_of, subscribed_alive),
+              std::string("GPIO_MOD"));
+    return true;
+}
+
+
 static bool test_drain_queue_nested ()
 {
     CEvDrainQueue<int> q;
@@ -1796,6 +1856,7 @@ int main ()
     run("routing_fleet_twin",     test_routing_fleet_twin);
     run("routing_republish",      test_routing_republish);
     run("routing_start_run_id",   test_routing_start_run_id);
+    run("local_forward_target",   test_local_forward_target);
     run("drain_queue_nested",     test_drain_queue_nested);
     run("drain_queue_threads",    test_drain_queue_threads);
 

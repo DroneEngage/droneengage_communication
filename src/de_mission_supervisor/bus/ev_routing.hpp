@@ -10,6 +10,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <string>
@@ -72,6 +73,27 @@ inline bool evStartRunIdOk (const bool has_fleet, const std::string& run_id,
                             const std::string& prev_run)
 {
     return !(has_fleet && !run_id.empty() && run_id == prev_run);
+}
+
+
+/// GE-06: the one module a locally-accepted event is forwarded to
+/// ("" = none). ns is the text before the first dot; a name without a
+/// dot, a reserved namespace (sys/op/v1), a namespace nobody owns, an
+/// owner that is the sender and an owner that is not subscribed+alive
+/// never forward. de_comm-owned namespaces fail the subscribed_alive
+/// check (de_comm is not in its own module list).
+inline std::string evLocalForwardTarget (const std::string& d, const std::string& sender_module_id,
+                                         const std::function<std::string(const std::string&)>& owner_of,
+                                         const std::function<bool(const std::string&)>& subscribed_alive)
+{
+    const std::string::size_type dot = d.find('.');
+    if (dot == std::string::npos || dot == 0) return std::string();
+    const std::string ns = d.substr(0, dot);
+    if (ns == "sys" || ns == "op" || ns == "v1") return std::string();
+    const std::string owner = owner_of(ns);
+    if (owner.empty() || owner == sender_module_id) return std::string();
+    if (!subscribed_alive(owner)) return std::string();
+    return owner;
 }
 
 

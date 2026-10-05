@@ -925,7 +925,13 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         }
         const Json_de payload = (cmd.contains("payload") && cmd["payload"].is_object())
                               ? cmd["payload"] : Json_de::object();
-        onExternalEvent(cmd["event"].get<std::string>(), payload, "gcs");
+        const std::string event_name = cmd["event"].get<std::string>();
+        // GE-06: the module leg runs before the supervisor delivery and
+        // with or without a v2 package - the namespace owner gets the
+        // fire itself.
+        de::comm::CUavosModulesManager::getInstance().forwardOperatorEventToOwner(
+            event_name, payload);
+        onExternalEvent(event_name, payload, "gcs");
         return;
     }
     else if (a == "guided")

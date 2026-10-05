@@ -225,9 +225,13 @@ void de::andruav_servers::CWSASession::doWrite()
             if (was_connected) m_callback.onSocketError();
             return;
         }
-        m_out.pop_front();
+        if (!m_out.empty()) m_out.pop_front();
         if (!m_out.empty() && m_connected.load()) doWrite();
-        else m_writing = false;
+        else
+        {
+            m_writing = false;
+            if (!m_connected.load()) m_out.clear();
+        }
     });
 }
 
@@ -247,7 +251,10 @@ void de::andruav_servers::CWSASession::stopIo()
         sock.shutdown(tcp::socket::shutdown_both, ec);
         sock.close(ec);
     }
-    m_out.clear();
+    // an async_write in flight still reads m_out.front() - its handler
+    // (aborted by the close) drops the queue; clearing it here freed the
+    // buffer under the write and the handler popped an empty deque
+    if (!m_writing) m_out.clear();
     m_work.reset();
 }
 

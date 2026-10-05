@@ -1297,7 +1297,11 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             {
                 sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
-            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg);
+            // an untargeted module event ("uv" with no tg) is addressed
+            // to the unit, not a module - a package-declared one may
+            // republish to the fleet bus (P4A-04). A module-targeted
+            // event stays unit-local.
+            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
             if (!intermodule_msg && !fleet_republished)
             {
@@ -1698,7 +1702,11 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             {
                 sender = jsonMessage[ANDRUAV_PROTOCOL_SENDER].get<std::string>();
             }
-            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg);
+            // an untargeted module event ("uv" with no tg) is addressed
+            // to the unit, not a module - a package-declared one may
+            // republish to the fleet bus (P4A-04). A module-targeted
+            // event stays unit-local.
+            const bool fleet_republished = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
             if (!intermodule_msg && !fleet_republished)
             {

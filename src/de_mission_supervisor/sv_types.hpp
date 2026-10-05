@@ -521,6 +521,12 @@ struct SvPackage
     bool declaresEvent (const std::string& name) const
     {
         if (events.is_object() && events.contains(name)) return true;
+        // a target event is implicitly declared: the op maps it to a
+        // world-model class precisely so the detecting unit publishes
+        // it to the fleet (module-emitted events like detect.detected
+        // are not in any role's compiled events map). Same rule the
+        // fact layer applies in isStickyEvent.
+        if (isTargetEvent(name)) return true;
         for (const auto& kv : missions)
         {
             const SvMission& m = kv.second;

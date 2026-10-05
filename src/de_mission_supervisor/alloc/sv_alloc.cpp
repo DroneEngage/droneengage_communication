@@ -101,6 +101,7 @@ void CSvAlloc::onBegin (const std::string& aid,
         std::string eid = "0";
         if (event.is_object() && event.contains("id") && event["id"].is_string())
             eid = event["id"].get<std::string>();
+        if (eid.empty()) eid = "0";     // svInstantiate maps "" -> "0"
         st->instance_key = mission_id + "|" + eid;
         st->begin_ms = now_ms;
     }
@@ -250,7 +251,8 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
             else if (st.activate_attempts >= C_MAX_ACTIVATE_TRIES)
             {
                 journalLine("ALLOC_ERR", "activation stalled " + st.aid +
-                            " " + st.mission_id);
+                            " " + st.mission_id + " key=" + st.instance_key +
+                            " active=" + active);
                 // free the sector: a held claim nobody flies orphans it
                 if (st.claimed)
                 {

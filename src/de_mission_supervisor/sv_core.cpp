@@ -1113,8 +1113,10 @@ void CSupervisorCore::expectModes (const std::set<std::string>& names,
 
 void CSupervisorCore::noteUploadStartInFlight ()
 {
-    // the adapter holds the vehicle in LOITER (rover: HOLD->BRAKE) while
-    // it swaps the mission - those reports are ours, not the pilot's
+    // the adapter holds the vehicle while it swaps the mission - copter
+    // GUIDED (P4B-10: stick-free, LOITER sank with no RC), plane LOITER,
+    // rover HOLD->BRAKE - those reports are ours, not the pilot's
+    m_expected_modes.insert("guided");
     m_expected_modes.insert("loiter");
     m_expected_modes.insert("brake");
 }

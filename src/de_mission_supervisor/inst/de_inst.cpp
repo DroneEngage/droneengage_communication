@@ -302,9 +302,16 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
 {
     SvInstResult r;
 
+    // P4B-06: a takeover adopts an allocation that already passed its
+    // trigger gates on the original owner - its synthetic event carries
+    // no target, and the once_per key is (rightly) spent - so when/once
+    // do not apply; precheck/approval/gen still do
+    const bool adopt = ctx.contains("event") && ctx["event"].is_object() &&
+                       ctx["event"].value("type", "") == "takeover";
+
     // 1. when - false or an expression error drops the candidate
     const SvTrigger& trig = tmpl.trigger;
-    if (trig.type == SvTriggerType::EVENT && !trig.when.empty())
+    if (!adopt && trig.type == SvTriggerType::EVENT && !trig.when.empty())
     {
         const expr::ExprResult w = svInstEvalTemplateExpr(trig.when, ctx);
         if (!w.ok)
@@ -321,7 +328,8 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
     }
 
     // 2. once_per - the key is consumed by a successful instantiation
-    const std::string once_key = svInstOnceKey(trig, mission, ctx);
+    const std::string once_key = adopt ? std::string()
+                                       : svInstOnceKey(trig, mission, ctx);
     if (!once_key.empty() && used_once.count(once_key) != 0)
     {
         r.skip = "once";

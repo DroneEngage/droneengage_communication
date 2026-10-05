@@ -3393,6 +3393,13 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
                 cmds.push_back(SvCommand::journal("ONCE_SKIP " + tmpl.id +
                                                   " key=" + res.once_key));
             }
+            else if (res.skip == "when" && ctx.contains("alloc"))
+            {
+                // an allocation re-entry has no trigger-gate journal of
+                // its own - never drop a claimed sector silently
+                cmds.push_back(SvCommand::journal("WHEN_SKIP " + tmpl.id +
+                                                  " (allocated activation)"));
+            }
             else if (!res.error.empty())
             {
                 cmds.push_back(SvCommand::journal(res.error));

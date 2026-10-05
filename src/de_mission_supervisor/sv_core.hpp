@@ -412,6 +412,8 @@ class CSupervisorCore
         inline SvMissionState missionState() const { return m_mission_state; }
         inline const std::string& runId() const   { return m_run_id; }
         inline const std::string& activeMissionId() const { return m_active_mission; }
+        /// P4B-10: our own comm-server line is up (no comm_lost window open)
+        inline bool commLineOnline() const      { return m_comm_offline_since_ms < 0; }
         /// P4B-10: the paged activation deadline for the active mission's
         /// segment size (svPagedActivationTimeoutMs)
         int64_t pagedActivationTimeoutMs () const;

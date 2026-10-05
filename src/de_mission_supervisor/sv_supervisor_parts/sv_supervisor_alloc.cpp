@@ -338,6 +338,10 @@ void CSupervisor::takeoverBindHooks ()
     {
         m_bus.publish(name, payload, "");
     };
+    h.self_online = [this] ()
+    {
+        return m_core.commLineOnline();
+    };
     m_takeover.bind(h);
 }
 

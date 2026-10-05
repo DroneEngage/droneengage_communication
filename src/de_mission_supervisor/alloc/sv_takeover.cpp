@@ -210,6 +210,9 @@ void CSvTakeover::noteRelease (const Json_de& p, const std::string& src,
 
 void CSvTakeover::onPeerLost (const std::string& party, const uint64_t now_ms) noexcept
 {
+    // P4B-10: while our own link is down every peer goes LOST - that is
+    // our isolation, not theirs
+    if (m_hooks.self_online && !m_hooks.self_online()) return;
     // LOST only — the roster's STALE parties keep their claims
     for (auto& kv : m_sectors)
     {
@@ -345,6 +348,9 @@ void CSvTakeover::onTick (const uint64_t now_ms) noexcept
 
         if (!sec.we_claimed)
         {
+            // an isolated vehicle never claims - its orphan view may be
+            // its own partition; onPeerBack clears it when the owner shows
+            if (m_hooks.self_online && !m_hooks.self_online()) continue;
             const std::vector<std::string> order = rankOrphan(sec);
             if (sec.self_rank <= 0) continue;   // busy, wrong role, or failing precheck
             const int64_t delay = alloc::svAllocTakeoverDelayMs(sec.self_rank);

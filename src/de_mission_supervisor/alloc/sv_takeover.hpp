@@ -74,6 +74,9 @@ struct SvTakeoverHooks
     std::function<std::string ()>                               self_party;
     /// flight mission capability — static units never claim/orphan
     std::function<bool ()>                                      flight_capable;
+    /// our own server link is up - an isolated vehicle sees every peer
+    /// LOST, so it neither orphans sectors nor claims takeovers then
+    std::function<bool ()>                                      self_online;
     /// our position + flight posture snapshot:
     /// {pos:[lat,lng]|null, role, engine:"RUNNING"|"PAUSED"|...,
     /// mission:"NONE"|"ACTIVATING"|"ACTIVE"|"ENDING"|"CONTINGENCY",

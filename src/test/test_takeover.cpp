@@ -195,6 +195,7 @@ struct TkoHarness
     std::map<std::string, int> lane_counts;        // ikey -> lane count
     std::map<int, std::string> steps;              // seq -> row step
     bool expr_ok = true;
+    bool online = true;
     std::vector<SvTkoCommand> cmds;                // drained, in order
 
     TkoHarness ()
@@ -202,6 +203,7 @@ struct TkoHarness
         SvTakeoverHooks h;
         h.self_party = [this] () { return self; };
         h.flight_capable = [] () { return true; };
+        h.self_online = [this] () { return online; };
         h.posture = [this] () { return posture; };
         h.fleet = [this] () { return fleet; };
         h.alloc_states = [this] ()
@@ -778,6 +780,37 @@ void smTestOwnerBackBeforeClaimClearsOrphan ()
     CHECK_TRUE(h.cmdCount("activate") == 0);
 }
 
+/* ---- an isolated vehicle neither orphans nor claims ---------------- */
+
+void smTestIsolatedNeverOrphansOrClaims ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+
+    // our own link is down: every peer goes LOST - our partition
+    h.online = false;
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == false);
+    h.tick(1000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
+
+    // an orphan seen while online is not claimed while we are cut off
+    h.online = true;
+    h.tko.onPeerLost("u5", 2000);
+    h.drain();
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == true);
+    h.online = false;
+    h.tick(2000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
+    // back online: the claim goes out
+    h.online = true;
+    h.tick(3000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 1);
+}
+
 } // anonymous namespace
 
 
@@ -803,6 +836,7 @@ int main ()
     smTestTakeoverClaimConflict();
     smTestNoOrphanWithoutLost();
     smTestOwnerBackBeforeClaimClearsOrphan();
+    smTestIsolatedNeverOrphansOrClaims();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " takeover" << std::endl;

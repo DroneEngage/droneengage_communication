@@ -245,3 +245,14 @@ bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_t
         || message_type == TYPE_AndruavMessage_CAPABILITY_RESULT
         || message_type == TYPE_AndruavMessage_MODULE_STATE;
 }
+
+
+bool de::mission_supervisor::svIsServerBlockedMessageType (const int message_type)
+{
+    // GF-01: Sync_EventFire joins the server-side block ONLY. It stays
+    // out of the intermodule-only list so the unit-local emit leg
+    // (forwardCommandsToModules -> processIncommingServerMessage with an
+    // empty sender module key) keeps working.
+    return svIsIntermoduleOnlyMessageType(message_type)
+        || message_type == TYPE_AndruavMessage_Sync_EventFire;
+}

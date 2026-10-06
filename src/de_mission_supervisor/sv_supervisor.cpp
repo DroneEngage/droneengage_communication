@@ -1840,8 +1840,30 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
     // CUavosModulesManager::processIncommingServerMessage for module-bound
     // traffic). A server-side CAPABILITY_INVOKE would bypass
     // the permission map and the Supervisor entirely (README E7).
-    if (svIsIntermoduleOnlyMessageType(message_type))
+    // GF-01: Sync_EventFire is blocked here too - it is unit-local and
+    // events cross units only on the 1090 fleet bus. It stays OFF the
+    // intermodule-only list so the Supervisor's own emit leg
+    // (forwardCommandsToModules -> processIncommingServerMessage with an
+    // empty module key) still reaches local modules.
+    if (svIsServerBlockedMessageType(message_type))
     {
+        if (message_type == TYPE_AndruavMessage_Sync_EventFire)
+        {
+            // debug log only (never the journal): a busy fleet may still
+            // carry many legacy twins during the transition - no spam
+            std::string event_id;
+            if (message.is_object()
+                && message.contains(ANDRUAV_PROTOCOL_MESSAGE_CMD)
+                && message[ANDRUAV_PROTOCOL_MESSAGE_CMD].is_object()
+                && message[ANDRUAV_PROTOCOL_MESSAGE_CMD].contains("d"))
+            {
+                const Json_de& d_field = message[ANDRUAV_PROTOCOL_MESSAGE_CMD]["d"];
+                event_id = d_field.is_string() ? d_field.get<std::string>()
+                                               : d_field.dump();
+            }
+            PLOG(plog::debug) << "server Sync_EventFire dropped d=" << event_id
+                              << " sender=" << sender;
+        }
         return true;
     }
 

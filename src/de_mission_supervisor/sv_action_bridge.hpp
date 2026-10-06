@@ -51,6 +51,22 @@ SvActionDispatch svBuildActionCommand (const SvRow& row);
  */
 bool svIsIntermoduleOnlyMessageType (const int message_type);
 
+/**
+ * @brief a message type the comm server may never deliver into this
+ * unit: the intermodule-only set plus Sync_EventFire (GF-01). 1061 is
+ * unit-local now - events cross units only on the 1090 fleet bus, so a
+ * server-sourced copy (another unit's legacy twin or a GCS fire) is
+ * dropped at the server pre-gate before the parser or any module sees
+ * it.
+ *
+ * Checked ONLY in CSupervisor::shouldBlockServerMessage - NOT in
+ * CUavosModulesManager::processIncommingServerMessage, whose empty
+ * sender-module-key leg is how the Supervisor's own emit
+ * (forwardCommandsToModules) reaches local modules; that path keeps the
+ * narrower intermodule-only list.
+ */
+bool svIsServerBlockedMessageType (const int message_type);
+
 } // namespace mission_supervisor
 } // namespace de
 

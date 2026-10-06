@@ -294,6 +294,39 @@ bool test_intermodule_only_types ()
 }
 
 
+bool test_server_blocked_types ()
+{
+    std::cout << "Testing: server-blocked message types (GF-01)..." << std::endl;
+
+    // Sync_EventFire is dropped when it arrives from the comm server...
+    ASSERT_TRUE(svIsServerBlockedMessageType(TYPE_AndruavMessage_Sync_EventFire));
+
+    // ...but stays OFF the intermodule-only list: that list is also
+    // checked inside processIncommingServerMessage for empty module keys,
+    // and the Supervisor's emit leg (forwardCommandsToModules) goes
+    // through it - a 1061 there would break gpio_emit_and_notify
+    ASSERT_FALSE(svIsIntermoduleOnlyMessageType(TYPE_AndruavMessage_Sync_EventFire));
+
+    // every intermodule-only type is server-blocked too
+    for (const int t : {TYPE_AndruavMessage_NAV_ADAPTER_ACTION,
+                        TYPE_AndruavMessage_NAV_ADAPTER_STATUS,
+                        TYPE_AndruavMessage_MODULE_CAPABILITIES,
+                        TYPE_AndruavMessage_CAPABILITY_INVOKE,
+                        TYPE_AndruavMessage_CAPABILITY_RESULT,
+                        TYPE_AndruavMessage_MODULE_STATE})
+        ASSERT_TRUE(svIsServerBlockedMessageType(t));
+
+    // normal server traffic still passes: legacy GPIO + RemoteExecute and
+    // the permission-gated supervisor action the GCS fire now rides on
+    ASSERT_FALSE(svIsServerBlockedMessageType(TYPE_AndruavMessage_GPIO_ACTION));
+    ASSERT_FALSE(svIsServerBlockedMessageType(TYPE_AndruavMessage_RemoteExecute));
+    ASSERT_FALSE(svIsServerBlockedMessageType(TYPE_AndruavMessage_DE_Supervisor_Action));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // SU-02: de.package/2.1 - a static SDR-mast package (no fc_items, sensor steps)
 static const char* TEST_PKG_SENSOR = R"json(
 {
@@ -478,6 +511,7 @@ int main ()
     if (!test_event_name_mapping()) return 1;
     if (!test_bridge_actions())     return 1;
     if (!test_intermodule_only_types()) return 1;
+    if (!test_server_blocked_types())   return 1;
     if (!test_sensor_package())     return 1;
     if (!test_sensor_package_rejects()) return 1;
     if (!test_persisted_shape())    return 1;

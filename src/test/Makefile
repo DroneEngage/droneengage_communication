@@ -208,14 +208,23 @@ $(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_
 $(SV_PKG_TARGET): $(SV_PKG_OBJECTS) $(SV_PKG_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
-$(SV_OBJECTS): $(SV_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SOURCES) && \
-	mv sv_evidence.o sv_evidence_core.o && \
-	mv sv_package_model.o sv_package_model_core.o
+sv_package_model_core.o: $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
-$(SV_PKG_OBJECTS): $(SV_PKG_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_PKG_SOURCES) && \
-	mv sv_package_model.o sv_package_model_io.o
+sv_evidence_core.o: $(SRCDIR)/de_mission_supervisor/sv_evidence.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_core.o: $(SRCDIR)/de_mission_supervisor/sv_core.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_package_model_io.o: $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_package_io.o: $(SRCDIR)/de_mission_supervisor/sv_package_io.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_action_bridge.o: $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(SV_CORE_TEST_OBJECTS): $(SV_CORE_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_CORE_TEST_SOURCES)
@@ -234,8 +243,11 @@ $(SV_PKG_TEST_OBJECTS): $(SV_PKG_TEST_SOURCES)
 $(CAP_TARGET): $(CAP_OBJECTS) $(CAP_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(CAP_OBJECTS): $(CAP_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(CAP_SOURCES)
+de_capability_registry.o: $(SRCDIR)/de_broker/de_capability_registry.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+cap_schema.o: $(SRCDIR)/de_common/de_databus/cap_schema.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(CAP_TEST_OBJECTS): $(CAP_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(CAP_TEST_SOURCES)
@@ -244,9 +256,11 @@ $(CAP_TEST_OBJECTS): $(CAP_TEST_SOURCES)
 $(SV_DISPATCH_TARGET): $(SV_DISPATCH_OBJECTS) cap_schema.o $(SV_DISPATCH_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(SV_DISPATCH_OBJECTS): $(SV_DISPATCH_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_SOURCES) && \
-	mv sv_action_bridge.o sv_action_bridge_dsp.o
+sv_action_dispatch.o: $(SRCDIR)/de_mission_supervisor/sv_action_dispatch.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_action_bridge_dsp.o: $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(SV_DISPATCH_TEST_OBJECTS): $(SV_DISPATCH_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_TEST_SOURCES)
@@ -255,10 +269,14 @@ $(SV_DISPATCH_TEST_OBJECTS): $(SV_DISPATCH_TEST_SOURCES)
 $(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o $(SV_SENSOR_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
-$(SV_SENSOR_OBJECTS): $(SV_SENSOR_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SENSOR_SOURCES) && \
-	mv sv_package_model.o sv_package_model_sl.o && \
-	mv sv_evidence.o sv_evidence_sl.o
+sv_sensor_lane.o: $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_evidence_sl.o: $(SRCDIR)/de_mission_supervisor/sv_evidence.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_package_model_sl.o: $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(SV_SENSOR_TEST_OBJECTS): $(SV_SENSOR_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_SENSOR_TEST_SOURCES)
@@ -267,8 +285,8 @@ $(SV_SENSOR_TEST_OBJECTS): $(SV_SENSOR_TEST_SOURCES)
 $(EV_BUS_TARGET): $(EV_BUS_OBJECTS) $(EV_BUS_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -pthread
 
-$(EV_BUS_OBJECTS): $(EV_BUS_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_BUS_SOURCES)
+$(EV_BUS_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/bus/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(EV_BUS_TEST_OBJECTS): $(EV_BUS_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_BUS_TEST_SOURCES)
@@ -284,8 +302,8 @@ $(EV_FACTS_TEST_OBJECTS): $(EV_FACTS_TEST_SOURCES)
 $(EV_FLEET_TARGET): $(EV_FLEET_OBJECTS) $(EV_FLEET_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(EV_FLEET_OBJECTS): $(EV_FLEET_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_FLEET_SOURCES)
+$(EV_FLEET_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/bus/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(EV_FLEET_TEST_OBJECTS): $(EV_FLEET_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EV_FLEET_TEST_SOURCES)
@@ -295,8 +313,11 @@ $(EV_FLEET_TEST_OBJECTS): $(EV_FLEET_TEST_SOURCES)
 $(GEO_PROJ_TARGET): $(GEO_PROJ_OBJECTS) $(GEO_PROJ_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(GEO_PROJ_OBJECTS): $(GEO_PROJ_SOURCES)
-	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c $(GEO_PROJ_SOURCES)
+de_geo_projector.o: $(SRCDIR)/de_geo/de_geo_projector.cpp
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c -o $@ $<
+
+helpers.o: $(SRCDIR)/de_common/helpers/helpers.cpp
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c -o $@ $<
 
 $(GEO_PROJ_TEST_OBJECTS): $(GEO_PROJ_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(GEO_PROJ_TEST_SOURCES)
@@ -307,9 +328,14 @@ $(GEO_PROJ_TEST_OBJECTS): $(GEO_PROJ_TEST_SOURCES)
 $(PERM_TARGET): $(PERM_OBJECTS) $(PERM_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(PERM_OBJECTS): $(PERM_SOURCES)
-	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c $(PERM_SOURCES) && \
-	mv helpers.o helpers_perm.o
+andruav_permission_map.o: $(SRCDIR)/comm_server/andruav_permission_map.cpp
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+andruav_unit.o: $(SRCDIR)/comm_server/andruav_unit.cpp
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+helpers_perm.o: $(SRCDIR)/de_common/helpers/helpers.cpp
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c -o $@ $<
 
 $(PERM_TEST_OBJECTS): $(PERM_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -I../3rdparty -c $(PERM_TEST_SOURCES)
@@ -333,9 +359,10 @@ run-sv-sensor-lane: $(SV_SENSOR_TARGET)
 	./$(SV_SENSOR_TARGET)
 
 run-ev-bus: $(EV_BUS_TARGET)
-
-ev-facts: $(EV_FACTS_TARGET)
 	./$(EV_BUS_TARGET)
+
+run-ev-facts: $(EV_FACTS_TARGET)
+	./$(EV_FACTS_TARGET)
 
 run-ev-fleet: $(EV_FLEET_TARGET)
 	./$(EV_FLEET_TARGET)
@@ -351,8 +378,8 @@ run-permission-map: $(PERM_TARGET)
 $(WM_CORE_TARGET): $(WM_CORE_OBJECTS) $(WM_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
-$(WM_CORE_OBJECTS): $(WM_CORE_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(WM_CORE_SOURCES)
+$(WM_CORE_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/world/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(WM_CORE_TEST_OBJECTS): $(WM_CORE_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(WM_CORE_TEST_SOURCES)
@@ -371,8 +398,7 @@ $(SV_EVIDENCE_TARGET): $(EVIDENCE_OBJECTS) $(EVIDENCE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
 $(EVIDENCE_OBJECTS): $(EVIDENCE_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EVIDENCE_SOURCES) && \
-	mv sv_evidence.o sv_evidence_pure.o
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $(EVIDENCE_SOURCES)
 
 $(EVIDENCE_TEST_OBJECTS): $(EVIDENCE_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EVIDENCE_TEST_SOURCES)
@@ -387,8 +413,8 @@ run-sv-evidence: $(SV_EVIDENCE_TARGET)
 $(EXPR_TARGET): $(EXPR_OBJECTS) geo_core.o $(EXPR_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(EXPR_OBJECTS): $(EXPR_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EXPR_SOURCES)
+$(EXPR_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/expr/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(EXPR_TEST_OBJECTS): $(EXPR_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(EXPR_TEST_SOURCES)
@@ -401,8 +427,8 @@ run-expr: $(EXPR_TARGET)
 $(GEO_TARGET): $(GEO_OBJECTS) $(GEO_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
-$(GEO_OBJECTS): $(GEO_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(GEO_SOURCES)
+$(GEO_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/geo/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(GEO_TEST_OBJECTS): $(GEO_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(GEO_TEST_SOURCES)
@@ -431,8 +457,8 @@ run-de-inst: $(INST_TARGET)
 # P4B-05: the pure allocation assignment (shared conformance vectors with
 # the TS twin, alloc_vectors.json); same objects the instantiation test
 # links (expr + geo + canonical JSON + svSha256Hex/-lcrypto)
-$(ALLOC_OBJECTS): $(ALLOC_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(ALLOC_SOURCES)
+$(ALLOC_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/alloc/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(ALLOC_TEST_OBJECTS): $(ALLOC_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(ALLOC_TEST_SOURCES)
@@ -446,8 +472,8 @@ run-alloc: $(ALLOC_TARGET)
 # P4B-06: sector progress + takeover - the pure merge/rank/timing rules
 # (geo_core supplies geoDist) and the state machine's orphan, claim and
 # release behaviour on a hooked fake fleet
-$(TKO_OBJECTS): $(TKO_SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(TKO_SOURCES)
+$(TKO_OBJECTS): %.o: $(SRCDIR)/de_mission_supervisor/alloc/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
 
 $(TKO_TEST_OBJECTS): $(TKO_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(TKO_TEST_SOURCES)

@@ -430,6 +430,10 @@ class CSupervisor
         void opPrepare (const std::string& sender, const Json_de& cmd);
         void opStart (const std::string& sender, const Json_de& cmd);
         void opAbort (const std::string& sender, const Json_de& cmd);
+        /// P6-07: {a:"release", run, aid, index} - the GCS-initiated
+        /// sector reassignment (a voluntary sys.alloc.release on the
+        /// owner; a by_gcs orphan feed everywhere else)
+        void opRelease (const std::string& sender, const Json_de& cmd);
         void opStatus (const std::string& sender);
         /// a 1094 answer to the requesting GCS party
         void opReply (const std::string& target, const Json_de& ms);

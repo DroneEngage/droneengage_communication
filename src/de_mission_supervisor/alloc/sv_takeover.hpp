@@ -255,8 +255,9 @@ class CSvTakeover
 
         /// end-of-mission classification for one of our sectors —
         /// returns "" while alive, "skip" when the alloc layer already
-        /// released (claim lost), else the release reason, or "done"
-        /// when the sector completed (final progress instead)
+        /// released (claim lost, or the P6-07 operator release), else
+        /// the release reason, or "done" when the sector completed
+        /// (final progress instead)
         std::string endReason (Own& o, const Json_de& posture) noexcept;
 
         /// the own-sector check: a foreign 'remaining' claim that wins

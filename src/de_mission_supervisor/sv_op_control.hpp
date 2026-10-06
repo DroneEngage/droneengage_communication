@@ -15,9 +15,11 @@
  *   {a:"prepare", op, oh, run, bind:{party:role,...}, pkg, hash}
  *   {a:"start",   run, t_start, start_in_ms, start?:{role:mission}}
  *   {a:"abort",   run, why}
+ *   {a:"release", run, aid, index}                     (P6-07 sector reassign)
  *   {a:"status",  run}
  * Wire (unit -> GCS):
  *   {a:"ready", run, hash}   {a:"fail", run, why}   {a:"started", run}
+ *   {a:"released", run, aid, index}                    (P6-07)
  *   {a:"status", run, st, role, hash, armed}
  */
 
@@ -242,6 +244,15 @@ inline Json_de svOpReplyFail (const std::string& run, const std::string& why)
 inline Json_de svOpReplyStarted (const std::string& run)
 {
     return Json_de{{"a", "started"}, {"run", run}};
+}
+
+/// P6-07: the {a:"release"} accept - the sector was released locally or
+/// the request was fed into the takeover machinery (by_gcs orphan)
+inline Json_de svOpReplyReleased (const std::string& run,
+                                  const std::string& aid, const int index)
+{
+    return Json_de{{"a", "released"}, {"run", run},
+                   {"aid", aid}, {"index", index}};
 }
 
 inline Json_de svOpReplyStatus (const std::string& run, const std::string& st,

@@ -1301,6 +1301,179 @@ bool test_p4a11_op_end ()
 }
 
 
+// ------------------------------------------------------------------ P6-07
+
+// 1086 {a:"end_mission", lane:"sensor", mission:<id>}: the operator end
+// frees the slot whatever its state, running on_exit once
+bool test_p607_end_mission_running ()
+{
+    std::cout << "Testing: P6-07 end_mission frees a RUNNING slot..." << std::endl;
+
+    SvMission m = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+    SvExitAction xa; xa.action = "sdr.stop";
+    m.on_exit.push_back(xa);
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    ASSERT_EQ(lane.slotCount(), 1);
+
+    std::vector<SvCommand> cmds = lane.onEndMission("m1", 1000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 on_exit sdr.stop"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 slot freed"));
+    const SvCommand* x = firstOfKind(cmds, SvCmdKind::DISPATCH_ACTION);
+    ASSERT_TRUE(x != nullptr);
+    ASSERT_EQ(x->action, "sdr.stop");
+    ASSERT_EQ(x->action_id, "run1:s:m1:1:x0");
+    ASSERT_EQ(countKind(cmds, SvCmdKind::STATUS), 1);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // the freed slot stays free - no tick resurrects it
+    cmds = lane.onTick(999999);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a repeat mission parked in WAIT_REPEAT frees immediately - the
+// pacing branch of endPass is deliberately NOT what the operator gets
+bool test_p607_end_mission_repeat ()
+{
+    std::cout << "Testing: P6-07 end_mission frees a WAIT_REPEAT slot..." << std::endl;
+
+    SvMission m = sensorMission("w", 1,
+        {gateStep("g", "ev.sig", 600), emitStep("e", "w.report")},
+        {}, "repeat");
+    m.repeat_min_s = 30;
+    SvExitAction xa; xa.action = "sdr.stop";
+    m.on_exit.push_back(xa);
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    lane.onEvent("ev.sig", Json::object(), "test", 100);   // pass ends
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::WAIT_REPEAT);
+
+    std::vector<SvCommand> cmds = lane.onEndMission("w", 200);
+    // the operator end runs on_exit - a pacing end never does
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: w on_exit sdr.stop"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: w slot freed"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // past the pacing wake: no second pass, no report
+    cmds = lane.onTick(31000);
+    cmds = lane.onEvent("ev.sig", Json::object(), "test", 31100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::EMIT_EVENT), 0);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// freeing the claim holder rechecks suspended missions; ending a
+// SUSPENDED slot never re-runs the on_exit it already ran
+bool test_p607_end_mission_suspended ()
+{
+    std::cout << "Testing: P6-07 end_mission rechecks suspended slots..." << std::endl;
+
+    SvMission lo = sensorMission("lo", 1, {gateStep("g", "ev.x", 300)}, {"sdr"});
+    SvExitAction x3; x3.action = "sdr.stop"; lo.on_exit.push_back(x3);
+    SvMission hi = sensorMission("hi", 5, {gateStep("g", "ev.y", 600)}, {"sdr"});
+    SvExitAction x4; x4.action = "sdr.off"; hi.on_exit.push_back(x4);
+    SvPackage pkg = makePkg({lo, hi});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 1);
+    ASSERT_EQ(lane.slotCount(), 2);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::SUSPENDED);
+    ASSERT_TRUE(lane.slots()[0].exit_done);   // on_exit ran at suspension
+
+    // ending the holder frees its claim - lo resumes as a fresh pass
+    std::vector<SvCommand> cmds = lane.onEndMission("hi", 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: hi on_exit sdr.off"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: hi slot freed"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo resumed - claims free"));
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].mission->id == "lo");
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::RUNNING);
+
+    // the resumed pass re-arms on_exit - ending it dispatches once again
+    cmds = lane.onEndMission("lo", 200);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo on_exit sdr.stop"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a SUSPENDED slot ends without re-running the on_exit its suspension
+// already dispatched
+bool test_p607_end_mission_suspended_no_double_exit ()
+{
+    std::cout << "Testing: P6-07 end_mission of a suspended slot runs no on_exit..." << std::endl;
+
+    SvMission lo = sensorMission("lo", 1, {gateStep("g", "ev.x", 300)}, {"sdr"});
+    SvExitAction x3; x3.action = "sdr.stop"; lo.on_exit.push_back(x3);
+    SvMission hi = sensorMission("hi", 5, {gateStep("g", "ev.y", 600)}, {"sdr"});
+    SvPackage pkg = makePkg({lo, hi});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 1);
+    ASSERT_EQ(lane.slotCount(), 2);
+    ASSERT_TRUE(lane.slots()[0].state == SvSensorSlotState::SUSPENDED);
+
+    std::vector<SvCommand> cmds = lane.onEndMission("lo", 100);
+    ASSERT_FALSE(hasJournalContaining(cmds, "S: lo on_exit"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo slot freed"));
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].mission->id == "hi");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// no matching slot -> a journaled refusal + an ERROR_CMD for the GCS
+bool test_p607_end_mission_no_match ()
+{
+    std::cout << "Testing: P6-07 end_mission refuses an unknown mission..." << std::endl;
+
+    SvMission m = sensorMission("m1", 1, {gateStep("g", "ev.x", 600)});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    ASSERT_EQ(lane.slotCount(), 1);
+
+    std::vector<SvCommand> cmds = lane.onEndMission("ghost", 1000);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: end_mission ghost refused"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::ERROR_CMD)
+            ASSERT_TRUE(c.text.find("ghost") != std::string::npos);
+    // nothing was touched - the slot survives
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(lane.slots()[0].mission->id == "m1");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -1327,6 +1500,12 @@ int main ()
     if (!test_p4f02_fact_release())     return 1;
     if (!test_p4a10_cond_gates())       return 1;
     if (!test_p4a11_op_end())           return 1;
+
+    if (!test_p607_end_mission_running())        return 1;
+    if (!test_p607_end_mission_repeat())         return 1;
+    if (!test_p607_end_mission_suspended())      return 1;
+    if (!test_p607_end_mission_suspended_no_double_exit()) return 1;
+    if (!test_p607_end_mission_no_match())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

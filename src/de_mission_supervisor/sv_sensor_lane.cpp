@@ -381,6 +381,43 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
 }
 
 
+std::vector<SvCommand> CSensorLane::onEndMission (const std::string& mission_id,
+                                                  const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+
+    // P6-07: an operator end frees the slot whatever its state -
+    // RUNNING mid-pass, SUSPENDED on a lost claim, or parked in
+    // WAIT_REPEAT (endPass's "repeat" branch is deliberately NOT
+    // reused: the operator ends the mission, not just the pass)
+    for (int i = 0; i < (int) m_slots.size(); ++i)
+    {
+        SvSensorSlot& s = m_slots[i];
+        if (s.mission == nullptr || s.mission->id != mission_id) continue;
+        if (!s.exit_done)
+        {
+            dispatchOnExit(s, cmds);
+            s.exit_done = true;
+        }
+        cmds.push_back(SvCommand::journal("S: " + mission_id +
+                " slot freed (operator)"));
+        m_slots.erase(m_slots.begin() + i);
+        cmds.push_back(SvCommand::status());
+        // the freed slot released its claims - suspended missions resume
+        recheckSuspended(now_ms, cmds);
+        return cmds;
+    }
+
+    cmds.push_back(SvCommand::journal("S: end_mission " + mission_id +
+            " refused - no such slot"));
+    SvCommand e = SvCommand::error("sensor mission '" + mission_id +
+            "' refused: no such sensor slot");
+    e.severity = 4;     // NOTIFICATION_TYPE_WARNING
+    cmds.push_back(e);
+    return cmds;
+}
+
+
 std::vector<SvCommand> CSensorLane::onActionResult (const std::string& action_id,
                                                     const bool ok,
                                                     const std::string& err,

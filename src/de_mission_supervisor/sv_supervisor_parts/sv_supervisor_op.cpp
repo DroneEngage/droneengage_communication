@@ -9,9 +9,17 @@ void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
 {
     if (!cmd.is_object()) return;
     const std::string a = cmd.value("a", "");
+    // P6-07 (U5): every mutating operator input is audited here, before
+    // any refusal path returns - an attempt the engine rejects is still
+    // on record. "status" is a pure query; "release" journals its
+    // aid:index target inside opRelease.
+    if (a == "prepare" || a == "start" || a == "abort")
+        journalAppend("OPERATOR " + a + " by " +
+                      (sender.empty() ? std::string("local") : sender));
     if (a == "prepare")      opPrepare(sender, cmd);
     else if (a == "start")   opStart(sender, cmd);
     else if (a == "abort")   opAbort(sender, cmd);
+    else if (a == "release") opRelease(sender, cmd);
     else if (a == "status")  opStatus(sender);
     else
         errorToGcs("unknown op-control action '" + a + "'");
@@ -350,6 +358,90 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
         execCommands(cmds);
     // ABORT is idempotent: answer even when the run is already gone
     opReply(sender, Json_de{{"a", "aborted"}, {"run", run}, {"why", why}});
+}
+
+
+void CSupervisor::opRelease (const std::string& sender, const Json_de& cmd)
+{
+    // P6-07: {a:"release", run, aid, index} - the GCS-initiated sector
+    // reassignment (P4B-06 review). On the sector owner this is exactly
+    // a voluntary sys.alloc.release by the owner: the release envelope
+    // goes out, the sector mission withdraws through its end_state and
+    // the takeover runs. On every other receiving unit the same input
+    // feeds the local takeover machinery with by_gcs - claim-table
+    // divergence never leaves a stale owner.
+    const std::string run = cmd.value("run", "");
+    const std::string aid = cmd.value("aid", "");
+    const int index = (cmd.contains("index") && cmd["index"].is_number())
+                    ? cmd["index"].get<int>() : -1;
+    journalAppend("OPERATOR release " + aid + ":" + std::to_string(index) +
+                  " by " + (sender.empty() ? std::string("local") : sender));
+    if (aid.empty() || index < 0)
+    {
+        opReply(sender, svOpReplyFail(run, "release needs aid and index"));
+        return;
+    }
+
+    const int64_t now = nowMs();
+    std::vector<SvCommand> cmds;
+    std::string fail_why;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // the same run validation opAbort applies: an empty run matches,
+        // a mismatched one fails
+        const std::string cur =
+            !m_op_run_id.empty() ? m_op_run_id :
+            (m_op_prepare.active ? m_op_prepare.run_id : m_op_sched.run_id);
+        if (!run.empty() && run != cur && run != m_core.runId())
+            fail_why = "wrong run";
+        else if (!m_alloc.releaseSector(aid, index, (uint64_t) now, cmds))
+        {
+            // not the owner (or a stale table): feed the takeover machine
+            // anyway - by_gcs orphans the sector without waiting for the
+            // owner's envelope (alloc_progress.cpp: svAllocReleaseAccept)
+            std::string owner;
+            const auto it = m_alloc.states().find(aid);
+            if (it != m_alloc.states().end())
+            {
+                const auto cl = it->second.claims.find(index);
+                if (cl != it->second.claims.end() && cl->second.is_object())
+                    owner = cl->second.value("party", "");
+                // the claim envelope may never have arrived - the assign
+                // still names the sector's owner (svAllocReleaseAccept
+                // drops an empty party even under by_gcs)
+                if (owner.empty() &&
+                    it->second.assign.is_object() &&
+                    it->second.assign.contains("sectors") &&
+                    it->second.assign["sectors"].is_array())
+                    for (const Json_de& s : it->second.assign["sectors"])
+                        if (s.is_object() && s.value("index", -1) == index)
+                        {
+                            owner = s.value("party", "");
+                            break;
+                        }
+            }
+            const Json_de rel = {{"aid", aid}, {"index", index},
+                                 {"party", owner},
+                                 {"done", Json_de::array()},
+                                 {"reason", "operator"}};
+            m_takeover.noteRelease(rel, sender, /*by_gcs*/ true,
+                                   (uint64_t) now);
+            m_alloc.onEnvelope("sys.alloc.release", rel, (uint64_t) now, cmds);
+            takeoverRunLocked(cmds);
+        }
+        else
+        {
+            m_persist_dirty = true;
+            takeoverRunLocked(cmds);
+        }
+    }
+    if (!fail_why.empty())
+    {
+        opReply(sender, svOpReplyFail(run, fail_why));
+        return;
+    }
+    execCommands(cmds);
+    opReply(sender, svOpReplyReleased(run, aid, index));
 }
 
 

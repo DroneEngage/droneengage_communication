@@ -386,6 +386,11 @@ class CSupervisorCore
         /// end_state like a normal completion
         std::vector<SvCommand> onMissionWithdrawn (const std::string& mission_id,
                                                    const int64_t now_ms);
+        /// P6-07: the operator's {a:"end_mission"} - the active (or
+        /// ACTIVATING) mission ends through the normal completion path:
+        /// end_state applies and the preemption stack resumes. Refused
+        /// (ERROR_CMD) when no mission is active/activating.
+        std::vector<SvCommand> onMissionEndedByOperator (const int64_t now_ms);
         /// the instantiation ctx for a stored event envelope:
         /// {event,target,self,op} — the same shape instCtx builds for a
         /// live trigger; used by the allocation spec expressions

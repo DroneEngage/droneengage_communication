@@ -3560,6 +3560,29 @@ std::vector<SvCommand> CSupervisorCore::onMissionWithdrawn (
 }
 
 
+std::vector<SvCommand> CSupervisorCore::onMissionEndedByOperator (
+        const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    // P6-07: {a:"end_mission"} - refused while no mission is flying;
+    // the same ACTIVE/ACTIVATING gate onMissionWithdrawn applies
+    if (m_active_mission.empty() ||
+        (m_mission_state != SvMissionState::ACTIVE &&
+         m_mission_state != SvMissionState::ACTIVATING))
+    {
+        cmds.push_back(SvCommand::error("end_mission rejected: "
+                                        "no active mission"));
+        return finish(std::move(cmds));
+    }
+    cmds.push_back(SvCommand::journal("mission " + m_active_mission +
+                                      " ended by operator"));
+    // the same path a natural completion takes: end_state applies and
+    // the preemption stack resumes
+    completeActiveMission(now_ms, cmds);
+    return finish(std::move(cmds));
+}
+
+
 // ---------------------------------------------------------------- stack / ids
 
 std::vector<SvCommand> CSupervisorCore::pushFrame (const SvFrame& frame)

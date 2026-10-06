@@ -115,6 +115,7 @@ struct AllocHarness
     std::vector<Json>  activations;          // {mid,alloc}
     std::vector<std::string> withdrawals;
     bool approval_pending = false;           // approval_pending() answer
+    Json  sector_done_result;                // sector_done() answer (P6-07)
 
     AllocHarness ()
     {
@@ -164,6 +165,10 @@ struct AllocHarness
         };
         h.self_party = [this] () { return self_party; };
         h.flight_capable = [] () { return true; };
+        h.sector_done = [this] (const std::string&, int)
+        {
+            return sector_done_result;
+        };
         alloc.bind(h);
     }
 
@@ -453,6 +458,60 @@ void smTestApprovalPausesStall ()
     CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
 }
 
+/// P6-07: the operator {a:"release"} on the sector owner - the real
+/// sys.alloc.release (reason "operator", done from the takeover
+/// snapshot), the sector mission withdrawn, the state parked
+/// DONE/"released" so nothing retries or re-releases it
+void smTestOperatorRelease ()
+{
+    AllocHarness h;
+    h.sector_done_result = Json{{"done", Json::array({1, 2})},
+                                {"total", 4}};
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    h.alloc.onEnvelope("sys.alloc.assign", assignFor("a1", "u1", 2),
+                       1200, cmds);
+    CHECK_TRUE(h.alloc.states().at("a1").phase == alloc::SvAllocPhase::CLAIMED);
+
+    // not ours: an unknown aid or a foreign sector index refuses,
+    // nothing leaves the bus
+    CHECK_TRUE(h.alloc.releaseSector("ghost", 0, 1300, cmds) == false);
+    CHECK_TRUE(h.alloc.releaseSector("a1", 7, 1300, cmds) == false);
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 0);
+
+    // the owner release: envelope + withdrawal + DONE/"released"
+    h.active = "search|e1";
+    CHECK_TRUE(h.alloc.releaseSector("a1", 0, 1400, cmds) == true);
+    CHECK_TRUE(h.journaled("RELEASE a1 index 0 by operator"));
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+    for (const Json& e : h.published)
+        if (e["n"] == "sys.alloc.release")
+        {
+            CHECK_TRUE(e["p"]["aid"] == "a1");
+            CHECK_TRUE(e["p"]["index"] == 0);
+            CHECK_TRUE(e["p"]["party"] == "u1");
+            CHECK_TRUE(e["p"]["reason"] == "operator");
+            CHECK_TRUE(e["p"]["done"] == Json::array({1, 2}));
+        }
+    CHECK_TRUE(h.withdrawals.size() == 1);
+    CHECK_TRUE(h.withdrawals[0] == "search|e1");
+    const auto& st = h.alloc.states().at("a1");
+    CHECK_TRUE(st.phase == alloc::SvAllocPhase::DONE);
+    CHECK_TRUE(st.outcome == "released");
+    CHECK_TRUE(st.claimed == false);
+
+    // DONE stops the retry/stall machinery - a long tick range emits
+    // no second release and re-activates nothing
+    for (uint64_t t = 2000; t < 260000; t += 1000) h.alloc.onTick(t, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+    CHECK_TRUE(h.activations.size() == 1);
+
+    // the same input again is a no-op refusal
+    CHECK_TRUE(h.alloc.releaseSector("a1", 0, 300000, cmds) == false);
+    CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
+}
+
 int smMain ()
 {
     const int before = g_failures;
@@ -466,6 +525,7 @@ int smMain ()
     smTestClaimKeepsLowerParty();
     smTestFirstBidWins();
     smTestApprovalPausesStall();
+    smTestOperatorRelease();
     std::cout << (g_failures == before ? "PASS" : "FAIL")
               << " alloc state machine" << std::endl;
     return g_failures == before ? 0 : 1;

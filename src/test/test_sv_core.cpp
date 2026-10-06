@@ -5027,6 +5027,163 @@ bool test_p4b09_template_approval ()
 }
 
 
+// ------------------------------------------------------------------ P6-07
+
+// 1086 {a:"end_mission"}: the operator end rides the normal completion
+// path - operator journal, mission end_state, stack resume, idle refusal
+bool test_p607_end_mission_active ()
+{
+    std::cout << "Testing: P6-07 end_mission ends the active mission..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    std::vector<SvCommand> cmds = sv.onMissionEndedByOperator(300);
+    // the operator line is distinct from the claim-loss withdrawal text
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main ended by operator"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+    ASSERT_EQ(sv.activeMissionId(), "");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::STATUS), 1);
+    // end_state "hold" is silent on the wire (the FC already holds)
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// a preempted mission on the stack resumes at its saved seq
+bool test_p607_end_mission_resumes_stack ()
+{
+    std::cout << "Testing: P6-07 end_mission resumes the preempted mission..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    // hi (20) preempts main at seq 2
+    std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 300);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack().size(), 1u);
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+    ASSERT_EQ(sv.stack()[0].resume_seq, 2);
+    confirmGoto(sv, cmds, 11, 400);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    // the operator end completes hi and pops main back at seq 2
+    cmds = sv.onMissionEndedByOperator(500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi ended by operator"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi completed"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "resume main at seq 2"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) ASSERT_EQ(c.seq, 2);
+    ASSERT_TRUE(sv.stack().empty());
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// end_state "land"/"rtl" issues the NavMode when the stack is empty
+bool test_p607_end_mission_end_state ()
+{
+    std::cout << "Testing: P6-07 end_mission applies the mission end_state..." << std::endl;
+
+    Json j = Json::parse(TEST_PACKAGE_P207);
+    j["missions"]["hi"]["end_state"] = "land";
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(j));
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    // complete main naturally: release the drop gate, fly to end.hold
+    sv.onFcCurrent(3, 300);
+    sv.onFcCurrent(4, 400);
+    sv.onFcCurrent(5, 500);                         // gate.hold arms
+    cmds = sv.onEvent("drop.ready", Json::object(), "", 600);
+    sv.onNavResult(sv.pendingNavId(), true, "", 700);
+    sv.onFcCurrent(7, 800);
+    cmds = sv.onFcCurrent(8, 900);                  // end.hold completes
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(sv.stack().empty());
+
+    // hi activates on the idle lane - nothing to preempt, empty stack
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 1000);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_TRUE(sv.stack().empty());
+    confirmGoto(sv, cmds, 11, 1100);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+    // the operator end with an empty stack applies end_state "land"
+    cmds = sv.onMissionEndedByOperator(1200);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi ended by operator"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "end_state land -> NavMode"));
+    const SvCommand* mode = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(mode != nullptr);
+    ASSERT_EQ(mode->name, "land");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(sv.activeMissionId(), "");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// no active/activating mission -> refused
+bool test_p607_end_mission_idle_refused ()
+{
+    std::cout << "Testing: P6-07 end_mission refused while idle..." << std::endl;
+
+    // no package at all
+    {
+        CSupervisorCore sv;
+        const std::vector<SvCommand> cmds = sv.onMissionEndedByOperator(0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        ASSERT_EQ(cmds[0].text.find("no active mission") != std::string::npos,
+                  true);
+    }
+
+    // RUNNING but the nav lane is idle (mission already completed)
+    {
+        CSupervisorCore sv;
+        const int nav_id = startP207RunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(2, 200);
+        std::vector<SvCommand> cmds = sv.onMissionEndedByOperator(300);
+        ASSERT_EQ(sv.activeMissionId(), "");
+        cmds = sv.onMissionEndedByOperator(400);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        for (const SvCommand& c : cmds)
+            if (c.kind == SvCmdKind::ERROR_CMD)
+                ASSERT_TRUE(c.text.find("no active mission") !=
+                            std::string::npos);
+        // a pure refusal mutates nothing -> no PERSIST
+        ASSERT_EQ(countKind(cmds, SvCmdKind::PERSIST), 0);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -5126,6 +5283,11 @@ int main ()
     if (!test_p4b09_launch_gate())                return 1;
     if (!test_p4b09_action_gate())                return 1;
     if (!test_p4b09_template_approval())          return 1;
+
+    if (!test_p607_end_mission_active())          return 1;
+    if (!test_p607_end_mission_resumes_stack())   return 1;
+    if (!test_p607_end_mission_end_state())       return 1;
+    if (!test_p607_end_mission_idle_refused())    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

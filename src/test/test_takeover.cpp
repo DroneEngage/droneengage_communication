@@ -811,6 +811,101 @@ void smTestIsolatedNeverOrphansOrClaims ()
     CHECK_TRUE(h.publishCount("sys.alloc.claim") == 1);
 }
 
+/* ---- P6-07: the operator release (1094 {a:"release"}) --------------- */
+
+// by_gcs accepts the release without waiting for the owner's envelope -
+// claim-table divergence never leaves a stale owner behind
+void smTestGcsReleaseOrphans ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    h.tko.noteClaim(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                         {"part", "origin"}}, "u5");
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0})}, {"total", 2},
+                            {"t", 900}});
+
+    // the same input rejected without by_gcs when the party isn't the
+    // recorded owner (u9), accepted by_gcs - like a GCS release would be
+    h.tko.noteRelease(Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"},
+                           {"done", Json::array()}, {"reason", "operator"}},
+                      "gcs", false, 950);
+    h.drain();
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == false);
+
+    h.tko.noteRelease(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                           {"done", Json::array({0})},
+                           {"reason", "operator"}},
+                      "gcs", true, 1000);
+    h.drain();
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == true);
+    CHECK_TRUE(h.journaled("RELEASE a1:0 by u5 (operator)"));
+
+    // the takeover runs: rank 1 claims immediately, skipping the done lane
+    h.tick(1000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 1);
+    const SvTkoCommand* claim = h.lastPublish("sys.alloc.claim");
+    CHECK_TRUE(claim != nullptr);
+    CHECK_TRUE((*claim).payload["part"] == "remaining");
+    CHECK_TRUE((*claim).payload["skip"] == Json::array({0}));
+}
+
+// the owner's own sector ended through CSvAlloc::releaseSector leaves a
+// DONE/"released" state - endReason must classify it as already released
+// (skip), or the tick would emit a SECOND sys.alloc.release
+void smTestOperatorReleaseSkipsSecondEmit ()
+{
+    // released: skip - no second release, no complete emit
+    {
+        TkoHarness h;
+        h.self = "u1";
+        h.states["a1"] = claimedState("a1", "search", "u1", 0, "search|e1");
+        h.posture["mission"] = "ACTIVE";
+        h.posture["active"] = "search|e1";
+        h.lane_counts["search|e1"] = 1;
+        h.steps[1] = "gen:lane0_a";
+        h.steps[2] = "gen:lane0_b";
+
+        h.tko.onReached(1, 1000);
+        h.tko.onReached(2, 1100);
+        h.drain();
+        CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);
+
+        // the operator release already went out via CSvAlloc; the
+        // sector mission is gone and the state parked DONE/"released"
+        h.posture["mission"] = "NONE";
+        h.posture["active"] = "";
+        h.states["a1"].claimed = false;
+        h.states["a1"].phase = alloc::SvAllocPhase::DONE;
+        h.states["a1"].outcome = "released";
+        h.tick(2000);
+        CHECK_TRUE(h.publishCount("sys.alloc.release") == 0);
+        CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);
+    }
+
+    // control: a plain terminal outcome still emits through this layer
+    {
+        TkoHarness h;
+        h.self = "u1";
+        h.states["a1"] = claimedState("a1", "search", "u1", 0, "search|e1");
+        h.posture["mission"] = "ACTIVE";
+        h.posture["active"] = "search|e1";
+        h.tick(1000);
+
+        h.posture["mission"] = "NONE";
+        h.posture["active"] = "";
+        h.states["a1"].claimed = false;
+        h.states["a1"].phase = alloc::SvAllocPhase::DONE;
+        h.states["a1"].outcome = "stalled";
+        h.tick(2000);
+        CHECK_TRUE(h.publishCount("sys.alloc.release") == 1);
+        CHECK_TRUE(h.journaled("RELEASE a1:0 (stalled)"));
+    }
+}
+
 } // anonymous namespace
 
 
@@ -837,6 +932,8 @@ int main ()
     smTestNoOrphanWithoutLost();
     smTestOwnerBackBeforeClaimClearsOrphan();
     smTestIsolatedNeverOrphansOrClaims();
+    smTestGcsReleaseOrphans();
+    smTestOperatorReleaseSkipsSecondEmit();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " takeover" << std::endl;

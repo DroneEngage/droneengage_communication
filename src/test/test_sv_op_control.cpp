@@ -166,6 +166,23 @@ bool test_reply_shapes ()
     return true;
 }
 
+// --------------------------------------------------------------- release (P6-07)
+
+bool test_release_reply_shape ()
+{
+    // {a:"release", run, aid, index} is answered by {a:"released"} -
+    // the accept means "released locally" on the owner and "fed to the
+    // takeover machinery" on every other unit
+    const Json_de r = svOpReplyReleased("r1", "a1", 3);
+    ASSERT_EQ(r["a"], "released");
+    ASSERT_EQ(r["run"], "r1");
+    ASSERT_EQ(r["aid"], "a1");
+    ASSERT_EQ(r["index"], 3);
+    ASSERT_EQ(r.dump(),
+              "{\"a\":\"released\",\"aid\":\"a1\",\"index\":3,\"run\":\"r1\"}");
+    return true;
+}
+
 
 int main ()
 {
@@ -177,6 +194,7 @@ int main ()
         {"schedule_fleet_time",        test_schedule_fleet_time},
         {"schedule_relative",          test_schedule_relative},
         {"reply_shapes",               test_reply_shapes},
+        {"release_reply_shape",        test_release_reply_shape},
     };
     int passed = 0, total = 0;
     for (const auto& t : tests)

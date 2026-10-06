@@ -722,6 +722,16 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             m_status_dirty = true;
     }
 
+    // P6-07 (U5): every mutating operator input is audited here, before
+    // any refusal path can return early - an attempt the engine rejects
+    // is still on record. The pure queries (status/plan/journal) are not
+    // journaled; "end_mission" journals its resolved target in-branch.
+    if (a == "start" || a == "stop" || a == "pause" || a == "resume" ||
+        a == "activate" || a == "fire" || a == "guided" ||
+        a == "guided_end" || a == "clear")
+        journalAppend("OPERATOR " + a + " by " +
+                      (sender.empty() ? std::string("local") : sender));
+
     if (a == "start")
     {
         if (!isV2())
@@ -971,6 +981,45 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             deleteRunFile();          // P2-11: clear kills the run too
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             m_resync.active = false;
+        }
+    }
+    else if (a == "end_mission")
+    {
+        // P6-07: {a:"end_mission"} ends the nav lane's active mission
+        // through the normal completion path (end_state applies, the
+        // preemption stack resumes); {a:"end_mission", lane:"sensor",
+        // mission:<id>} ends that sensor slot - its on_exit runs once
+        // and the slot frees even when parked on a "repeat" pacing.
+        // A refusal rides an ERROR_CMD to the GCS.
+        if (cmd.value("lane", "") == "sensor")
+        {
+            const std::string mid = cmd.value("mission", "");
+            journalAppend("OPERATOR end_mission " +
+                          (mid.empty() ? std::string("?") : mid) +
+                          " by " +
+                          (sender.empty() ? std::string("local") : sender));
+            if (mid.empty())
+            {
+                errorToGcs("end_mission needs 'mission' for lane 'sensor'");
+                return;
+            }
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_sensor_lane.onEndMission(mid, now);
+            if (!cmds.empty()) m_persist_dirty = true;
+        }
+        else
+        {
+            std::string cur_id;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                cur_id = m_core.activeMissionId();
+            }
+            journalAppend("OPERATOR end_mission " +
+                          (cur_id.empty() ? std::string("-") : cur_id) +
+                          " by " +
+                          (sender.empty() ? std::string("local") : sender));
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            cmds = m_core.onMissionEndedByOperator(now);
         }
     }
     else if (a == "status")

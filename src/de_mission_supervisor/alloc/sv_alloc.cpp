@@ -545,6 +545,33 @@ void CSvAlloc::loseClaim (SvAllocState& st, const std::string& winner,
 }
 
 
+bool CSvAlloc::releaseSector (const std::string& aid, const int index,
+                              const uint64_t now_ms,
+                              std::vector<SvCommand>& cmds)
+{
+    (void) now_ms;
+    SvAllocState* st = find(aid);
+    if (st == nullptr || !st->claimed || st->my_sector != index ||
+        st->phase == SvAllocPhase::DONE)
+        return false;           // not ours - the caller orphans instead
+    journalLine("RELEASE", st->aid + " index " + std::to_string(index) +
+                " by operator");
+    publishRelease(*st, "operator");
+    st->claimed = false;
+    if (m_hooks.active_mission && m_hooks.withdraw &&
+        m_hooks.active_mission() == st->instance_key)
+    {
+        std::vector<SvCommand> wc = m_hooks.withdraw(st->instance_key);
+        cmds.insert(cmds.end(), wc.begin(), wc.end());
+    }
+    st->phase   = SvAllocPhase::DONE;
+    // P6-07: "released" tells the takeover's endReason this sector was
+    // already released - a second sys.alloc.release must never go out
+    st->outcome = "released";
+    return true;
+}
+
+
 /* ================================================================== *
  *  coordinator helpers                                                *
  * ================================================================== */

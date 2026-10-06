@@ -161,6 +161,16 @@ public:
     /// Coordinator deadlines, the deterministic fallback, activation retries.
     void onTick (uint64_t now_ms, std::vector<SvCommand>& cmds);
 
+    /// P6-07: the 1094 {a:"release"} operator input on the sector owner -
+    /// handled exactly like a lost claim with no winner: the real
+    /// sys.alloc.release goes out (reason "operator", done from the
+    /// takeover snapshot), the sector mission withdraws through its
+    /// end_state, and the state parks DONE/"released" so activation
+    /// retries stop (and the takeover layer never re-releases it).
+    /// Returns false when this unit does not hold (aid, index).
+    bool releaseSector (const std::string& aid, int index,
+                        uint64_t now_ms, std::vector<SvCommand>& cmds);
+
     /// run end / package unload — every allocation dies with the package
     void reset ();
 

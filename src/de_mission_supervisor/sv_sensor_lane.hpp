@@ -155,6 +155,14 @@ class CSensorLane
                                            const int64_t now_ms,
                                            const SvEventMeta& meta = SvEventMeta());
 
+        /// P6-07: the operator's {a:"end_mission", lane:"sensor"} - ends
+        /// the slot holding mission_id (any state: RUNNING, SUSPENDED or
+        /// a parked WAIT_REPEAT), running on_exit once and freeing the
+        /// slot unconditionally; a suspended slot whose claims free up
+        /// resumes. Refuses with an ERROR_CMD when no slot matches.
+        std::vector<SvCommand> onEndMission (const std::string& mission_id,
+                                             const int64_t now_ms);
+
         /// a capability-invoke result (6544 or the timeout path) for a
         /// pending do step.
         std::vector<SvCommand> onActionResult (const std::string& action_id,

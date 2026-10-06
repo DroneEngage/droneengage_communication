@@ -685,7 +685,10 @@ std::string CSvTakeover::endReason (Own& o, const Json_de& post) noexcept
         if (it != states.end() && it->second.phase == alloc::SvAllocPhase::DONE)
         {
             const std::string out = it->second.outcome;
-            if (out == "lost") return "skip";   // loseClaim already released
+            // "released" (P6-07) skips like "lost": the operator release
+            // already emitted the real sys.alloc.release - returning the
+            // outcome here would emit a SECOND release for our own sector
+            if (out == "lost" || out == "released") return "skip";
             if (out == "done") return "done";
             if (!out.empty()) return out;       // "stalled" | "error" | ...
         }

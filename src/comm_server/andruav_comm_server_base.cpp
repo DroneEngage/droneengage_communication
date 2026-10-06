@@ -57,10 +57,9 @@ void CAndruavCommServerBase::turnOnOff(const bool on_off, const uint32_t duratio
         
         CAndruavFacade::getInstance().API_sendCommunicationLineStatus(std::string(), false);
     
-        // Fire OFFLINE_REQUEST event — this is a user-requested disconnect, not an error.
-        Json_de event_msg = {{"d", DRONE_COMM_LINE_OFFLINE_REQUEST}};
-        CAndruavCommServerManager::getInstance().API_sendCMD(
-            std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
+        // Fire OFFLINE_REQUEST event — this is a user-requested disconnect,
+        // not an error. GF-02: unit-local only - it no longer rides the
+        // comm server to other units.
         if (de::mission_supervisor::CSupervisor::getInstance().isV2())
         {
             // v2 engine owns events while a package is loaded (P2-10:

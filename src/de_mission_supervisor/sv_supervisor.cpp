@@ -185,6 +185,16 @@ void CSupervisor::init ()
         std::cout << _INFO_CONSOLE_TEXT << "Supervisor: sv_force_paged - "
                   << "paged mission mode" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    // GF-02: "v1_missions" (default true) - false rejects v1 mission
+    // uploads entirely; a v1 wait on another unit's event can never
+    // release now that Sync_EventFire stays unit-local
+    m_cfg_v1_missions = !jsonConfig.contains("v1_missions") ||
+                        !jsonConfig["v1_missions"].is_boolean() ||
+                        jsonConfig["v1_missions"].get<bool>();
+    if (!m_cfg_v1_missions)
+        std::cout << _INFO_CONSOLE_TEXT << "Supervisor: v1_missions - "
+                  << "v1 mission uploads rejected" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+
     // P4B-09: the site switch for controlled ground launches - default
     // OFF. A start:"ground"+auto_launch role still needs a granted
     // launch approval; this only admits the launch path at all
@@ -1882,6 +1892,16 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         return false;
     }
 
+    // GF-02: "v1_missions": false disables the v1 upload path entirely -
+    // cross-unit events are fleet-bus-only, so a v1 wait on another
+    // unit's event could never release anyway
+    if (!is_clear && !m_cfg_v1_missions)
+    {
+        journalAppend("v1 mission upload rejected: v1_missions disabled");
+        errorToGcs("v1 missions disabled: use a v2 package");
+        return true;
+    }
+
     if (!isV2()) return false;
 
     const bool from_server = (sender == ANDRUAV_PROTOCOL_SENDER_COMM_SERVER);
@@ -2764,7 +2784,6 @@ void CSupervisor::emitEvent (const SvCommand& c)
     }
 
     const std::string wire_name = svEventWireName(c.name);
-    const bool v1_wire = (wire_name != c.name);   // "v1.<int>" -> "<int>"
 
     bool fleet = false;
     {
@@ -2772,7 +2791,6 @@ void CSupervisor::emitEvent (const SvCommand& c)
         fleet = m_core.hasPackage() && m_core.package().has_fleet;
     }
 
-    std::string eid;
     if (fleet)
     {
         // P4A-04: the emit goes out as a 1090 envelope to _GD_ (units +
@@ -2780,9 +2798,7 @@ void CSupervisor::emitEvent (const SvCommand& c)
         // the bus drain - the same path a remote event takes
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            const Json_de wire = m_bus.publish(c.name, c.payload);
-            if (wire.contains("ms"))
-                eid = wire["ms"].value("id", std::string());
+            m_bus.publish(c.name, c.payload);
         }
         drainBus();
     }
@@ -2812,20 +2828,12 @@ void CSupervisor::emitEvent (const SvCommand& c)
     }
     Json_de ms = {{"d", wire_name}, {"n", c.nonce}, {"sc", op}, {"ed", c.payload}};
 
-    const bus::EvEmitLegs legs = bus::evEmitLegs(fleet, v1_wire);
-
-    // 2. own modules (needs the fixed forwardCommandsToModules) - on
-    //    fleet packages too: the bus replaces only the inter-unit leg
-    if (legs.to_modules)
+    // 2. own modules (needs the fixed forwardCommandsToModules) - the
+    //    only leg left after GF-02: events cross units on the 1090
+    //    fleet bus, never on Sync_EventFire
+    if (bus::evEmitLegs().to_modules)
         de::comm::CUavosModulesManager::getInstance().forwardCommandsToModules(
             TYPE_AndruavMessage_Sync_EventFire, ms);
-
-    // 3. other units: Sync_EventFire without a fleet package; with one,
-    //    only a v1-named emit also rides it (pre-P4A peers' FC gates),
-    //    tagged with the envelope id so fleet peers skip the twin
-    if (legs.to_units)
-        sendLegacyEventTwin(wire_name, c.nonce, op, c.payload,
-                            legs.tag_event_id ? eid : std::string());
 }
 
 

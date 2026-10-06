@@ -189,6 +189,15 @@ bool CMissionManagerBase::extractPlanModule (const Json_de& plan)
         ? plan["plan_hash"].get<std::string>() : "";
     m_plan_report_pending = (m_applied_plan_hash.empty() == false);
 
+    // GF-02: event-wait items still release on this unit's own events,
+    // but another unit's Sync_EventFire no longer reaches them
+    if (!new_module_missions_by_de_events.empty())
+    {
+        de::andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
+            std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_WARNING,
+            "events from other units no longer reach v1 missions");
+    }
+
     #ifdef DDEBUG
     std::cout << "m_module_missions:" << m_module_missions.size() << "  m_module_missions_by_de_events:" << m_module_missions_by_de_events.size() << std::endl;
     #endif
@@ -297,18 +306,11 @@ void CMissionManagerBase::fireWaitingCommands (const std::string de_event_sid, c
             {
                 m_events_being_fired.insert(ef);
 
-                // Broadcast to other units so they can trigger their own waiting logical waypoints.
-                // "n" is a fresh nonce so receivers can drop duplicate deliveries;
-                // "sc" carries the plan event scope when one is set.
-                Json_de event_msg = {{"d", ef}, {"n", makeEventNonce()}};
-                if (m_event_scope.empty() == false)
-                {
-                    event_msg["sc"] = m_event_scope;
-                }
-                de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
-                    std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
+                // GF-02: chained events stay on the unit - a remote unit
+                // no longer acts on Sync_EventFire, so there is nothing
+                // to broadcast.
 
-                // Also trigger local logical waypoints waiting on this event.
+                // Trigger local logical waypoints waiting on this event.
                 fireWaitingCommands(ef);
                 m_events_being_fired.erase(ef);
             }

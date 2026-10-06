@@ -120,18 +120,7 @@ typedef std::map <std::string, std::unique_ptr<std::map
                               <MODULE_CAMERA_ENTRY>>>> MODULE_CAMERA_LIST;
 
 
-/**
- * @brief outcome of dispatchDroneEvent. accepted: the event passed
- * acceptExternalEvent (not a duplicate, in scope) - only an accepted
- * event may be forwarded to its namespace owner (GE-06).
- * fleet_republished: the P4A-04 bus republished it as a 1090 envelope,
- * so the caller must not broadcast the legacy message too.
- */
-typedef struct DRONE_EVENT_DISPATCH_TAG
-{
-    bool accepted           = false;
-    bool fleet_republished  = false;
-} DRONE_EVENT_DISPATCH;
+
 
 namespace de
 {
@@ -332,13 +321,14 @@ namespace comm
              * @brief shared Sync_EventFire handling used by both
              * parseIntermoduleMessage variants and fireUnitEvent():
              * dedupe/scope via acceptExternalEvent, then v2 supervisor or
-             * the v1 fireWaitingCommands path. fleet_republished is set
-             * when the P4A-04 fleet bus republished the event as a 1090
-             * envelope - the caller must not broadcast the legacy message
-             * too. allow_fleet=false (an intermodule-only message) keeps
-             * the event on this unit.
+             * the v1 fireWaitingCommands path. allow_fleet=false (an
+             * intermodule-only message) keeps the event off the fleet
+             * bus; events never reach other units on Sync_EventFire
+             * itself (GF-02).
+             * @return true when the event was accepted - only an accepted
+             * event may be forwarded to its namespace owner (GE-06).
              */
-            DRONE_EVENT_DISPATCH dispatchDroneEvent (const Json& cmd, const std::string& sender,
+            bool dispatchDroneEvent (const Json& cmd, const std::string& sender,
                                      const bool allow_fleet = true);
 
             /**

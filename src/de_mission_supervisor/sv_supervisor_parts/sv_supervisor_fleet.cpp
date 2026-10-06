@@ -665,11 +665,11 @@ bool CSupervisor::pingTickLocked (const int64_t now)
 }
 
 
-bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
+void CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
                                  const std::string& sender,
                                  const bool allow_fleet)
 {
-    if (!isV2()) return false;
+    if (!isV2()) return;
 
     // P4A-04: a package-declared local module event republishes as a
     // fleet 1090 envelope sourced to this unit (publish() delivers it
@@ -678,7 +678,6 @@ bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
     // never for an intermodule-only message (the module kept it local).
     const std::string name = svEventLatchName(d);
     bool republish = false;
-    std::string op;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const SvEngineState st = m_core.engineState();
@@ -686,52 +685,17 @@ bool CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
             allow_fleet, m_bus.isActive(),
             st == SvEngineState::RUNNING || st == SvEngineState::PAUSED,
             m_core.package().declaresEvent(name));
-        op = m_core.package().operation_name;
     }
     if (!republish)
     {
         onExternalEvent(d, payload, sender);
-        return false;
+        return;
     }
-    std::string eid;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        const Json_de wire = m_bus.publish(name, payload);
-        if (wire.contains("ms")) eid = wire["ms"].value("id", std::string());
+        m_bus.publish(name, payload);
     }
     drainBus();
-    // a v1-named event must still reach v1 units as Sync_EventFire; we
-    // send that twin ourselves (tagged so fleet peers skip it) instead of
-    // letting the caller rebroadcast the module's untagged original
-    const std::string wire_name = svEventWireName(name);
-    if (bus::evRepublishNeedsTwin(name, wire_name))
-        sendLegacyEventTwin(wire_name, eid, op, payload, eid);
-    return true;
-}
-
-
-bool CSupervisor::isFleetTwin (const Json_de& cmd) const
-{
-    // a Sync_EventFire carrying "eid" is the legacy twin of a 1090
-    // envelope: a fleet unit gets the envelope itself (validated,
-    // deduped) and must not deliver the event a second time
-    if (!cmd.is_object() || !cmd.contains("eid")) return false;
-    std::lock_guard<std::recursive_mutex> lock(m_lock);
-    return bus::evIsFleetTwin(m_core.hasPackage() &&
-                              m_core.package().has_fleet, cmd);
-}
-
-
-void CSupervisor::sendLegacyEventTwin (const std::string& wire_name,
-                                       const std::string& nonce,
-                                       const std::string& op,
-                                       const Json_de& payload,
-                                       const std::string& eid)
-{
-    Json_de ms = {{"d", wire_name}, {"n", nonce}, {"sc", op},
-                  {"ed", payload}};
-    if (!eid.empty()) ms["eid"] = eid;
-    de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
-        std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS),
-        TYPE_AndruavMessage_Sync_EventFire, ms);
+    // GF-02: no Sync_EventFire twin to _AGN_ - the 1090 envelope is the
+    // only copy that leaves the unit
 }

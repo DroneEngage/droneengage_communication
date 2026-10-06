@@ -26,20 +26,18 @@ namespace mission_supervisor
 namespace bus
 {
 
-/// the legacy legs of a supervisor emit
+/// GF-02: the legs of a supervisor emit - only this unit's modules;
+/// the inter-unit Sync_EventFire leg is gone (events cross units on
+/// the 1090 fleet bus inside a started fleet run, never on 1061)
 struct EvEmitLegs
 {
     bool to_modules;        // Sync_EventFire to this unit's modules
-    bool to_units;          // Sync_EventFire to _AGN_
-    bool tag_event_id;      // the _AGN_ copy carries the 1090 twin's id
 };
 
-/// fleet packages replace only the inter-unit leg with 1090; a v1-named
-/// emit still rides Sync_EventFire for pre-P4A peers, tagged so fleet
-/// peers skip it (they get the envelope)
-inline EvEmitLegs evEmitLegs (const bool fleet, const bool v1_wire)
+/// emits always reach the unit's own modules
+inline EvEmitLegs evEmitLegs ()
 {
-    return {true, !fleet || v1_wire, fleet};
+    return {true};
 }
 
 /// a local module event goes out as a fleet envelope only for an
@@ -50,21 +48,6 @@ inline bool evShouldRepublish (const bool allow_fleet, const bool bus_active,
                                const bool started, const bool declared)
 {
     return allow_fleet && bus_active && started && declared;
-}
-
-/// a republished v1-named module event needs a tagged Sync_EventFire
-/// twin for v1 units (the module's untagged original is suppressed)
-inline bool evRepublishNeedsTwin (const std::string& latch_name,
-                                  const std::string& wire_name)
-{
-    return latch_name != wire_name;
-}
-
-/// a peer's Sync_EventFire carrying "eid" is the legacy twin of a 1090
-/// envelope - a fleet unit delivers the envelope and drops the twin
-inline bool evIsFleetTwin (const bool has_fleet, const Json_de& cmd)
-{
-    return has_fleet && cmd.is_object() && cmd.contains("eid");
 }
 
 /// a fleet run id is single-use: peers keep (src, run) ordering, so a

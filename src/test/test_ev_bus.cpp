@@ -1609,25 +1609,9 @@ static bool test_stamp_age ()
 
 static bool test_routing_emit_legs ()
 {
-    // no fleet: modules + units, untagged
-    EvEmitLegs l = evEmitLegs(false, false);
-    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_FALSE(l.tag_event_id);
-    // fleet, named event: modules still get it, units only via 1090
-    l = evEmitLegs(true, false);
-    ASSERT_TRUE(l.to_modules); ASSERT_FALSE(l.to_units);
-    // fleet, v1 event: also Sync_EventFire to units, tagged with the eid
-    l = evEmitLegs(true, true);
-    ASSERT_TRUE(l.to_modules); ASSERT_TRUE(l.to_units); ASSERT_TRUE(l.tag_event_id);
-    return true;
-}
-
-static bool test_routing_fleet_twin ()
-{
-    const Json_de twin = {{"d", "5"}, {"n", "x"}, {"eid", "abc"}};
-    const Json_de plain = {{"d", "5"}, {"n", "x"}};
-    ASSERT_TRUE (evIsFleetTwin(true, twin));    // fleet unit skips it
-    ASSERT_FALSE(evIsFleetTwin(false, twin));   // v1/2.1 unit uses it
-    ASSERT_FALSE(evIsFleetTwin(true, plain));   // a v1 peer's event
+    // GF-02: emit legs never include units - only this unit's modules
+    // get the Sync_EventFire; the fleet bus carries the inter-unit leg
+    ASSERT_TRUE(evEmitLegs().to_modules);
     return true;
 }
 
@@ -1638,8 +1622,6 @@ static bool test_routing_republish ()
     ASSERT_FALSE(evShouldRepublish(true, false, true, true));  // no fleet
     ASSERT_FALSE(evShouldRepublish(true, true, false, true));  // no run
     ASSERT_FALSE(evShouldRepublish(true, true, true, false));  // undeclared
-    ASSERT_TRUE (evRepublishNeedsTwin("v1.5", "5"));
-    ASSERT_FALSE(evRepublishNeedsTwin("area.clear", "area.clear"));
     return true;
 }
 
@@ -1853,7 +1835,6 @@ int main ()
     run("sendq_bound_and_dedupe", test_sendq_bound_and_dedupe);
     run("stamp_age",              test_stamp_age);
     run("routing_emit_legs",      test_routing_emit_legs);
-    run("routing_fleet_twin",     test_routing_fleet_twin);
     run("routing_republish",      test_routing_republish);
     run("routing_start_run_id",   test_routing_start_run_id);
     run("local_forward_target",   test_local_forward_target);

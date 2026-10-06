@@ -1281,12 +1281,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             /**
              * @brief Logic:
              *  This message is sent from other modules.
-             * An event can be internal only and processed by comm module and other modules in the unit.
-             * or can be non-internal and needs to be sent to other units.
-             * 
+             * GF-02: an event is always unit-local now - it never rides
+             * the comm server to other units (the 1090 fleet bus is the
+             * only inter-unit leg).
+             *
              */
 
-            
+
             // events received from other modules.
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
@@ -1301,9 +1302,9 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             // to the unit, not a module - a package-declared one may
             // republish to the fleet bus (P4A-04). A module-targeted
             // event stays unit-local.
-            const DRONE_EVENT_DISPATCH dispatch = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
+            const bool event_accepted = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
-            if (dispatch.accepted)
+            if (event_accepted)
             {
                 // GE-06: a locally accepted event is also forwarded to
                 // the ONE module owning its namespace in the capability
@@ -1314,14 +1315,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
                     sender_module != nullptr ? sender_module->module_id : std::string(),
                     full_message, full_message_length);
-            }
-
-            if (!intermodule_msg && !dispatch.fleet_republished)
-            {
-                // broadcast to other units on the system. Skipped when
-                // the P4A-04 bus republished the event as a 1090
-                // envelope - fleet peers must see it exactly once.
-                de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
             }
         }
         break;
@@ -1699,12 +1692,13 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             /**
              * @brief Logic:
              *  This message is sent from other modules.
-             * An event can be internal only and processed by comm module and other modules in the unit.
-             * or can be non-internal and needs to be sent to other units.
-             * 
+             * GF-02: an event is always unit-local now - it never rides
+             * the comm server to other units (the 1090 fleet bus is the
+             * only inter-unit leg).
+             *
              */
 
-            
+
             // events received from other modules.
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
@@ -1719,9 +1713,9 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             // to the unit, not a module - a package-declared one may
             // republish to the fleet bus (P4A-04). A module-targeted
             // event stays unit-local.
-            const DRONE_EVENT_DISPATCH dispatch = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
+            const bool event_accepted = dispatchDroneEvent(cmd, sender, !intermodule_msg || target_id.empty());
 
-            if (dispatch.accepted)
+            if (event_accepted)
             {
                 // GE-06: a locally accepted event is also forwarded to
                 // the ONE module owning its namespace in the capability
@@ -1732,14 +1726,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
                     sender_module != nullptr ? sender_module->module_id : std::string(),
                     full_message, full_message_length);
-            }
-
-            if (!intermodule_msg && !dispatch.fleet_republished)
-            {
-                // broadcast to other units on the system. Skipped when
-                // the P4A-04 bus republished the event as a 1090
-                // envelope - fleet peers must see it exactly once.
-                de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
             }
         }
         break;
@@ -2324,9 +2310,8 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
 
     if (!event_sid.empty())
     {
-        Json_de event_msg = {{"d", event_sid}};
-        de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
-            std::string(ANDRUAV_PROTOCOL_SENDER_ALL_AGENTS), TYPE_AndruavMessage_Sync_EventFire, event_msg);
+        // GF-02: comm-line events stay on the unit - another unit's
+        // online/offline is no longer an event here
         if (mission_supervisor::CSupervisor::getInstance().isV2())
         {
             // v2 engine owns events while a package is loaded (P2-05).
@@ -2679,15 +2664,15 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
  * and locally-generated unit events (TASK-SU-04). sender is the
  * envelope's sender for bus traffic and "de_comm" for local ones.
  */
-DRONE_EVENT_DISPATCH de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender,
+bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const std::string& sender,
                                                         const bool allow_fleet)
 {
-    if (!validateField(cmd, "d", Json_de::value_t::string)) return {false, false};
+    if (!validateField(cmd, "d", Json_de::value_t::string)) return false;
 
     // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
     if (!mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
     {
-        return {false, false};
+        return false;
     }
 
     // string droneengage event format.
@@ -2706,10 +2691,9 @@ DRONE_EVENT_DISPATCH de::comm::CUavosModulesManager::dispatchDroneEvent (const J
         // P4A-04: module-bus events take the republish path - a
         // package-declared event on a fleet package goes back out as a
         // 1090 envelope sourced to this unit; anything else stays local.
-        // true = the fleet bus owns the inter-unit leg (suppress the
-        // caller's Sync_EventFire broadcast or peers deliver twice)
-        return {true, mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
-                                                                                 allow_fleet)};
+        mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
+                                                                   allow_fleet);
+        return true;
     }
     else
     {
@@ -2733,7 +2717,7 @@ DRONE_EVENT_DISPATCH de::comm::CUavosModulesManager::dispatchDroneEvent (const J
             mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
         }
     }
-    return {true, false};
+    return true;
 }
 
 

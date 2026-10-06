@@ -168,18 +168,12 @@ class CSupervisor
         /// P4A-04: a module-bus Sync_EventFire (local modules + the
         /// in-process unit events). Feeds the lanes; a package-declared
         /// event on a fleet package is republished as a 1090 envelope
-        /// with this unit as the source. Returns true when the fleet
-        /// bus took over the inter-unit leg (the caller must NOT also
-        /// broadcast the legacy message or peers would see it twice).
-        /// allow_fleet=false (an intermodule-only message) never leaves
-        /// the unit.
-        bool onModuleEvent (const std::string& d, const Json_de& payload,
+        /// with this unit as the source - the only inter-unit leg after
+        /// GF-02. allow_fleet=false (an intermodule-only message) never
+        /// leaves the unit.
+        void onModuleEvent (const std::string& d, const Json_de& payload,
                             const std::string& sender,
                             const bool allow_fleet = true);
-        /// P4A-04: a peer's Sync_EventFire tagged "eid" is the legacy
-        /// twin of a 1090 envelope - a fleet unit drops it (the envelope
-        /// delivers the event once)
-        bool isFleetTwin (const Json_de& cmd) const;
         /// P2-10: a DE geofence hit (1025) passed through the module bus
         void onGeofenceHit ();
 
@@ -245,13 +239,6 @@ class CSupervisor
         void dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
                                    const std::string& action_id);
         void emitEvent (const SvCommand& c);
-        /// Sync_EventFire to _AGN_; `eid` (the 1090 twin's id) is added
-        /// when non-empty so fleet receivers skip it
-        void sendLegacyEventTwin (const std::string& wire_name,
-                                  const std::string& nonce,
-                                  const std::string& op,
-                                  const Json_de& payload,
-                                  const std::string& eid);
         /// P4A-04: the bus context the publish/validate paths consult
         /// (called with the lock held - reads core + package + party id)
         bus::EvBusContext busContextLocked () const;
@@ -711,6 +698,10 @@ class CSupervisor
         // reports are dropped (they may come from either segment) until
         // the adapter result commits the new segment.
         bool            m_force_paged = false;   // config sv_force_paged
+        // GF-02: config v1_missions (default true) - false rejects v1
+        // mission uploads (a v1 wait on another unit's event can never
+        // release: Sync_EventFire no longer crosses units)
+        bool            m_cfg_v1_missions = true;
         bool            m_paged = false;
         SvLoadedSegment m_loaded_segment;
         struct {

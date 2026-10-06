@@ -348,42 +348,8 @@ void de::andruav_servers::CAndruavParser::parseCommand(
         msg_cmd, sender_party_id);
   } break;
 
-  case TYPE_AndruavMessage_Sync_EventFire: {
-    // Events received from another units.
-
-    const Json_de cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
-
-    // P4A-04: the legacy twin of a 1090 envelope ("eid") is skipped on a
-    // fleet package - the envelope itself delivers the event once.
-    if (mission_supervisor::CSupervisor::getInstance().isFleetTwin(cmd)) break;
-
-    if (validateField(cmd, "d", Json_de::value_t::string)) {
-      // string droneengage event format.
-      // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
-      if (mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender_party_id)) {
-        std::string event_id = cmd["d"].get<std::string>();
-
-        if (mission_supervisor::CSupervisor::getInstance().isV2()) {
-          // v2 engine owns events: route to the supervisor instead of the
-          // v1 fireWaitingCommands (P2-05).
-          const Json_de payload =
-              (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
-              : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
-                                                              : Json_de::object();
-          mission_supervisor::CSupervisor::getInstance().onExternalEvent(
-              event_id, payload, sender_party_id);
-        } else if (validateField(cmd, "m", Json_de::value_t::object)) {
-          // Fire event with message data
-          mission::CMissionManagerBase::getInstance().fireWaitingCommands(
-              event_id, cmd["m"]);
-        } else {
-          // Fire event without message data
-          mission::CMissionManagerBase::getInstance().fireWaitingCommands(
-              event_id);
-        }
-      }
-    }
-  } break;
+  // TYPE_AndruavMessage_Sync_EventFire (1061) has no case here: GF-01's
+  // server pre-gate drops it - events are unit-local (GF-02).
 
   case TYPE_AndruavMessage_Communication_Line_Set: {
     /**

@@ -10,7 +10,7 @@ It parses DE mission plans, maintains event-to-command mappings, and executes co
 `CMissionManagerBase` is a thread-safe singleton class defined in the `de::mission` namespace. It provides the core functionality for loading mission plans from JSON files, maintaining mappings between events and waiting commands, and executing those commands when events are triggered.
 
 ```cpp
-/home/mhefny/TDisk/public_versions/drone_engage/drone_engage_communication_pro/src/de_general_mission_planner/mission_manager_base.hpp
+/home/mhefny/TDisk/public_versions/drone_engage/droneengage_communication_pro/src/de_general_mission_planner/mission_manager_base.hpp
 class CMissionManagerBase
 {
     public:

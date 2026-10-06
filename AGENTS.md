@@ -1,4 +1,4 @@
-# AGENTS.md — drone_engage_communication_pro
+# AGENTS.md — droneengage_communication_pro
 
 DroneEngage Communication broker (`de_comm`). The hub all vehicle modules
 talk to over UDP; bridges modules to the Andruav servers/WebClients. C++17,

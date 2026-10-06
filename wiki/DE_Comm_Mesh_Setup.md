@@ -39,8 +39,8 @@ A remote drone can carry or reach one of the drone servers. Its local communicat
 |-----------|---------|------|
 | Super Server | `andruav_server` | Parent relay server. Accepts child drone-server connections. |
 | Drone Server | `andruav_server` | Local server for a drone group. Connects to the super server as a persistent relay child. |
-| Communication Module | `drone_engage_communication_pro` | Drone or control-unit client. Connects either to auth/main server or directly to a local drone server. |
-| Drone Modules | `drone_engage_mavlink` and other modules | Local unit modules connected through UDP databus to the communication module. |
+| Communication Module | `droneengage_communication_pro` | Drone or control-unit client. Connects either to auth/main server or directly to a local drone server. |
+| Drone Modules | `droneengage_mavlink` and other modules | Local unit modules connected through UDP databus to the communication module. |
 
 ## Server-to-Server Message Flow
 
@@ -123,7 +123,7 @@ For multiple drone servers, create one config per drone server and change at lea
 
 The communication module can connect directly to a local drone server instead of using the auth server.
 
-Use a config based on `drone_engage_communication_pro/de_comm.config.module.localserver.json` or `drone_engage_communication_pro/deployment/de_comm.config.module.slave.json`.
+Use a config based on `droneengage_communication_pro/de_comm.config.module.localserver.json` or `droneengage_communication_pro/deployment/de_comm.config.module.slave.json`.
 
 Important fields:
 
@@ -230,6 +230,6 @@ In this mode:
 | `andruav_server/wiki/MessagePropagation.md` | Server-to-server relay behavior and loop prevention. |
 | `andruav_server/deployment/server.s2s.super.config` | Example super-server config. |
 | `andruav_server/deployment/server.s2s.drone.config` | Example drone-server config. |
-| `drone_engage_communication_pro/src/main.cpp` | Communication module local-server selection logic. |
-| `drone_engage_communication_pro/de_comm.config.module.localserver.json` | Example communication module local-server config. |
-| `drone_engage_communication_pro/deployment/de_comm.config.module.slave.json` | Example communication module config for a slave/drone node. |
+| `droneengage_communication_pro/src/main.cpp` | Communication module local-server selection logic. |
+| `droneengage_communication_pro/de_comm.config.module.localserver.json` | Example communication module local-server config. |
+| `droneengage_communication_pro/deployment/de_comm.config.module.slave.json` | Example communication module config for a slave/drone node. |

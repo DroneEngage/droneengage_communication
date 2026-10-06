@@ -189,20 +189,16 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
                 if (g.gate != inst::SvTrigGate::PASS) continue;
                 // a successful activation consumes the key - a refused
                 // one (slots busy / claim conflict / already running)
-                // leaves it free for a later event
-                const auto inSlot = [this, &m] ()
-                {
-                    for (const SvSensorSlot& s : m_slots)
-                        if (s.mission != nullptr && s.mission->id == m.id)
-                            return true;
-                    return false;
-                };
-                const bool was_running = inSlot();
+                // leaves it free for a later event. Activation bumps the
+                // serial - an inSlot() check instead would miss a mission
+                // whose single pass completes inside onActivate (its slot
+                // is pushed and erased before control returns)
+                const int serial_before = m_activation_serial;
                 std::vector<SvCommand> ac = onActivate(m, name, payload,
                                                        now_ms, meta);
                 cmds.insert(cmds.end(), ac.begin(), ac.end());
                 if (!g.once_key.empty() && m_once_keys != nullptr &&
-                    !was_running && inSlot())
+                    m_activation_serial != serial_before)
                     m_once_keys->insert(g.once_key);
                 continue;
             }

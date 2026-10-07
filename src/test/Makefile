@@ -265,8 +265,9 @@ sv_action_bridge_dsp.o: $(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp
 $(SV_DISPATCH_TEST_OBJECTS): $(SV_DISPATCH_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_TEST_SOURCES)
 
-# the sensor lane + the package model (SvPackage copy ctor / indexes)
-$(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o $(SV_SENSOR_TEST_OBJECTS)
+# the sensor lane + the package model (SvPackage copy ctor / indexes);
+# cap_schema.o resolves the PF-01 claim flags through capFindAction
+$(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o cap_schema.o $(SV_SENSOR_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 sv_sensor_lane.o: $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp

@@ -1474,6 +1474,213 @@ bool test_p607_end_mission_no_match ()
 }
 
 
+/* ------------------------------------------------------------------ *
+ *  TASK-PF-01 — per-resource claims ("claim":"action")                  *
+ * ------------------------------------------------------------------ */
+
+class FakeCapRegistryView final : public ISvCapRegistryView
+{
+    public:
+        std::map<std::string, Json> adverts;
+
+        bool hasAction (const std::string& ns, const std::string& act) const override
+        {
+            const auto it = adverts.find(ns);
+            return it != adverts.end()
+                && it->second.value("actions", Json::object()).contains(act);
+        }
+        std::string ownerModule (const std::string& ns) const override { return "m"; }
+        Json advertOf (const std::string& ns) const override
+        {
+            const auto it = adverts.find(ns);
+            return it != adverts.end() ? it->second : Json();
+        }
+};
+
+// the gpio advert with every per-pin action flagged claim:"action";
+// "led" is renamed through its alias so alias resolution is exercised
+static FakeCapRegistryView gpioRegistry ()
+{
+    FakeCapRegistryView v;
+    v.adverts["gpio"] = Json::parse(R"({
+        "schema": "de.cap/1", "ns": "gpio", "module": "m", "ver": "1",
+        "actions": {
+            "write": {},
+            "read": {},
+            "led":   { "claim": "action", "deprecated_alias": "torch" },
+            "door":  { "claim": "action" },
+            "flash": { "claim": "action" }
+        }
+    })");
+    return v;
+}
+
+
+bool test_pf01_claim_keys ()
+{
+    std::cout << "Testing: PF-01 svClaimKeys / svClaimKeysConflict..." << std::endl;
+
+    FakeCapRegistryView view = gpioRegistry();
+
+    // no resolver -> namespaces, today's behaviour
+    SvMission m = sensorMission("m", 1, {doStep("a", "gpio.led", 5)}, {"gpio"});
+    ASSERT_EQ(svClaimKeys(m, nullptr), std::set<std::string>({"gpio"}));
+
+    // every do/on_exit action flagged -> per-action keys
+    ASSERT_EQ(svClaimKeys(m, &view), std::set<std::string>({"gpio.led"}));
+    // an alias resolves to the same key
+    SvMission al = sensorMission("al", 1, {doStep("a", "gpio.torch", 5)}, {"gpio"});
+    ASSERT_EQ(svClaimKeys(al, &view), std::set<std::string>({"gpio.led"}));
+
+    // a mixed mission (one unflagged action) claims the namespace
+    SvMission mix = sensorMission("mix", 1,
+        {doStep("a", "gpio.led", 5), doStep("b", "gpio.write", 5)}, {"gpio"});
+    ASSERT_EQ(svClaimKeys(mix, &view), std::set<std::string>({"gpio"}));
+    // an unflagged on_exit action claims the namespace too
+    SvMission xe = sensorMission("xe", 1, {doStep("a", "gpio.led", 5)}, {"gpio"});
+    SvExitAction xa; xa.action = "gpio.write"; xe.on_exit.push_back(xa);
+    ASSERT_EQ(svClaimKeys(xe, &view), std::set<std::string>({"gpio"}));
+    // a claim with no actions under it stays the namespace
+    SvMission ev = sensorMission("ev", 1, {gateStep("g", "ev.x", 5)}, {"gpio"});
+    ASSERT_EQ(svClaimKeys(ev, &view), std::set<std::string>({"gpio"}));
+    // an action the advert does not know claims the namespace
+    SvMission unk = sensorMission("unk", 1, {doStep("a", "gpio.ghost", 5)}, {"gpio"});
+    ASSERT_EQ(svClaimKeys(unk, &view), std::set<std::string>({"gpio"}));
+    // an advert for another namespace does not narrow this one
+    SvMission two = sensorMission("two", 1,
+        {doStep("a", "gpio.led", 5), doStep("b", "sdr.scan", 5)}, {"gpio", "sdr"});
+    ASSERT_EQ(svClaimKeys(two, &view),
+              std::set<std::string>({"gpio.led", "sdr"}));
+
+    // conflicts: same key, or a namespace meeting anything under it
+    ASSERT_TRUE(svClaimKeysConflict({"gpio.led"}, {"gpio.led"}));
+    ASSERT_TRUE(svClaimKeysConflict({"gpio"}, {"gpio.led"}));
+    ASSERT_TRUE(svClaimKeysConflict({"gpio.led"}, {"gpio"}));
+    ASSERT_FALSE(svClaimKeysConflict({"gpio.led"}, {"gpio.door"}));
+    ASSERT_FALSE(svClaimKeysConflict({"gpio.led"}, {"gpio.ledx"}));
+    ASSERT_FALSE(svClaimKeysConflict({"gpio"}, {"sdr"}));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_pf01_lane_claims ()
+{
+    std::cout << "Testing: PF-01 lane per-resource claims..." << std::endl;
+
+    FakeCapRegistryView view = gpioRegistry();
+    SvMission m1 = sensorMission("m1", 1, {doStep("a", "gpio.led", 60)}, {"gpio"});
+    SvMission m2 = sensorMission("m2", 1, {doStep("a", "gpio.door", 60)}, {"gpio"});
+    SvMission m2s = sensorMission("m2s", 1, {doStep("a", "gpio.led", 60)}, {"gpio"});
+    SvMission mw = sensorMission("mw", 1, {doStep("a", "gpio.write", 60)}, {"gpio"});
+    SvPackage pkg = makePkg({m1, m2, m2s, mw});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindClaimScope(&view);
+    lane.onRunStart("run1", 0);
+
+    // two flagged pins at equal priority do NOT contend - both run
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    lane.onActivate(pkg.missions.at("m2"), "manual", Json::object(), 100);
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    // the same pin refuses with the per-resource key in the journal
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("m2s"), "manual", Json::object(), 200);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict gpio.led held by m1"));
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    // gpio.write is namespace-wide: it contends with BOTH pins, and the
+    // namespace form names the journal key
+    cmds = lane.onActivate(pkg.missions.at("mw"), "manual", Json::object(), 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict gpio held by m1"));
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_pf01_flag_off_falls_back ()
+{
+    std::cout << "Testing: PF-01 advert without the flag / missing advert -> ns claims..." << std::endl;
+
+    // same advert, no "claim" flags
+    FakeCapRegistryView plain;
+    plain.adverts["gpio"] = Json::parse(R"({
+        "schema": "de.cap/1", "ns": "gpio", "module": "m", "ver": "1",
+        "actions": { "write": {}, "led": {}, "door": {} }
+    })");
+    SvMission m1 = sensorMission("m1", 1, {doStep("a", "gpio.led", 60)}, {"gpio"});
+    SvMission m2 = sensorMission("m2", 1, {doStep("a", "gpio.door", 60)}, {"gpio"});
+    SvPackage pkg = makePkg({m1, m2});
+
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindClaimScope(&plain);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("m2"), "manual", Json::object(), 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict gpio held by m1"));
+
+    // no advert at all (the resolver answers with nothing): same
+    FakeCapRegistryView empty;
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg);
+    lane2.bindClaimScope(&empty);
+    lane2.onRunStart("run2", 0);
+    lane2.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    cmds = lane2.onActivate(pkg.missions.at("m2"), "manual", Json::object(), 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "claim_conflict gpio held by m1"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_pf01_alias_and_resume ()
+{
+    std::cout << "Testing: PF-01 alias keys + resume frees only the clash..." << std::endl;
+
+    FakeCapRegistryView view = gpioRegistry();
+    // m1 uses the alias 'torch' - it holds the same gpio.led key
+    SvMission m1 = sensorMission("m1", 1, {doStep("a", "gpio.torch", 60)}, {"gpio"});
+    SvMission hi = sensorMission("hi", 5, {doStep("a", "gpio.led", 60)}, {"gpio"});
+    SvMission m3 = sensorMission("m3", 1, {doStep("a", "gpio.door", 60)}, {"gpio"});
+    SvPackage pkg = makePkg({m1, hi, m3});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindClaimScope(&view);
+    lane.onRunStart("run1", 0);
+
+    lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 0);
+    // the alias resolves: hi doing gpio.led suspends the torch holder
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 suspended - claim lost to hi"));
+    ASSERT_EQ(lane.slotCount(), 2);
+
+    // a different pin runs alongside the suspended loser and the winner
+    cmds = lane.onActivate(pkg.missions.at("m3"), "manual", Json::object(), 200);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m3 activated"));
+    ASSERT_EQ(lane.slotCount(), 3);
+
+    // hi's do completes -> slot freed -> m1 resumes while m3 still holds
+    // gpio.door (only the conflicting key freed, not the namespace)
+    cmds = lane.onActionResult("run1:s:hi:2:0", true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: m1 resumed - claims free"));
+    ASSERT_EQ(lane.slotCount(), 2);
+    ASSERT_TRUE(lane.slots()[0].mission->id == "m1"
+                && lane.slots()[0].state == SvSensorSlotState::RUNNING);
+    ASSERT_TRUE(lane.slots()[1].mission->id == "m3");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -1506,6 +1713,11 @@ int main ()
     if (!test_p607_end_mission_suspended())      return 1;
     if (!test_p607_end_mission_suspended_no_double_exit()) return 1;
     if (!test_p607_end_mission_no_match())       return 1;
+
+    if (!test_pf01_claim_keys())          return 1;
+    if (!test_pf01_lane_claims())         return 1;
+    if (!test_pf01_flag_off_falls_back()) return 1;
+    if (!test_pf01_alias_and_resume())    return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

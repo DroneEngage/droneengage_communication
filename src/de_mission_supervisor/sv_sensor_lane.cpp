@@ -13,6 +13,7 @@
 
 #include "sv_sensor_lane.hpp"
 #include "inst/de_inst.hpp"
+#include "../de_common/de_databus/cap_schema.hpp"
 
 using namespace de::mission_supervisor;
 
@@ -21,11 +22,67 @@ using namespace de::mission_supervisor;
 constexpr int64_t SV_SENSOR_RESTORE_MIN_MS = 5000;
 
 
-static bool svSlotHolds (const SvSensorSlot& s, const std::string& ns)
+std::set<std::string> de::mission_supervisor::svClaimKeys (
+        const SvMission& m, const ISvCapRegistryView* reg)
 {
-    if (s.mission == nullptr) return false;
-    return std::find(s.mission->claims.begin(), s.mission->claims.end(), ns)
-           != s.mission->claims.end();
+    std::set<std::string> keys;
+    for (const std::string& ns : m.claims)
+    {
+        const Json_de advert =
+            (reg != nullptr) ? reg->advertOf(ns) : Json_de();
+        const std::string prefix = ns + ".";
+
+        // the mission's own do/on_exit actions under this namespace; an
+        // alias resolves to the canonical action so both spell one key
+        std::set<std::string> acts;
+        bool ns_wide = !advert.is_object()
+                    || !advert.value("actions", Json_de()).is_object();
+        const auto collect = [&] (const std::string& full)
+        {
+            if (ns_wide) return;
+            if (full.compare(0, prefix.size(), prefix) != 0) return;
+            const std::string canonical =
+                de::comm::capCanonicalAction(advert, full.substr(prefix.size()));
+            const Json_de* act = canonical.empty()
+                                 ? nullptr
+                                 : de::comm::capFindAction(advert, canonical);
+            if (act == nullptr || !act->is_object()
+                || act->value("claim", "ns") != "action")
+            {
+                ns_wide = true;
+                return;
+            }
+            acts.insert(canonical);
+        };
+        for (const SvSensorStep& st : m.steps)
+            if (st.kind == SvSensorStepKind::DO) collect(st.action);
+        for (const SvExitAction& x : m.on_exit) collect(x.action);
+
+        if (ns_wide || acts.empty())
+            keys.insert(ns);
+        else
+            for (const std::string& a : acts) keys.insert(prefix + a);
+    }
+    return keys;
+}
+
+
+bool de::mission_supervisor::svClaimKeysConflict (
+        const std::set<std::string>& a, const std::set<std::string>& b)
+{
+    for (const std::string& ka : a)
+        for (const std::string& kb : b)
+        {
+            if (ka == kb) return true;
+            // a namespace meets anything narrowed under it
+            if (kb.size() > ka.size() &&
+                kb.compare(0, ka.size(), ka) == 0 && kb[ka.size()] == '.')
+                return true;
+            if (ka.size() > kb.size() &&
+                ka.compare(0, kb.size(), kb) == 0 && ka[kb.size()] == '.')
+                return true;
+        }
+    return false;
 }
 
 
@@ -331,30 +388,36 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
         return cmds;
     }
 
-    // claims: each namespace held by a RUNNING/WAIT_REPEAT slot yields
-    // only to a strictly higher priority; equal or lower refuses
+    // claims: TASK-PF-01 keys (namespaces or <ns>.<action>) held by a
+    // RUNNING/WAIT_REPEAT slot yield only to a strictly higher priority;
+    // equal or lower refuses. The journal/error name the effective key.
+    const std::set<std::string> want = svClaimKeys(mission, m_claim_scope);
     std::vector<int> losers;
-    for (const std::string& ns : mission.claims)
+    for (int i = 0; i < (int) m_slots.size(); ++i)
     {
-        for (int i = 0; i < (int) m_slots.size(); ++i)
+        const SvSensorSlot& h = m_slots[i];
+        if (h.state == SvSensorSlotState::SUSPENDED) continue;
+        if (h.mission == nullptr) continue;
+        // the key the newcomer wants that clashes - named in the text
+        std::string clash;
+        const std::set<std::string> held =
+            svClaimKeys(*h.mission, m_claim_scope);
+        for (const std::string& k : want)
+            if (svClaimKeysConflict({k}, held)) { clash = k; break; }
+        if (clash.empty()) continue;
+        if (mission.priority <= h.mission->priority)
         {
-            const SvSensorSlot& h = m_slots[i];
-            if (h.state == SvSensorSlotState::SUSPENDED) continue;
-            if (!svSlotHolds(h, ns)) continue;
-            if (mission.priority <= h.mission->priority)
-            {
-                cmds.push_back(SvCommand::journal("S: activate " + mission.id +
-                        " refused - claim_conflict " + ns + " held by " +
-                        h.mission->id));
-                SvCommand e = SvCommand::error("sensor mission '" + mission.id +
-                        "' refused: capability '" + ns + "' held by " +
-                        h.mission->id);
-                e.severity = 4; // NOTIFICATION_TYPE_WARNING
-                cmds.push_back(e);
-                return cmds;
-            }
-            losers.push_back(i);
+            cmds.push_back(SvCommand::journal("S: activate " + mission.id +
+                    " refused - claim_conflict " + clash + " held by " +
+                    h.mission->id));
+            SvCommand e = SvCommand::error("sensor mission '" + mission.id +
+                    "' refused: capability '" + clash + "' held by " +
+                    h.mission->id);
+            e.severity = 4; // NOTIFICATION_TYPE_WARNING
+            cmds.push_back(e);
+            return cmds;
         }
+        losers.push_back(i);
     }
     std::sort(losers.begin(), losers.end());
     losers.erase(std::unique(losers.begin(), losers.end()), losers.end());
@@ -1117,20 +1180,22 @@ bool CSensorLane::startNextPass (const int slot_index, const int64_t now_ms,
 bool CSensorLane::claimsFreeFor (const SvMission& m,
                                  const SvSensorSlot* ignore) const
 {
-    for (const std::string& ns : m.claims)
-        if (!holderOf(ns, ignore).empty()) return false;
-    return true;
+    // TASK-PF-01: the mission's effective keys, not just m.claims
+    return holderOf(svClaimKeys(m, m_claim_scope), ignore).empty();
 }
 
 
-std::string CSensorLane::holderOf (const std::string& ns,
+std::string CSensorLane::holderOf (const std::set<std::string>& want,
                                    const SvSensorSlot* ignore) const
 {
     for (const SvSensorSlot& s : m_slots)
     {
         if (&s == ignore) continue;
         if (s.state == SvSensorSlotState::SUSPENDED) continue;
-        if (svSlotHolds(s, ns)) return s.mission->id;
+        if (s.mission == nullptr) continue;
+        if (svClaimKeysConflict(want,
+                svClaimKeys(*s.mission, m_claim_scope)))
+            return s.mission->id;
     }
     return std::string();
 }

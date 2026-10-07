@@ -27,11 +27,28 @@
 #include "sv_evidence.hpp"
 #include "sv_cond.hpp"
 #include "sv_core.hpp"          // ISvInstCtx (P4B-04/X3)
+#include "sv_action_dispatch.hpp" // ISvCapRegistryView (TASK-PF-01)
 
 namespace de
 {
 namespace mission_supervisor
 {
+
+/// TASK-PF-01: the claim keys a sensor mission holds. For each ns in
+/// m.claims every `do`/`on_exit` action under it is resolved through the
+/// bound unit's advert registry; a namespace narrows to `<ns>.<action>`
+/// keys only when every one of those actions advertises
+/// "claim":"action" (aliases resolve to the canonical action's key).
+/// No resolver, no advert, an unknown action or any unflagged action
+/// keeps the plain namespace claim - today's behaviour.
+std::set<std::string> svClaimKeys (const SvMission& m,
+                                   const ISvCapRegistryView* reg);
+
+/// TASK-PF-01: two claim-key sets contend when they share a key or one
+/// holds a namespace the other narrows under (`gpio` vs `gpio.led`).
+/// Two different `<ns>.<action>` keys never contend.
+bool svClaimKeysConflict (const std::set<std::string>& a,
+                          const std::set<std::string>& b);
 
 /// per-slot lifecycle (README S5/S10)
 enum class SvSensorSlotState
@@ -113,6 +130,9 @@ class CSensorLane
         /// provider = no live ctx (unit tests).
         void bindInstCtx (const ISvInstCtx* p) { m_inst_ctx = p; }
         void bindOnceKeys (std::set<std::string>* keys) { m_once_keys = keys; }
+        /// TASK-PF-01: the claim scope - the bound unit's capability
+        /// registry view. Unbound keeps plain namespace claims.
+        void bindClaimScope (const ISvCapRegistryView* v) { m_claim_scope = v; }
         /// P4A-10: the fleet-clock snapshot (same one the nav core gets)
         void setFleetClock (const int tq, const int64_t offset_ms)
         { m_fleet_time_quality = tq; m_fleet_offset_ms = offset_ms; }
@@ -226,12 +246,14 @@ class CSensorLane
         /// repeat wake: a fresh activation_no + cursor, payloads cleared
         bool startNextPass (const int slot_index, const int64_t now_ms,
                             std::vector<SvCommand>& cmds);
-        /// every ns of m.claims free for a new occupant (ignore = a slot
-        /// being evaluated against itself)
+        /// every claim key of m free for a new occupant (ignore = a slot
+        /// being evaluated against itself). TASK-PF-01: keys are the
+        /// svClaimKeys set - namespaces or `<ns>.<action>` keys.
         bool claimsFreeFor (const SvMission& m,
                             const SvSensorSlot* ignore) const;
-        /// the mission id holding claim `ns`, "" when free
-        std::string holderOf (const std::string& ns,
+        /// the mission id holding a key conflicting with `want`,
+        /// "" when free
+        std::string holderOf (const std::set<std::string>& want,
                               const SvSensorSlot* ignore) const;
         /// suspended slots whose claims are free again resume: the
         /// suspension's on_exit undid whatever the pass had set up, so
@@ -290,6 +312,9 @@ class CSensorLane
         // P4B-04/X3: ctx provider + the run's shared once_per keys
         const ISvInstCtx* m_inst_ctx = nullptr;
         std::set<std::string>* m_once_keys = nullptr;
+        // TASK-PF-01: the claim scope (bound unit's advert registry);
+        // nullptr keeps plain namespace claims
+        const ISvCapRegistryView* m_claim_scope = nullptr;
         std::vector<SvSensorSlot> m_slots;
 };
 

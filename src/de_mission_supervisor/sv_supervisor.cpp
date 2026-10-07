@@ -21,6 +21,11 @@ class SvCapRegistryView final : public ISvCapRegistryView
         Json_de advertOf (const std::string& ns) const override
         { return de::comm::CCapabilityRegistry::getInstance().advertOf(ns); }
 };
+
+// TASK-PF-01: the view is stateless (a live read of the registry
+// singleton), so one file-static instance can back the lane's claim
+// scope for the process's life
+static const SvCapRegistryView sv_cap_registry_view;
 } // namespace
 
 
@@ -2888,6 +2893,9 @@ void CSupervisor::bindSensorLane ()
     // core owns, so once_per survives lane switches and restarts
     m_sensor_lane.bindInstCtx(&m_inst_ctx);
     m_sensor_lane.bindOnceKeys(&m_core.onceKeys());
+    // TASK-PF-01: per-resource claim keys resolve through the bound
+    // unit's advert registry (unflagged adverts keep namespace claims)
+    m_sensor_lane.bindClaimScope(&sv_cap_registry_view);
     m_package_needs_fc = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;

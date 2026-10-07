@@ -108,14 +108,26 @@ void CSupervisor::init ()
     // drainBus() feeds the lanes after the caller's lock is released)
     m_bus.send_msg = [this] (const Json_de& msg)
     {
-        // P4A-05: bus traffic rides its own sender thread (acks first,
-        // then events) so a stalled socket never blocks the caller; the
-        // rest of de_comm keeps the direct path. If global TASK-07
-        // lands, this becomes a "critical" enqueue there instead.
-        m_bus_send_queue.push(msg.value("mt", 0) ==
-                             TYPE_AndruavMessage_DE_EVENT_ACK
-                         ? bus::EvSendPrio::ACK : bus::EvSendPrio::EVENT,
-                         msg);
+        // TASK-07: bus traffic rides the session's critical lane with a
+        // producer key (KEEP_FIRST dedupe for events/acks, REPLACE for
+        // the roster) and a deferred build - the wire string is stamped
+        // (age + TTL) and generated on the io thread right before the
+        // write, so a 1090's age includes the queue sojourn and an
+        // expired event never leaves. The old private CEvSendQueue +
+        // sender thread are gone.
+        const int mt = msg.value("mt", 0);
+        de::andruav_servers::COutMeta meta;
+        meta.cls = (int) de::andruav_servers::DeOutClass::CRITICAL;
+        meta.key = bus::evSendKey(msg);
+        meta.mode = mt == TYPE_AndruavMessage_DE_ROSTER
+            ? de::andruav_servers::DeOutKeyMode::REPLACE
+            : de::andruav_servers::DeOutKeyMode::KEEP_FIRST;
+        meta.deferred = msg;
+        de::andruav_servers::CAndruavCommServerManager::getInstance()
+            .API_sendCMD(msg.value("tg", std::string(ANDRUAV_PROTOCOL_SENDER_ALL)),
+                         mt,
+                         msg.contains("ms") ? msg["ms"] : Json_de::object(),
+                         meta);
     };
     m_bus.notify = [this] (const std::string& text)
     {
@@ -245,25 +257,6 @@ void CSupervisor::init ()
 
     loadPackageFileAtBoot();
 
-    // P4A-05: the bus sender thread - drains the priority queue into
-    // API_sendCMD; exits only once the queue is stopped AND empty
-    m_bus_send_queue.reset();                // unlatch a previous stop()
-    m_bus_send_thread = std::thread([this] ()
-    {
-        Json_de msg;
-        while (m_bus_send_queue.pop(msg))
-        {
-            // the age is stamped as the copy leaves (same steady clock
-            // as the bus); an event that expired while queued is dropped
-            if (!bus::evStampAge(msg, nowMs())) continue;
-            de::andruav_servers::CAndruavCommServerManager::getInstance()
-                .API_sendCMD(
-                    msg.value("tg", std::string(ANDRUAV_PROTOCOL_SENDER_ALL)),
-                    msg.value("mt", 0),
-                    msg.contains("ms") ? msg["ms"] : Json_de::object());
-        }
-    });
-
     m_tick_exit = false;
     m_tick_thread = std::thread([this]()
     {
@@ -292,10 +285,6 @@ void CSupervisor::uninit ()
 {
     m_tick_exit = true;
     if (m_tick_thread.joinable()) m_tick_thread.join();
-    // discard what is left: a stalled socket must not hang shutdown; the
-    // run file's pending table resumes the retries after a restart
-    m_bus_send_queue.stop(true);
-    if (m_bus_send_thread.joinable()) m_bus_send_thread.join();
     m_initialized = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);

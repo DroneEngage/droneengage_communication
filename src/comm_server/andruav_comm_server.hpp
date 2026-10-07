@@ -51,6 +51,9 @@ namespace andruav_servers
         void API_pingServer(const int64_t burst_id);
         void API_sendSystemMessage(const int command_type, const Json_de& msg) const override;
         void API_sendCMD(const std::string& target_name, const int command_type, const Json_de& msg) override;
+        /// TASK-07: send with explicit queue metadata - class/key/finalize
+        /// (the bus's deferred build arrives through this overload)
+        void API_sendCMD(const std::string& target_name, const int command_type, const Json_de& msg, const COutMeta& meta);
         std::string API_sendCMDDummy(const std::string& target_name, const int command_type, const Json_de& msg) override;
         void API_sendBinaryCMD(const std::string& target_party_id, const int command_type, const char* bmsg, const uint64_t bmsg_length, const Json_de& message_cmd) override;
         void sendMessageToCommunicationServer(const char* full_message, const std::size_t full_message_length, const bool& is_system, const bool& is_binary, const std::string& target_id, const int msg_type, const Json_de& msg_cmd) override;
@@ -61,6 +64,12 @@ namespace andruav_servers
          * Used by the scheduler to send the ID keepalive only when the link is idle.
          */
         uint64_t getLastSendTime() const { return m_last_send_time.load(); }
+        /// TASK-07: the session's congestion level while REGISTERED, else 0
+        int getCongestionLevel() const;
+        /// TASK-07: queue snapshot for the 1087 status + the change log
+        CWSASession::DeOutQueueStats queueStats() const;
+        /// TASK-07: forward the manager's 1 Hz tick to the session meter
+        void tickOutbound(const int64_t now_ms);
 
     private:
         void startWatchDogThread() override;

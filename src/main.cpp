@@ -128,6 +128,9 @@ void scheduler ()
         
         if (hz_10 % every_sec_1 == 0)
         {
+            // TASK-07: sample the outbound congestion meters; fires
+            // the change listeners (TASK-07.1) on the main thread
+            de::andruav_servers::CAndruavCommServerManager::getInstance().tick();
             cLeds.update();
             if (test_counter % 10)
             {

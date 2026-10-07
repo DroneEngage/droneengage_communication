@@ -517,10 +517,13 @@ void CSupervisor::rosterSendLocked (const int64_t now,
             if (!missions.empty()) ms["sensors"] = missions;
         }
     }
-    m_bus_send_queue.push(bus::EvSendPrio::EVENT,
-                     Json_de{{"mt", TYPE_AndruavMessage_DE_ROSTER},
-                             {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
-                             {"ms", std::move(ms)}});
+    // TASK-07: the roster rides the same send_msg path as events -
+    // the hook keys it "roster" in REPLACE mode so a fresher state
+    // swaps the queued copy in place
+    if (m_bus.send_msg)
+        m_bus.send_msg(Json_de{{"mt", TYPE_AndruavMessage_DE_ROSTER},
+                               {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
+                               {"ms", std::move(ms)}});
 }
 
 

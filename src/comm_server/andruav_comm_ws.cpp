@@ -193,28 +193,126 @@ void de::andruav_servers::CWSASession::doRead()
 }
 
 
-void de::andruav_servers::CWSASession::enqueue(std::string&& data, const bool binary)
+int64_t de::andruav_servers::CWSASession::monoNowMs ()
 {
-    if (!m_connected.load()) return ;
-    net::post(m_ioc, [this, msg = COutMsg{std::move(data), binary}]() mutable
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+
+void de::andruav_servers::CWSASession::setOutboundConfig (const DeOutboundConfig& cfg)
+{
+    m_outq.setConfig(cfg);
+    m_meter.setConfig(cfg);
+}
+
+
+void de::andruav_servers::CWSASession::sampleCongestion (const int64_t now_ms)
+{
+    const DeOutboundConfig cfg = m_outq.config();
+    double fill = 0;
+    if (cfg.max_bytes > 0 && cfg.max_messages > 0)
+        fill = 100.0 * std::max(
+            (double) m_outq.bytes() / (double) cfg.max_bytes,
+            (double) m_outq.size() / (double) cfg.max_messages);
+    const int lvl = m_meter.update(now_ms, fill, m_outq.headAge(now_ms));
+    m_congestion_level.store(lvl);
+    m_last_fill_pct.store(fill);
+    m_last_sojourn_ms.store(m_meter.lastSojournMs());
+}
+
+
+int de::andruav_servers::CWSASession::congestionLevel () const
+{
+    return m_congestion_level.load();
+}
+
+
+de::andruav_servers::CWSASession::DeOutQueueStats
+de::andruav_servers::CWSASession::queueStats () const
+{
+    DeOutQueueStats s;
+    s.size = m_outq.size();
+    s.bytes = m_outq.bytes();
+    s.critical_len = m_outq.criticalSize();
+    s.dropped_critical = m_outq.dropped(DeOutClass::CRITICAL);
+    s.dropped_must = m_outq.dropped(DeOutClass::MUST_DELIVER);
+    s.dropped_latest = m_outq.dropped(DeOutClass::LATEST_WINS);
+    s.coalesced = m_outq.coalesced();
+    s.deduped = m_outq.deduped();
+    s.level = m_congestion_level.load();
+    s.fill_pct = m_last_fill_pct.load();
+    s.sojourn_ms = m_last_sojourn_ms.load();
+    return s;
+}
+
+
+void de::andruav_servers::CWSASession::tickOutbound (const int64_t now_ms)
+{
+    if (!m_connected.load()) return;
+    net::post(m_ioc, [this, now_ms]()
+    {
+        sampleCongestion(now_ms);
+    });
+}
+
+
+/**
+ * TASK-07: push the entry on the caller thread (the queue is
+ * thread-safe), then kick the io thread. An entry pops later, runs its
+ * deferred finalize and records the sojourn into the meter.
+ */
+de::andruav_servers::DeOutPushResult
+de::andruav_servers::CWSASession::enqueue(std::string&& data, const bool binary, const COutMeta& meta)
+{
+    if (!m_connected.load()) return DeOutPushResult::DROPPED_SELF;
+    const DeOutboundConfig cfg = m_outq.config();
+    DeOutEntry e;
+    e.data = std::move(data);
+    e.binary = binary;
+    e.mt = meta.mt;
+    e.cls = meta.cls >= 0 ? (DeOutClass) meta.cls
+                        : deClassify(meta.mt, meta.is_system, cfg);
+    deResolveKeyMode(cfg, e.cls, meta, binary, e.key, e.mode);
+    e.finalize = meta.finalize;
+    e.enqueued_ms = monoNowMs();
+    const DeOutPushResult r = m_outq.push(std::move(e));
+    if (r != DeOutPushResult::ACCEPTED && r != DeOutPushResult::COALESCED)
+        return r;
+    net::post(m_ioc, [this]()
     {
         if (!m_connected.load()) return;
-        m_out.push_back(std::move(msg));
+        sampleCongestion(monoNowMs());
         if (!m_writing) doWrite();
     });
+    return r;
 }
 
 
 void de::andruav_servers::CWSASession::doWrite()
 {
+    for (;;)
+    {
+        int64_t sojourn_ms;
+        if (!m_outq.pop(m_inflight, monoNowMs(), sojourn_ms))
+        {
+            m_writing = false;
+            if (!m_connected.load()) m_outq.clear();
+            return;
+        }
+        // late binding on the io thread: a 1090 past its TTL is dropped
+        // here and never reaches the wire
+        if (!m_inflight.finalize || m_inflight.finalize(m_inflight.data))
+            break;
+    }
     m_writing = true;
-    const COutMsg& msg = m_out.front();
-    ws_.binary(msg.binary);
-    ws_.async_write(net::buffer(msg.data), [this](beast::error_code ec, std::size_t)
+    const int64_t enqueued_ms = m_inflight.enqueued_ms;
+    const bool was_binary = m_inflight.binary;
+    ws_.binary(m_inflight.binary);
+    ws_.async_write(net::buffer(m_inflight.data), [this, enqueued_ms, was_binary](beast::error_code ec, std::size_t)
     {
         if (ec)
         {
-            const bool was_binary = !m_out.empty() && m_out.front().binary;
             std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WebSocket Disconnected with Communication Server on "
                       << (was_binary ? "writeBinary: " : "writeText: ") << ec.message() << _NORMAL_CONSOLE_TEXT_ << std::endl;
             PLOG(plog::error) << "WebSocket Disconnected with Communication Server on "
@@ -225,12 +323,15 @@ void de::andruav_servers::CWSASession::doWrite()
             if (was_connected) m_callback.onSocketError();
             return;
         }
-        if (!m_out.empty()) m_out.pop_front();
-        if (!m_out.empty() && m_connected.load()) doWrite();
+        const int64_t now_ms = monoNowMs();
+        const int64_t sojourn_ms = now_ms > enqueued_ms ? now_ms - enqueued_ms : 0;
+        m_meter.noteWrite(now_ms, sojourn_ms);
+        sampleCongestion(now_ms);
+        if (m_connected.load() && m_outq.size() > 0) doWrite();
         else
         {
             m_writing = false;
-            if (!m_connected.load()) m_out.clear();
+            if (!m_connected.load()) m_outq.clear();
         }
     });
 }
@@ -251,10 +352,14 @@ void de::andruav_servers::CWSASession::stopIo()
         sock.shutdown(tcp::socket::shutdown_both, ec);
         sock.close(ec);
     }
-    // an async_write in flight still reads m_out.front() - its handler
+    // an async_write in flight still reads m_inflight.data - its handler
     // (aborted by the close) drops the queue; clearing it here freed the
-    // buffer under the write and the handler popped an empty deque
-    if (!m_writing) m_out.clear();
+    // buffer under the write
+    if (!m_writing) m_outq.clear();
+    m_meter.reset();
+    m_congestion_level.store(0);
+    m_last_fill_pct.store(0);
+    m_last_sojourn_ms.store(0);
     m_work.reset();
 }
 
@@ -409,15 +514,31 @@ void de::andruav_servers::CWSASession::close()
     close(websocket::close_code::normal);
 }
 
-void de::andruav_servers::CWSASession::writeText (const std::string& message)
+de::andruav_servers::DeOutPushResult
+de::andruav_servers::CWSASession::writeText (const std::string& message)
 {
-    enqueue(std::string(message), false);
+    // legacy callers classify as must_deliver by default
+    return enqueue(std::string(message), false, COutMeta{});
 }
 
-void de::andruav_servers::CWSASession::writeBinary (const char * bmsg, const int& length)
+de::andruav_servers::DeOutPushResult
+de::andruav_servers::CWSASession::writeText (const std::string& message, const COutMeta& meta)
 {
-    if (bmsg == nullptr || length <= 0) return ;
-    enqueue(std::string(bmsg, (size_t) length), true);
+    return enqueue(std::string(message), false, meta);
+}
+
+de::andruav_servers::DeOutPushResult
+de::andruav_servers::CWSASession::writeBinary (const char * bmsg, const int& length)
+{
+    if (bmsg == nullptr || length <= 0) return DeOutPushResult::DROPPED_SELF;
+    return enqueue(std::string(bmsg, (size_t) length), true, COutMeta{});
+}
+
+de::andruav_servers::DeOutPushResult
+de::andruav_servers::CWSASession::writeBinary (const char * bmsg, const int& length, const COutMeta& meta)
+{
+    if (bmsg == nullptr || length <= 0) return DeOutPushResult::DROPPED_SELF;
+    return enqueue(std::string(bmsg, (size_t) length), true, meta);
 }
 
 void de::andruav_servers::CWSASession::shutdown ()

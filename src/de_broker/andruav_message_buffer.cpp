@@ -14,6 +14,7 @@ void CMessageBuffer::enqueue(std::unique_ptr<MessageWithSocket> msgWithSocket) {
     // The lock is only needed for the queue modification and condition variable notification.
     std::lock_guard<std::mutex> lock(m_mutex);
     m_queue.push(std::move(msgWithSocket));
+    m_message_count.fetch_add(1, std::memory_order_relaxed);
     m_cond.notify_one();
 }
 

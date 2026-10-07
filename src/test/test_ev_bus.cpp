@@ -1496,84 +1496,6 @@ static bool test_bus_own_echo_not_acked ()
 }
 
 
-// ------------------------------------------------------------- send queue
-
-static bool test_sendq_priority ()
-{
-    CEvSendQueue q;
-    q.push(EvSendPrio::EVENT, Json{{"n", 1}});
-    q.push(EvSendPrio::ACK,   Json{{"n", 2}});
-    q.push(EvSendPrio::EVENT, Json{{"n", 3}});
-    q.push(EvSendPrio::ACK,   Json{{"n", 4}});
-    Json_de m;
-    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 2);   // acks first
-    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 4);
-    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 1);   // then events
-    ASSERT_TRUE(q.pop(m)); ASSERT_EQ(m["n"].get<int>(), 3);
-    q.stop();
-    ASSERT_FALSE(q.pop(m));                 // stopped + drained
-    return true;
-}
-
-static bool test_sendq_thread ()
-{
-    CEvSendQueue q;
-    std::vector<int> got;
-    std::mutex mtx;
-    std::thread t([&] ()
-    {
-        Json_de m;
-        while (q.pop(m))
-        {
-            std::lock_guard<std::mutex> l(mtx);
-            got.push_back(m["n"].get<int>());
-        }
-    });
-    q.push(EvSendPrio::EVENT, Json{{"n", 1}});
-    q.push(EvSendPrio::ACK,   Json{{"n", 2}});
-    q.stop();                               // drains first, then exits
-    t.join();
-    ASSERT_EQ(got.size(), (size_t) 2);
-    ASSERT_EQ(got[0], 2);
-    ASSERT_EQ(got[1], 1);
-    return true;
-}
-
-
-static bool test_sendq_bound_and_dedupe ()
-{
-    CEvSendQueue q;
-    const Json_de ev = {{"mt", 1090}, {"tg", "U2"},
-                        {"ms", {{"id", "e1"}, {"ttl", 60}}}};
-    q.push(EvSendPrio::EVENT, ev);
-    q.push(EvSendPrio::EVENT, ev);                  // same copy waits
-    ASSERT_EQ(q.size(), (size_t) 1);
-    Json_de other = ev;
-    other["tg"] = "U3";                             // another target
-    q.push(EvSendPrio::EVENT, other);
-    ASSERT_EQ(q.size(), (size_t) 2);
-    Json_de m;
-    ASSERT_TRUE(q.pop(m));
-    q.push(EvSendPrio::EVENT, ev);                  // popped -> queues again
-    ASSERT_EQ(q.size(), (size_t) 2);
-    q.clear();
-
-    // the event lane is bounded: the oldest falls out
-    for (size_t i = 0; i < CEvSendQueue::EV_SENDQ_MAX_EVENTS + 3; ++i)
-        q.push(EvSendPrio::EVENT,
-               Json{{"mt", 1090}, {"tg", "U2"},
-                    {"ms", {{"id", "b" + std::to_string(i)}}}});
-    ASSERT_EQ(q.size(), CEvSendQueue::EV_SENDQ_MAX_EVENTS);
-    ASSERT_EQ(q.dropped(), 3);
-    ASSERT_TRUE(q.pop(m));
-    ASSERT_EQ(m["ms"]["id"].get<std::string>(), "b3");
-
-    // stop(discard) drops the rest - shutdown never waits on a socket
-    q.stop(true);
-    ASSERT_FALSE(q.pop(m));
-    return true;
-}
-
 static bool test_stamp_age ()
 {
     // the age is stamped when the copy leaves, not when it was queued
@@ -1830,9 +1752,9 @@ int main ()
     run("bus_delivery_persist",   test_bus_delivery_persist);
     run("bus_ack_sender_mismatch", test_bus_ack_sender_mismatch);
     run("bus_own_echo_not_acked", test_bus_own_echo_not_acked);
-    run("sendq_priority",         test_sendq_priority);
-    run("sendq_thread",           test_sendq_thread);
-    run("sendq_bound_and_dedupe", test_sendq_bound_and_dedupe);
+    // TASK-07: the CEvSendQueue cases moved to test_outbound_queue.cpp
+    // (the bus queue itself is gone - bus traffic rides the session
+    // queue with producer keys)
     run("stamp_age",              test_stamp_age);
     run("routing_emit_legs",      test_routing_emit_legs);
     run("routing_republish",      test_routing_republish);

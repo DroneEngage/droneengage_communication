@@ -18,6 +18,8 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/stream.hpp>
 
+#include "de_outbound_queue.hpp"
+
 namespace beast = boost::beast;         // from <boost/beast.hpp>
 namespace http = beast::http;           // from <boost/beast/http.hpp>
 namespace websocket = beast::websocket; // from <boost/beast/websocket.hpp>
@@ -67,12 +69,37 @@ class CWSASession
         public:
 
             void run();
-            void writeText (const std::string& message);
-            void writeBinary (const char * bmsg, const int& length);
+            DeOutPushResult writeText (const std::string& message);
+            DeOutPushResult writeText (const std::string& message, const COutMeta& meta);
+            DeOutPushResult writeBinary (const char * bmsg, const int& length);
+            DeOutPushResult writeBinary (const char * bmsg, const int& length, const COutMeta& meta);
             void receive_message();
             void close();
             void close(beast::websocket::close_code code);
             void shutdown ();
+
+            // TASK-07: the parsed "outbound_queue" block - set once
+            // right after creation (before producers send)
+            void setOutboundConfig (const DeOutboundConfig& cfg);
+            int congestionLevel () const;
+            /// aggregate snapshot for the 1087 status + the change log
+            struct DeOutQueueStats
+            {
+                size_t size = 0;
+                size_t bytes = 0;
+                size_t critical_len = 0;
+                int64_t dropped_critical = 0;
+                int64_t dropped_must = 0;
+                int64_t dropped_latest = 0;
+                int64_t coalesced = 0;
+                int64_t deduped = 0;
+                int level = 0;
+                double fill_pct = 0;
+                int64_t sojourn_ms = 0;
+            };
+            DeOutQueueStats queueStats () const;
+            /// posted from the manager's 1 Hz tick - samples the meter
+            void tickOutbound (const int64_t now_ms);
 
         private:
             void sendAuthFrame();
@@ -83,8 +110,11 @@ class CWSASession
             // racing the blocking read corrupted the TLS records
             void doRead();
             void doWrite();
-            void enqueue(std::string&& data, const bool binary);
+            DeOutPushResult enqueue(std::string&& data, const bool binary, const COutMeta& meta);
             void stopIo();
+            /// io thread only: feed fill% + head age into the meter
+            void sampleCongestion (const int64_t now_ms);
+            static int64_t monoNowMs ();
 
         public:
             // Security item 2.1: auth-frame credentials (sent as first WS
@@ -110,12 +140,17 @@ class CWSASession
             std::mutex g_i_mutex_writeText, g_i_mutex_on_read;
             std::mutex m_join_mutex;        // watchdog + reconnect may both shut down
 
-            struct COutMsg
-            {
-                std::string data;
-                bool binary;
-            };
-            std::deque<COutMsg> m_out;      // io thread only
+            // TASK-07: bounded class-aware queue + congestion meter.
+            // The queue is thread-safe (producers push, io thread pops);
+            // the meter + m_inflight + m_writing are io thread only.
+            // The config lives inside the queue (setConfig is locked) so
+            // a snapshot never races the io thread.
+            CDeOutboundQueue   m_outq;
+            CDeCongestionMeter m_meter;
+            DeOutEntry         m_inflight;
+            std::atomic<int>    m_congestion_level {0};
+            std::atomic<double> m_last_fill_pct {0};
+            std::atomic<int64_t> m_last_sojourn_ms {0};
             bool m_writing = false;         // io thread only
             beast::flat_buffer m_rbuf;      // io thread only
             std::unique_ptr<net::executor_work_guard<net::io_context::executor_type>> m_work;

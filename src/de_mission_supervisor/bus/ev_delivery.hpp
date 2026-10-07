@@ -119,8 +119,9 @@ struct EvSend
 {
     SvEvEnvelope envelope;      // age refreshed to the poll time
     std::string    target_party; // tg = this party
-    /// sender mono at which the event's age was 0 - the send thread
-    /// restamps the age when the copy actually leaves
+    /// sender mono at which the event's age was 0 - the session
+    /// queue's deferred finalize restamps it when the copy actually
+    /// leaves (TASK-07)
     int64_t        created_mono_ms = 0;
 };
 

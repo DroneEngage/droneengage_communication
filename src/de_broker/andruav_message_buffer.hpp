@@ -40,6 +40,10 @@ namespace comm {
         // It uses a try_lock to avoid blocking other threads and returns nullptr if the queue is empty. This is beneficial in non-critical paths or for event loops where blocking isn't desired.
         std::unique_ptr<MessageWithSocket> peek_and_pop();
 
+        // Number of queued messages (m_message_count was never
+        // incremented in enqueue before TASK-07, so it underflowed).
+        uint32_t size() const { return m_message_count.load(std::memory_order_relaxed); }
+
     private:
         std::queue<std::unique_ptr<MessageWithSocket>> m_queue;
         std::mutex m_mutex;

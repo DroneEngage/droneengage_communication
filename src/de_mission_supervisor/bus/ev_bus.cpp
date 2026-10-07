@@ -249,7 +249,8 @@ Json_de CEventBus::publish (const std::string& name,
     Json_de wire = {{"mt", TYPE_AndruavMessage_DE_EVENT},
                     {"tg", ANDRUAV_PROTOCOL_SENDER_ALL},
                     {"ms", e.toJson()}};
-    // the send thread restamps the age when the copy leaves (P4A-05)
+    // the deferred build restamps the age when the copy leaves (P4A-05,
+    // TASK-07: on the io thread right before the write)
     wire[EV_WIRE_CREATED_KEY] = now_ms;
     if (send_msg) send_msg(wire);
     // a broadcast envelope announces us like a beacon does

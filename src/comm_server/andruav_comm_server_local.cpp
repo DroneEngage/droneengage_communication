@@ -21,6 +21,7 @@
 #include "andruav_unit.hpp"
 #include "../de_broker/de_modules_manager.hpp"
 #include "../de_mission_supervisor/sv_supervisor.hpp"
+#include "../de_mission_supervisor/bus/ev_routing.hpp"
 #include "andruav_comm_server_local.hpp"
 #include "andruav_facade.hpp"
 #include "andruav_parser.hpp"
@@ -232,6 +233,12 @@ void CAndruavCommServerLocal::connectToCommServer (const std::string& server_ip,
 
         std::atomic_store(&_cwsa_session,
             std::shared_ptr<de::andruav_servers::CWSASession>(_cwsa_proxy.run2(m_host.c_str(), m_port.c_str(), m_url_param.c_str(), m_key, m_party_id, "d", *this)));
+
+        // TASK-07: the outbound queue config rides each new session
+        const auto new_session = std::atomic_load(&_cwsa_session);
+        if (new_session)
+            new_session->setOutboundConfig(deParseOutboundConfig(
+                de::CConfigFile::getInstance().GetConfigJSON()));
 
         // free the retired sessions nobody else holds any more (their io
         // thread was joined by shutdown) - here, on the reconnect thread
@@ -621,7 +628,10 @@ void CAndruavCommServerLocal::API_sendSystemMessage(const int command_type, cons
 
 
     Json_de json_msg  = m_andruav_message.generateJSONSystemMessage (command_type, msg);
-    cwsa->writeText(json_msg.dump());
+    COutMeta meta;
+    meta.mt = command_type;
+    meta.is_system = true;              // ty:"s" -> critical class
+    cwsa->writeText(json_msg.dump(), meta);
     
 }
             
@@ -657,9 +667,86 @@ void CAndruavCommServerLocal::API_sendCMD (const std::string& target_name, const
     }
 
     Json_de json_msg  = m_andruav_message.generateJSONMessage (message_routing, m_party_id, target_name, command_type, msg);
-    cwsa->writeText(json_msg.dump());
+    COutMeta meta;
+    meta.mt = command_type;
+    meta.target = target_name;
+    cwsa->writeText(json_msg.dump(), meta);
 
 }
+
+/**
+ * TASK-07: the meta-carrying send - the bus's deferred build arrives
+ * here (meta.deferred = the raw {tg,mt,ms,_cm} wire message; the wire
+ * string is built on the io thread right before the write so its age
+ * includes the queue sojourn and an expired event never leaves).
+ */
+void CAndruavCommServerLocal::API_sendCMD (const std::string& target_name, const int command_type, const Json_de& msg, const COutMeta& meta_in)
+{
+    static std::mutex g_i_mutex; 
+
+    const std::lock_guard<std::mutex> lock(g_i_mutex);
+    
+    if (m_status != SOCKET_STATUS_REGISTERED) return ;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    if (!cwsa)  return ;
+
+    COutMeta meta = meta_in;
+    meta.mt = command_type;
+    meta.target = target_name;
+
+    std::string data;
+    if (meta.deferred.is_object())
+    {
+        const Json_de wire = meta.deferred;
+        data = wire.dump();     // push-time size estimate only
+        meta.finalize = deDeferredFinalize(wire,
+            [] (Json_de& w, const int64_t now_ms)
+            {
+                return de::mission_supervisor::bus::evStampAge(w, now_ms);
+            },
+            [this] (Json_de& w)
+            {
+                const std::string tg = w.value("tg", std::string());
+                return m_andruav_message.generateJSONMessage(
+                    tg.empty() ? CMD_COMM_GROUP : CMD_COMM_INDIVIDUAL,
+                    m_party_id, tg, w.value("mt", 0),
+                    w.contains("ms") ? w["ms"] : Json_de::object()).dump();
+            });
+    }
+    else
+    {
+        const std::string message_routing = target_name.empty()
+            ? CMD_COMM_GROUP : CMD_COMM_INDIVIDUAL;
+        data = m_andruav_message.generateJSONMessage(
+            message_routing, m_party_id, target_name, command_type, msg).dump();
+    }
+
+    cwsa->writeText(data, meta);
+}
+
+
+int CAndruavCommServerLocal::getCongestionLevel () const
+{
+    if (m_status != SOCKET_STATUS_REGISTERED) return 0;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    return cwsa ? cwsa->congestionLevel() : 0;
+}
+
+
+CWSASession::DeOutQueueStats CAndruavCommServerLocal::queueStats () const
+{
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    return cwsa ? cwsa->queueStats() : CWSASession::DeOutQueueStats{};
+}
+
+
+void CAndruavCommServerLocal::tickOutbound (const int64_t now_ms)
+{
+    if (m_status != SOCKET_STATUS_REGISTERED) return;
+    const auto cwsa = std::atomic_load(&_cwsa_session);
+    if (cwsa) cwsa->tickOutbound(now_ms);
+}
+
 
 std::string CAndruavCommServerLocal::API_sendCMDDummy (const std::string& target_name, const int command_type, const Json_de& msg)
 {
@@ -732,7 +819,10 @@ void CAndruavCommServerLocal::API_sendBinaryCMD (const std::string& target_party
     memcpy(&msg_ptr[json_msg.length()+1], bmsg, bmsg_length);
     if (cwsa) 
     {
-        cwsa->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length);
+        COutMeta meta;
+        meta.mt = command_type;
+        meta.target = target_party_id;
+        cwsa->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length, meta);
     }
 
     delete[] msg_ptr;

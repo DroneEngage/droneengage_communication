@@ -573,12 +573,10 @@ class CSupervisor
         std::string              m_fact_digest;
         uint64_t                 m_fact_digest_generation = 0;
         bus::CEvDrainQueue<bus::SvEvEnvelope> m_bus_pending;
-        // P4A-05: the bus sender thread - every bus wire message (1090
-        // events, 1091 acks) queues here instead of writing on the
-        // caller's thread; acks drain before events. Private to the bus
-        // until global TASK-07 lands (then send as class "critical").
-        bus::CEvSendQueue m_bus_send_queue;
-        std::thread       m_bus_send_thread;
+        // TASK-07: bus wire messages (1090/1091/1092) go straight into
+        // the session's outbound queue as class critical - the private
+        // CEvSendQueue + sender thread are gone (dedupe/replace ride the
+        // session queue's producer keys, age/TTL ride its finalize)
 
         CSupervisorCore  m_core;
         // SU-02: the sensor lane (de.package/2.1) - up to 4 sensor

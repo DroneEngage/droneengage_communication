@@ -106,6 +106,33 @@
     // arm -> goto); arming is never automatic.
     // "sv_allow_auto_launch"     : false,
 
+    // "outbound_queue" is optional - TASK-07: the bounded class-aware
+    // send queue on each comm-server session. Classes: critical
+    // (system ty:"s", errors, the 1090/1091/1092/1093/1094 fleet bus)
+    // pops first from its own lane; latest_wins (telemetry, copied
+    // from the comm server's server.config list) shares the FIFO with
+    // must_deliver and drops first under cap pressure; a subset
+    // coalesces in place by (mt,target,binary). enabled:false restores
+    // the old unbounded FIFO. All keys default to the values below;
+    // invalid entries fall back per key with a console error.
+    // "outbound_queue"           : {
+    //     "enabled"              : true,
+    //     "max_bytes"            : 1048576,
+    //     "max_messages"         : 4096,
+    //     "critical_max_messages": 512,
+    //     "critical_message_types"  : [1008, 1084, 1090, 1091, 1093, 1094],
+    //     "latest_wins_message_types" : [1002, 1003, 1036, 1043, 1053,
+    //         1059, 1078, 1083, 2022, 6001, 6502, 6503, 6506, 6507, 6508,
+    //         6510, 6516, 6520, 6529, 6535, 1092],
+    //     "coalesce_message_types"  : [1002, 1003, 1036, 1053, 1059,
+    //         6510, 6520, 6529, 6535],
+    //     // congestion level inputs (0-3): fill% + standing sojourn ms
+    //     "window_ms"            : 1000,
+    //     "level_fill_pct"       : [0, 10, 40, 80],
+    //     "level_sojourn_ms"     : [0, 500, 2000, 5000],
+    //     "down_after_ms"        : [0, 5000, 10000, 20000]
+    // },
+
     // "de_journal_dir" is optional; directory where the supervisor keeps
     // one append-only journal file per run (<run_id>.log, or
     // <pkg-hash-prefix>.pre.log before the first run). Lines are

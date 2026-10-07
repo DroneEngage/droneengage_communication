@@ -180,7 +180,8 @@ inline bool evOhMatches (const std::string& wire, const std::string& own)
 
 /// P4A-05: top-level wire key (never sent - API_sendCMD takes only
 /// tg/mt/ms) carrying the sender mono at which a 1090's age was 0, so
-/// the send thread stamps the age when the copy actually leaves
+/// the deferred build stamps the age when the copy actually leaves
+/// (TASK-07: on the io thread, right before the write)
 static constexpr const char* EV_WIRE_CREATED_KEY = "_cm";
 
 /**
@@ -209,146 +210,35 @@ inline bool evStampAge (Json_de& msg, const int64_t now_mono)
 
 
 /**
- * P4A-05: the bus sender queue. Acks (1091) always drain before events
- * (1090/1092); each lane keeps FIFO. pop() blocks until an item is
- * available or stop() is called (returns false when stopped AND drained).
- * Other de_comm traffic keeps its own path; only the bus's wire
- * messages ride this queue.
- *
- * Bounded: a stalled socket must not grow it without limit. A copy of an
- * event already queued for the same target (same tg + id, or a second
- * 1092 beacon) is not queued twice - the queued one leaves with a fresh
- * age anyway. A full lane drops its oldest item (the retry schedule
- * resends events; a lost ack only costs one retry).
+ * TASK-07: the producer key a bus wire message carries into the
+ * session's CDeOutboundQueue - one queued copy per (target, event id)
+ * (KEEP_FIRST; the same copy waits once, the retry schedule resends),
+ * one queued ack batch per (target, run), and one queued roster
+ * (REPLACE; a fresher state swaps in). Returns "" for anything keyless.
  */
-enum class EvSendPrio { ACK = 0, EVENT = 1 };
-
-class CEvSendQueue
+inline std::string evSendKey (const Json_de& msg)
 {
-    public:
-        static constexpr size_t EV_SENDQ_MAX_EVENTS = 512;
-        static constexpr size_t EV_SENDQ_MAX_ACKS   = 256;
-
-        void push (const EvSendPrio prio, Json_de msg)
-        {
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_stopped) return;
-                const bool ack = prio == EvSendPrio::ACK;
-                std::deque<Item>& q = ack ? m_ack_queue : m_event_queue;
-                Item it;
-                it.key = ack ? std::string() : keyOf(msg);
-                if (!it.key.empty() && !m_queued_keys.insert(it.key).second)
-                {
-                    // P4A-07: a queued roster is "latest wins" - replace
-                    // its payload (freshest state) instead of dropping
-                    // the new one, so a state change never leaves stale
-                    if (it.key == "roster")
-                        for (Item& qit : q)
-                            if (qit.key == it.key)
-                            { qit.msg = std::move(msg); break; }
-                    return;                 // the same copy already waits
-                }
-                if (q.size() >= (ack ? EV_SENDQ_MAX_ACKS
-                                     : EV_SENDQ_MAX_EVENTS))
-                {
-                    if (!q.front().key.empty()) m_queued_keys.erase(q.front().key);
-                    q.pop_front();
-                    ++m_dropped_count;
-                }
-                it.msg = std::move(msg);
-                q.push_back(std::move(it));
-            }
-            m_items_cv.notify_one();
-        }
-
-        /// false -> stopped and drained; the caller's loop exits
-        bool pop (Json_de& out)
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_items_cv.wait(lock, [this]
-            { return m_stopped || !m_ack_queue.empty() || !m_event_queue.empty(); });
-            std::deque<Item>& q = m_ack_queue.empty() ? m_event_queue : m_ack_queue;
-            if (q.empty()) return false;    // stopped + drained
-            if (!q.front().key.empty()) m_queued_keys.erase(q.front().key);
-            out = std::move(q.front().msg);
-            q.pop_front();
-            return true;
-        }
-
-        /// discard = true drops whatever is still queued (shutdown must
-        /// not hang behind a stalled socket - the persisted pending table
-        /// resumes the retries after a restart; a lost ack costs a retry)
-        void stop (const bool discard = false)
-        {
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_stopped = true;
-                if (discard)
-                {
-                    m_ack_queue.clear();
-                    m_event_queue.clear();
-                    m_queued_keys.clear();
-                }
-            }
-            m_items_cv.notify_all();
-        }
-
-        void clear ()
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_ack_queue.clear();
-            m_event_queue.clear();
-            m_queued_keys.clear();
-        }
-
-        /// undo a stop() - init() calls it so a re-init reopens the queue
-        void reset ()
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_stopped = false;
-        }
-
-        size_t size () const
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            return m_ack_queue.size() + m_event_queue.size();
-        }
-
-        /// items dropped by the bound (status)
-        int64_t dropped () const
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            return m_dropped_count;
-        }
-
-    private:
-        struct Item { Json_de msg; std::string key; };
-
-        /// one queued copy per (target, event id); one queued beacon
-        static std::string keyOf (const Json_de& msg)
-        {
-            if (!msg.is_object() || !msg.contains("ms") ||
-                !msg["ms"].is_object())
-                return std::string();
-            const Json_de& ms = msg["ms"];
-            const int mt = msg.value("mt", 0);
-            if (mt == TYPE_AndruavMessage_DE_ROSTER) return "roster";
-            if (mt != TYPE_AndruavMessage_DE_EVENT || !ms.contains("id") ||
-                !ms["id"].is_string())
-                return std::string();
-            return msg.value("tg", std::string()) + "|" +
-                   ms["id"].get<std::string>();
-        }
-
-        mutable std::mutex      m_mutex;
-        std::condition_variable m_items_cv;
-        std::deque<Item>        m_ack_queue;
-        std::deque<Item>        m_event_queue;
-        std::set<std::string>   m_queued_keys;
-        int64_t                 m_dropped_count = 0;
-        bool                    m_stopped = false;
-};
+    if (!msg.is_object() || !msg.contains("ms") ||
+        !msg["ms"].is_object())
+        return std::string();
+    const Json_de& ms = msg["ms"];
+    const int mt = msg.value("mt", 0);
+    if (mt == TYPE_AndruavMessage_DE_ROSTER) return "roster";
+    if (mt == TYPE_AndruavMessage_DE_EVENT)
+    {
+        if (!ms.contains("id") || !ms["id"].is_string()) return std::string();
+        return msg.value("tg", std::string()) + "|" +
+               ms["id"].get<std::string>();
+    }
+    if (mt == TYPE_AndruavMessage_DE_EVENT_ACK)
+    {
+        // one pending ack batch per (target, run); a deduped copy only
+        // costs one retry of the acking schedule
+        return msg.value("tg", std::string()) + "|ack|" +
+               ms.value("run", std::string());
+    }
+    return std::string();
+}
 
 } // namespace bus
 } // namespace mission_supervisor

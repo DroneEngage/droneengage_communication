@@ -1,3 +1,9 @@
+#include <algorithm>
+#include <iostream>
+
+#include <plog/Log.h>
+
+#include "../de_common/helpers/colors.hpp"
 #include "andruav_comm_server_manager.hpp"
 
 
@@ -41,6 +47,68 @@ void CAndruavCommServerManager::API_sendCMD (const std::string& target_party_id,
     CAndruavCommServerLocal::getInstance().API_sendCMD (target_party_id, command_type, msg);
 }
 
+
+
+void CAndruavCommServerManager::API_sendCMD (const std::string& target_party_id, const int command_type, const Json_de& msg, const COutMeta& meta) const
+{
+    CAndruavCommServer::getInstance().API_sendCMD (target_party_id, command_type, msg, meta);
+    CAndruavCommServerLocal::getInstance().API_sendCMD (target_party_id, command_type, msg, meta);
+}
+
+
+int CAndruavCommServerManager::getCongestionLevel () const
+{
+    return std::max(CAndruavCommServer::getInstance().getCongestionLevel(),
+                    CAndruavCommServerLocal::getInstance().getCongestionLevel());
+}
+
+
+void CAndruavCommServerManager::addCongestionListener (const std::function<void(int)>& fn)
+{
+    m_congestion_listeners.push_back(fn);
+}
+
+
+CAndruavCommServerManager::COutQueueSnapshot
+CAndruavCommServerManager::queueStats () const
+{
+    const CWSASession::DeOutQueueStats a = CAndruavCommServer::getInstance().queueStats();
+    const CWSASession::DeOutQueueStats b = CAndruavCommServerLocal::getInstance().queueStats();
+    COutQueueSnapshot s;
+    s.critical_len = std::max(a.critical_len, b.critical_len);
+    s.critical_dropped = a.dropped_critical + b.dropped_critical;
+    s.level = getCongestionLevel();
+    return s;
+}
+
+
+void CAndruavCommServerManager::tick ()
+{
+    const int64_t now_ms = deOutboundMonoNowMs();
+    CAndruavCommServer::getInstance().tickOutbound(now_ms);
+    CAndruavCommServerLocal::getInstance().tickOutbound(now_ms);
+
+    const int level = getCongestionLevel();
+    if (level != m_last_congestion_level)
+    {
+        const CWSASession::DeOutQueueStats a = CAndruavCommServer::getInstance().queueStats();
+        const CWSASession::DeOutQueueStats b = CAndruavCommServerLocal::getInstance().queueStats();
+        std::cout << _LOG_CONSOLE_BOLD_TEXT << "outbound congestion "
+                  << m_last_congestion_level << " -> " << level
+                  << " fill=" << a.fill_pct << "/" << b.fill_pct
+                  << " sojourn=" << a.sojourn_ms << "/" << b.sojourn_ms
+                  << " drops c/md/lw="
+                  << (a.dropped_critical + b.dropped_critical) << "/"
+                  << (a.dropped_must + b.dropped_must) << "/"
+                  << (a.dropped_latest + b.dropped_latest)
+                  << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        PLOG(plog::info) << "outbound congestion " << m_last_congestion_level
+                         << " -> " << level;
+        for (const auto& fn : m_congestion_listeners)
+            if (fn) fn(level);
+        m_last_congestion_level = level;
+    }
+}
 
 
 const std::string CAndruavCommServerManager::API_sendCMDDummy (const std::string& target_party_id, const int command_type, const Json_de& msg) const

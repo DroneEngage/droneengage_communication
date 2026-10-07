@@ -40,16 +40,22 @@ void CSupervisor::sendStatus ()
                 j["bus"] = {{"out", m_bus.m_events_out}, {"in", m_bus.m_events_in},
                             {"dup", m_bus.m_duplicates}, {"drop", m_bus.m_drops},
                             {"gap", m_bus.m_gaps}, {"via", via},
-                            // P4A-05: delivery tracking; "sq" documents
-                            // the active send path (private queue until
-                            // global TASK-07 lands)
+                            // TASK-07: bus traffic rides the session's
+                            // critical lane now - sq_len is the max
+                            // critical-lane size across sessions,
+                            // sq_drop their summed critical drops and
+                            // cg the manager's congestion level
                             {"pending", m_bus.pendingEvents()},
                             {"undelivered", m_bus.undeliveredTotal()},
                             {"undel", m_bus.undeliveredJson()},
                             {"avg_delivery_ms", m_bus.avgDeliveryMs()},
-                            {"sq", "bus"},
-                            {"sq_len", (int64_t) m_bus_send_queue.size()},
-                            {"sq_drop", m_bus_send_queue.dropped()}};
+                            {"sq", "comm"},
+                            {"sq_len",
+                             (int64_t) de::andruav_servers::CAndruavCommServerManager::getInstance().queueStats().critical_len},
+                            {"sq_drop",
+                             de::andruav_servers::CAndruavCommServerManager::getInstance().queueStats().critical_dropped},
+                            {"cg",
+                             de::andruav_servers::CAndruavCommServerManager::getInstance().getCongestionLevel()}};
                 // P4A-08 W9: the world model as this vehicle sees it -
                 // the GCS warns on a vehicle-vs-vehicle divergence
                 Json_de div = Json_de::array();

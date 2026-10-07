@@ -175,6 +175,24 @@ bool test_revoke ()
     return true;
 }
 
+// P4F-06 — the wire broadcasts id8 only; a reloaded GCS revokes by it
+bool test_revoke_id8 ()
+{
+    CSvLaunchGrant s;
+    s.accept(goodGrant(), goodCtx(), 1000);
+    // a short prefix (< 8 chars) never matches
+    ASSERT_FALSE(s.revoke("abcd123").ok);
+    // a wrong id8 rejects as unknown_grant
+    ASSERT_FALSE(s.revoke("ffffeeee").ok);
+    ASSERT_EQ(s.state(), SvGrantState::VALID);
+    // the broadcast id8 revokes
+    const auto r = s.revoke("abcd1234");
+    ASSERT_TRUE(r.ok);
+    ASSERT_EQ(s.state(), SvGrantState::VOID);
+    ASSERT_EQ(s.voidWhy(), "revoked");
+    return true;
+}
+
 bool test_replace_resets_uses ()
 {
     CSvLaunchGrant s;
@@ -309,6 +327,7 @@ int main ()
         {"expiry_fake_clock",          test_expiry_fake_clock},
         {"used_up",                    test_used_up},
         {"revoke",                     test_revoke},
+        {"revoke_id8",                 test_revoke_id8},
         {"replace_resets_uses",        test_replace_resets_uses},
         {"serialize_restore_same_boot",test_serialize_restore_same_boot},
         {"restore_new_boot",           test_restore_new_boot},

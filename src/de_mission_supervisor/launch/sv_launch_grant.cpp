@@ -117,7 +117,13 @@ SvGrantResult CSvLaunchGrant::voidGrant (const std::string& why)
 
 SvGrantResult CSvLaunchGrant::revoke (const std::string& grant_id)
 {
-    if (m_state != SvGrantState::VALID || grant_id != m_grant.id)
+    // the wire broadcasts only id8 (status.launch.id) - a GCS that
+    // reloaded mid-run knows just that prefix, so an 8+ char prefix of
+    // the live id revokes too
+    const bool match = grant_id == m_grant.id ||
+        (grant_id.size() >= 8 &&
+         m_grant.id.compare(0, grant_id.size(), grant_id) == 0);
+    if (m_state != SvGrantState::VALID || !match)
     {
         // {a:"revoke_launch"} naming another id - the unit answers
         // rejected unknown_grant; no state change

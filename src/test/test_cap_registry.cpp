@@ -385,6 +385,49 @@ bool test_has_action_deprecated_alias ()
 }
 
 
+bool test_event_pattern_adverts ()
+{
+    std::cout << "Testing: PF-02 adverts (resources + event_patterns) register..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    // an advert carrying ONLY the new keys registers like any other
+    const std::string adv = Json{{"schema","de.cap/1"},{"ns","gpio"},{"module","m"},{"ver","1"},
+        {"resources", {{"led","out"},{"btn","in"}}},
+        {"event_patterns", {
+            {"*.went_on", {{"kind","fact"},{"payload",{{"v",{{"type","int"}}},{"src",{{"type","string"}}}}}}},
+            {"*.on",      {{"kind","command"},{"res",{"out"}}}}
+        }}}.dump();
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+    ASSERT_EQ(reg.ownerModule("gpio"), "mod1");
+
+    // the matcher resolves <key>.<verb> against the registered advert
+    const Json a = reg.advertOf("gpio");
+    using de::comm::capMatchEventPattern;
+    ASSERT_TRUE(capMatchEventPattern(a, "led", "went_on", "fact") != nullptr);
+    ASSERT_TRUE(capMatchEventPattern(a, "led", "on", "command") != nullptr);
+    ASSERT_TRUE(capMatchEventPattern(a, "btn", "on", "command") == nullptr);
+    ASSERT_TRUE(capMatchEventPattern(a, "led", "on", "fact") == nullptr);
+
+    // the pre-PF-02 fake stays rejected: a dotted/wildcard events key
+    // drops the whole advert
+    g_warnings.clear();
+    const std::string bad = Json{{"schema","de.cap/1"},{"ns","sdr"},{"module","m2"},{"ver","1"},
+        {"events", {{"*.went_on", Json::object()}}}}.dump();
+    reg.onModuleCaps("mod2", Json{{"caps", {bad}}, {"ch", de::comm::capAdvertHash({bad})}}, 0);
+    ASSERT_TRUE(reg.advertOf("sdr").is_null());
+
+    // a malformed PF-02 key also drops the whole advert
+    const std::string bad2 = Json{{"schema","de.cap/1"},{"ns","sdr"},{"module","m2"},{"ver","1"},
+        {"event_patterns", {{"went_on", Json::object()}}}}.dump();
+    reg.onModuleCaps("mod2", Json{{"caps", {bad2}}, {"ch", de::comm::capAdvertHash({bad2})}}, 0);
+    ASSERT_TRUE(reg.advertOf("sdr").is_null());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Capability registry tests (P3-02) ===" << std::endl;
@@ -399,6 +442,7 @@ int main ()
     if (!test_refused_advert_not_refetched()) return 1;
     if (!test_has_action_deprecated_alias())  return 1;
     if (!test_owner_death_refetches_only_clashed()) return 1;
+    if (!test_event_pattern_adverts())      return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

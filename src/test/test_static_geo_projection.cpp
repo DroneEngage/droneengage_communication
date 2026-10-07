@@ -60,6 +60,17 @@ static Json_de box (const double x, const double y, const double w,
                           {"conf", conf}}}};
 }
 
+/// TASK-B4-01 box: geometry + the detector's own class metadata
+static Json_de classedBox (const double x, const double y, const double w,
+                           const double h, const double conf,
+                           const int class_id, const std::string& class_name)
+{
+    return Json_de{{"b", {{"x", x}, {"y", y}, {"w", w}, {"h", h},
+                          {"conf", conf},
+                          {"class_id", class_id},
+                          {"class_name", class_name}}}};
+}
+
 static CStaticGeoProjector& freshProjector (Harness& h,
                                             const Json_de& config)
 {
@@ -321,6 +332,129 @@ bool test_class_name_and_advert ()
     return true;
 }
 
+/**
+ * TASK-B4-01: the box's own class beats the 1076-selected class, a
+ * classed box honours min_conf, a legacy class-less box keeps the
+ * selected-class behaviour, and the throttle is keyed per detected class.
+ */
+bool test_box_class_wins ()
+{
+    std::cout << "Testing: B4-01 box class overrides the selected class" << std::endl;
+
+    Harness h;
+    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
+    p.setPose(LAT, LNG, 90.0);
+    p.onAdvertised(true);
+
+    // class list + a single selected class: "person"
+    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
+    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});
+
+    // (a) the detector says "car" while the selected class is "person"
+    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    ASSERT_TRUE(h.events.size() == 1);
+    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
+    ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 0.9, 1e-9);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+bool test_box_confidence_gates ()
+{
+    std::cout << "Testing: B4-01 box confidence gates min_conf" << std::endl;
+
+    Harness h;
+    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
+    p.setPose(LAT, LNG, 90.0);
+    p.onAdvertised(true);
+
+    // (b) a classed box below min_conf is dropped
+    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.3, 2, "car"));
+    ASSERT_TRUE(h.events.empty());
+
+    // the generic producer's "confidence" alias is gated the same way
+    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
+        {"w", 0.1}, {"h", 0.1}, {"confidence", 0.3},
+        {"class_id", 2}, {"class_name", "car"}}}});
+    ASSERT_TRUE(h.events.empty());
+
+    // over min_conf -> event with the detector's confidence + class
+    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
+        {"w", 0.1}, {"h", 0.1}, {"confidence", 0.95},
+        {"class_id", 2}, {"class_name", "car"}}}});
+    ASSERT_TRUE(h.events.size() == 1);
+    ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 0.95, 1e-9);
+    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+bool test_legacy_box_fallback ()
+{
+    std::cout << "Testing: B4-01 legacy box keeps selected-class behaviour" << std::endl;
+
+    Harness h;
+    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
+    p.setPose(LAT, LNG, 90.0);
+    p.onAdvertised(true);
+
+    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
+    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});
+
+    // (c) a geometry-only box still reports the selected class and the
+    // legacy 1.0 confidence
+    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
+                                        {"w", 0.1}, {"h", 0.1}}}});
+    ASSERT_TRUE(h.events.size() == 1);
+    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "person");
+    ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 1.0, 1e-9);
+
+    // a class_id without a name resolves through the 1077 class list
+    h.events.clear();
+    h.now_us += 6000000;   // clear the same-class throttle
+    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
+        {"w", 0.1}, {"h", 0.1}, {"conf", 0.9}, {"class_id", 2}}}});
+    ASSERT_TRUE(h.events.size() == 1);
+    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+bool test_throttle_is_per_detected_class ()
+{
+    std::cout << "Testing: B4-01 throttle keyed by detected class" << std::endl;
+
+    Harness h;
+    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
+    p.setPose(LAT, LNG, 90.0);
+    p.onAdvertised(true);
+
+    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
+    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});    // selected: person
+
+    // (d) a "person" box then a "car" box in the same spot and rate
+    // window: the detected class differs, so nothing is throttled away
+    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 0, "person"));
+    ASSERT_TRUE(h.events.size() == 1);
+    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "person");
+
+    h.now_us += 200000;   // +0.2 s, inside the 1 s rate window, unmoved
+    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    ASSERT_TRUE(h.events.size() == 2);
+    ASSERT_TRUE(h.events[1]["ed"]["class"].get<std::string>() == "car");
+
+    // a second unmoved "car" in the same window IS throttled
+    h.now_us += 200000;
+    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    ASSERT_TRUE(h.events.size() == 2);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
 int main ()
 {
     int failed = 0;
@@ -331,6 +465,10 @@ int main ()
     if (!test_inactive_means_no_events())         failed++;
     if (!test_invoke_enable_disable_idempotent()) failed++;
     if (!test_class_name_and_advert())            failed++;
+    if (!test_box_class_wins())                   failed++;
+    if (!test_box_confidence_gates())             failed++;
+    if (!test_legacy_box_fallback())              failed++;
+    if (!test_throttle_is_per_detected_class())   failed++;
 
     if (failed == 0) {
         std::cout << "All static geo-projection tests PASSED!" << std::endl;

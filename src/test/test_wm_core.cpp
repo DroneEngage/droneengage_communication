@@ -435,7 +435,25 @@ int main (int argc, char** argv)
         const std::string name = c.value("name", "?");
         std::vector<WmDetection> dets;
         std::vector<WmDecision> decs;
-        for (const auto& d : c["detections"]) dets.push_back(parseDet(d));
+        for (const auto& d : c["detections"])
+        {
+            // a "p" entry is a raw event payload: it goes through the
+            // ingest filter (B4-01: a payload "class" string that differs
+            // from the declared cls drops the detection entirely)
+            if (d.contains("p"))
+            {
+                WmDetection det;
+                if (wmDetectionFromEvent(d["p"], d.value("id", ""),
+                                         d.value("src", ""),
+                                         d.value("t", 0.0),
+                                         d.value("cls", ""), det))
+                    dets.push_back(det);
+            }
+            else
+            {
+                dets.push_back(parseDet(d));
+            }
+        }
         for (const auto& d : c["decisions"]) decs.push_back(parseDec(d));
         std::map<std::string, WmDetection> tombs;
         if (c.contains("tombstones"))

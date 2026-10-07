@@ -3,6 +3,7 @@
 #include <iostream>
 
 #include "../de_common/de_databus/messages.hpp"
+#include "../de_common/helpers/ai_box.hpp"
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
 #include "../version.h"
@@ -271,32 +272,33 @@ void CStaticGeoProjector::onAITargetLocation (const Json_de& cmd)
 {
     if (!m_config.enabled || !m_caps_advertised) return;
 
-    // best object box: b {x,y,w,h} 0..1 top-left corner; optional conf, tm.
-    // "tm"/latency are ignored: the pose is fixed, and a live gimbal angle
-    // is read at receive time (the documented residual error).
+    // best object box: b {x,y,w,h} 0..1 top-left corner; optional conf,
+    // class_id/class_name (B4-01) and tm. "tm"/latency are ignored: the
+    // pose is fixed, and a live gimbal angle is read at receive time (the
+    // documented residual error).
     if (!cmd.contains("b") || !cmd["b"].is_object()) return;
     const Json_de& b = cmd["b"];
 
-    if (!b.contains("x") || !b["x"].is_number()) return;
-    if (!b.contains("y") || !b["y"].is_number()) return;
-    if (!b.contains("w") || !b["w"].is_number()) return;
-    if (!b.contains("h") || !b["h"].is_number()) return;
+    de::ai::AiBox box;
+    if (!de::ai::aiBoxParse(b, box)) return;
 
-    const double conf = b.value("conf", 1.0);
-    if (conf < m_config.min_conf) return;
+    if (box.confidence < m_config.min_conf) return;
 
-    const double bw = b["w"].get<double>();
-    const double bh = b["h"].get<double>();
-    const double u = geoBoxToCentered(b["x"].get<double>()) + bw / 2.0;
-    const double v = geoBoxToCentered(b["y"].get<double>()) + bh / 2.0;
+    // B4-01: the detected class wins; a legacy box falls back to the
+    // 1076-selected class
+    const std::string cls = de::ai::aiBoxClassName(box, m_class_names,
+                                                 selectedClassName());
+    const double u = geoBoxToCentered(box.x) + box.w / 2.0;
+    const double v = geoBoxToCentered(box.y) + box.h / 2.0;
 
-    emitDetection(u, v, bw, bh, conf);
+    emitDetection(u, v, box.w, box.h, box.confidence, cls);
 }
 
 
 void CStaticGeoProjector::emitDetection (const double u, const double v,
                                          const double bw, const double bh,
-                                         const double conf)
+                                         const double conf,
+                                         const std::string& cls)
 {
     if (!m_pose_set) return;
 
@@ -340,8 +342,8 @@ void CStaticGeoProjector::emitDetection (const double u, const double v,
     const uint64_t now = nowUs();
     m_last_fix_us = now;
 
-    // per-class throttle: rate_hz cap + moved-or-5s gate (same as P3-07)
-    const std::string cls = selectedClassName();
+    // per-class throttle on the DETECTED class (B4-01): rate_hz cap +
+    // moved-or-5s gate (same as P3-07)
     ThrottleEntry& te = m_throttle[cls.empty() ? "*" : cls];
 
     const uint64_t period_us = (m_config.rate_hz > 0.0)

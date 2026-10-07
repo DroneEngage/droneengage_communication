@@ -147,7 +147,8 @@ namespace comm
                                         std::string& err);
             void emitDetection (const double u, const double v,
                                 const double bw, const double bh,
-                                const double conf);
+                                const double conf,
+                                const std::string& cls);
             void setEnabled (const bool enabled);
             std::string selectedClassName () const;
             uint64_t nowUs () const;

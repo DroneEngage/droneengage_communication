@@ -3544,15 +3544,18 @@ std::vector<SvCommand> CSupervisorCore::onAllocActivate (
 
 
 std::vector<SvCommand> CSupervisorCore::onMissionWithdrawn (
-        const std::string& mission_id, const int64_t now_ms)
+        const std::string& mission_id, const int64_t now_ms,
+        const std::string& reason)
 {
     std::vector<SvCommand> cmds;
     if (m_active_mission != mission_id ||
         (m_mission_state != SvMissionState::ACTIVE &&
          m_mission_state != SvMissionState::ACTIVATING))
         return finish(std::move(cmds));
+    // P4B-12: the takeover layer names the cause (e.g. "takeover moot")
+    const std::string r = reason.empty() ? "claim lost" : reason;
     cmds.push_back(SvCommand::journal("mission " + mission_id +
-                                      " withdrawn (claim lost)"));
+                                      " withdrawn (" + r + ")"));
     // ends cleanly through its end_state and pops the preempted mission
     // back up - the same path a natural completion takes
     completeActiveMission(now_ms, cmds);

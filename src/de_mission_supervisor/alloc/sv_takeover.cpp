@@ -97,7 +97,8 @@ CSvTakeover::Own* CSvTakeover::ownByKey (const std::string& instance_key) noexce
 CSvTakeover::Own* CSvTakeover::ownOfSector (const std::string& aid, const int index) noexcept
 {
     for (auto& kv : m_own)
-        if (kv.second.aid == aid && kv.second.index == index)
+        if (kv.second.aid == aid && kv.second.index == index &&
+            !kv.second.ended)
             return &kv.second;
     return nullptr;
 }
@@ -109,7 +110,8 @@ void CSvTakeover::journal (const std::string& kind, const std::string& msg) noex
 }
 
 
-void CSvTakeover::noteProgress (const Json_de& p) noexcept
+void CSvTakeover::noteProgress (const Json_de& p, const std::string& src,
+                                const uint64_t now_ms) noexcept
 {
     alloc::svAllocProgressMerge(m_progress, p);
     // a completed sector resolves its orphan outright — nothing left
@@ -120,6 +122,11 @@ void CSvTakeover::noteProgress (const Json_de& p) noexcept
         if (sec != nullptr && sec->orphan && !sec->resolved)
             resolveOrphan(*sec, "complete");
     }
+    // P4B-12: the report is trusted as the sender's own only when the
+    // server-stamped src matches the payload's party (TRANSPORT L2)
+    if (!aid.empty() && p.contains("index") && src == strField(p, "party"))
+        checkMoot(aid, numField(p, "index", -1), src,
+                  p.value("done", Json_de::array()), now_ms);
 }
 
 
@@ -133,6 +140,9 @@ void CSvTakeover::noteClaim (const Json_de& p, const std::string& src) noexcept
     if (party.empty()) return;
 
     Sector& sec = *sector(aid, index);
+    // P4B-12: remember every claimant before the precedence check - a
+    // later moot report is trusted from sector claimants only
+    sec.claimants.insert(party);
     if (alloc::svAllocClaimWins(p, &sec.claim))
     {
         sec.claim = p;
@@ -167,6 +177,12 @@ void CSvTakeover::noteRelease (const Json_de& p, const std::string& src,
 
     const std::string self = m_hooks.self_party ? m_hooks.self_party() : std::string();
     if (strField(p, "party") == self) return;   // our own release — no self-orphan
+
+    // P4B-12: the release's done list is evidence even when the release
+    // itself is not accepted - it may moot our takeover (never the GCS
+    // path: the operator asked for this explicitly)
+    if (!by_gcs && src == strField(p, "party"))
+        checkMoot(aid, index, src, p.value("done", Json_de::array()), now_ms);
 
     Sector& sec = *sector(aid, index);
     if (!alloc::svAllocReleaseAccept(p, sec.owner, by_gcs)) return;
@@ -234,6 +250,102 @@ void CSvTakeover::onPeerLost (const std::string& party, const uint64_t now_ms) n
                           " owner " + party + " lost, done " +
                           std::to_string((int) done.size()));
     }
+}
+
+
+void CSvTakeover::onSelfOnline (const uint64_t now_ms) noexcept
+{
+    // P4B-12: our link just came back - one forced progress digest per
+    // own row (ended rows included, their complete preserved). The
+    // 10 s window does not apply here, and an active row's throttle
+    // state is deliberately untouched.
+    if (!m_hooks.publish) return;
+    for (auto& kv : m_own)
+    {
+        Own& o = kv.second;
+        Json_de payload = progressPayload(o, now_ms, o.emitted_final);
+        const int n = (int) payload.value("done", Json_de::array()).size();
+        const int total = numField(payload, "total", 0);
+        m_cmds.push_back({"publish", "sys.alloc.progress",
+                          std::move(payload), Json_de(), ""});
+        journal("PROGRESS_DIGEST", o.aid + ":" + std::to_string(o.index) +
+                " done " + std::to_string(n) + "/" + std::to_string(total));
+    }
+}
+
+
+void CSvTakeover::checkMoot (const std::string& aid, const int index,
+                             const std::string& party,
+                             const Json_de& extra_done,
+                             const uint64_t now_ms) noexcept
+{
+    const std::string self = m_hooks.self_party ? m_hooks.self_party() : std::string();
+    if (party.empty() || party == self) return;
+    Sector* sec = sector(aid, index);
+    if (sec == nullptr || sec->claimants.count(party) == 0) return;
+
+    // do we hold the sector by takeover - activated, or claimed and
+    // still waiting for the mission slot?
+    Own* o = ownOfSector(aid, index);
+    const bool activated = (o != nullptr && o->takeover && !o->ended);
+    const bool claimed = !activated && sec->we_claimed && !sec->activated;
+    if (!activated && !claimed) return;
+
+    Json_de merged = Json_de::array();
+    const Json_de* rec = alloc::svAllocProgressGet(m_progress, aid, index);
+    if (rec != nullptr)
+        alloc::svAllocDoneUnion(merged, rec->value("done", Json_de::array()));
+    alloc::svAllocDoneUnion(merged, extra_done);
+
+    // our segment: for an activated takeover the lanes minus what we
+    // inherited; for a bare claim the lanes not done at claim time
+    const Json_de& exclude = activated ? o->inherited_done : sec->claim_done;
+    Json_de segment = Json_de::array();
+    if (m_hooks.sector_lanes)
+    {
+        const Json_de lanes = m_hooks.sector_lanes(aid, index);
+        if (lanes.is_array())
+            for (const Json_de& l : lanes)
+            {
+                const int id = numField(l, "id", -1);
+                if (id >= 0 && !hasLane(exclude, id)) segment.push_back(id);
+            }
+    }
+    const Json_de own_done = activated ? o->own_done : Json_de::array();
+    if (!alloc::svAllocTakeoverMoot(segment, own_done, merged)) return;
+
+    Json_de covered = own_done;
+    alloc::svAllocDoneUnion(covered, merged);
+    const int total = rec != nullptr ? numField(*rec, "total", -1)
+                    : (m_hooks.sector_lanes
+                            ? (int) m_hooks.sector_lanes(aid, index).size() : -1);
+    journal("TAKEOVER_MOOT", aid + ":" + std::to_string(index) + " by " +
+            party + " done " + std::to_string((int) covered.size()) +
+            "/" + std::to_string(total));
+
+    if (!activated)
+    {
+        // claimed but never instantiated - just drop it
+        sec->resolved = true;
+        return;
+    }
+    // the full coverage rides our final emit: union the report into
+    // the inherited set, then a forced complete progress. The mission
+    // ends through its end_state; no release - the sector is claimed.
+    alloc::svAllocDoneUnion(o->inherited_done, merged);
+    m_cmds.push_back({"withdraw", "takeover moot", Json_de(), Json_de(),
+                      o->instance_key});
+    emitProgress(*o, now_ms, true);
+    o->emitted_final = true;
+    o->ended = true;
+    // ownership reverts to the reporting claimant: their coverage is
+    // the last word, and a later LOST must be able to re-orphan what
+    // is left. Our stale 'remaining' claim record clears with it
+    sec->owner = party;
+    sec->claim = {{"party", party}, {"part", "origin"},
+                  {"t", (int64_t) now_ms}};
+    sec->we_claimed = false;
+    sec->activated = false;
 }
 
 
@@ -576,14 +688,9 @@ int CSvTakeover::remainingCount (const std::string& aid, const int index,
 }
 
 
-void CSvTakeover::emitProgress (Own& o, const uint64_t now_ms,
-                                const bool final_emit) noexcept
+Json_de CSvTakeover::progressPayload (Own& o, const uint64_t now_ms,
+                                      const bool complete) noexcept
 {
-    if (!m_hooks.publish) return;
-    if (!final_emit && o.last_emit_ms != 0 &&
-        now_ms - o.last_emit_ms < C_PROGRESS_MS)
-        return;                                     // inside the 10 s window
-
     Json_de done = o.inherited_done;
     alloc::svAllocDoneUnion(done, o.own_done);
 
@@ -615,13 +722,28 @@ void CSvTakeover::emitProgress (Own& o, const uint64_t now_ms,
         {"total", total},
         {"t",     (int64_t) now_ms},
     };
-    if (final_emit) payload["complete"] = true;
+    if (complete) payload["complete"] = true;
+    return payload;
+}
+
+
+void CSvTakeover::emitProgress (Own& o, const uint64_t now_ms,
+                                const bool final_emit) noexcept
+{
+    if (!m_hooks.publish) return;
+    if (!final_emit && o.last_emit_ms != 0 &&
+        now_ms - o.last_emit_ms < C_PROGRESS_MS)
+        return;                                     // inside the 10 s window
+
+    Json_de payload = progressPayload(o, now_ms, final_emit);
+    const int n = (int) payload["done"].size();
+    const int total = numField(payload, "total", 0);
     m_cmds.push_back({"publish", "sys.alloc.progress", std::move(payload),
                       Json_de(), ""});
     o.last_emit_ms = now_ms;
     o.emit_dirty = false;
     if (final_emit) journal("PROGRESS", o.aid + ":" + std::to_string(o.index) +
-                                        " complete " + std::to_string((int) done.size()) +
+                                        " complete " + std::to_string(n) +
                                         "/" + std::to_string(total));
 }
 
@@ -750,6 +872,8 @@ void CSvTakeover::claimOrphan (Sector& sec, const uint64_t now_ms) noexcept
                       },
                       Json_de(), ""});
     sec.we_claimed = true;
+    sec.claimants.insert(m_hooks.self_party ? m_hooks.self_party() : "");
+    sec.claim_done = done;
     sec.claim = {{"party", m_hooks.self_party ? m_hooks.self_party() : ""},
                  {"part", "remaining"}, {"t", (int64_t) now_ms}};
     sec.owner = strField(sec.claim, "party");
@@ -768,6 +892,13 @@ void CSvTakeover::adoptOrphan (Sector& sec, const uint64_t now_ms) noexcept
     const Json_de d = sectorDone(sec.aid, sec.index);
     Json_de done = d.is_object() ? d.value("done", Json_de::array()) : Json_de::array();
     const int remaining = remainingCount(sec.aid, sec.index, done);
+
+    // P4B-12 R4: never start a takeover that has no lanes left
+    if (remaining == 0)
+    {
+        resolveOrphan(sec, "nothing left");
+        return;
+    }
 
     // the original alloc the orphan claimed under — the accepted
     // assign's sector entry — plus skip_lanes = done

@@ -43,6 +43,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,7 +63,8 @@ namespace mission_supervisor
 struct SvTkoCommand
 {
     std::string type;           // "publish" | "journal" | "activate" | "withdraw"
-    std::string name;           // publish: envelope | journal: kind
+    std::string name;           // publish: envelope | journal: kind |
+                                // withdraw: reason (empty = "claim lost")
     Json_de     payload;        // publish payload | journal msg | activate ctx
     Json_de     event;          // activate: the trigger event
     std::string instance_key;   // activate/withdraw: mission instance key
@@ -129,8 +131,11 @@ class CSvTakeover
 
         // --- inputs -------------------------------------------------
 
-        /// a sys.alloc.progress envelope from any party (ours included)
-        void noteProgress (const Json_de& p) noexcept;
+        /// a sys.alloc.progress envelope from any party (ours included);
+        /// `src` is the server-stamped sender - a claimant's own report
+        /// may make our takeover moot (P4B-12)
+        void noteProgress (const Json_de& p, const std::string& src,
+                           const uint64_t now_ms = 0) noexcept;
 
         /// a sys.alloc.claim envelope — plain or part:'remaining'
         void noteClaim (const Json_de& p, const std::string& src) noexcept;
@@ -147,6 +152,12 @@ class CSvTakeover
         /// roster BACK — re-check our own sector's claims; a returning
         /// peer may have re-broadcast a takeover claim we missed
         void onPeerBack (const std::string& party, uint64_t now_ms) noexcept;
+
+        /// P4B-12: our own comm line went offline -> online during a
+        /// run - re-publish every own row's progress so the fleet sees
+        /// what we flew while deaf; one forced digest per row per edge,
+        /// complete preserved, throttle state untouched
+        void onSelfOnline (uint64_t now_ms) noexcept;
 
         /// P2-11 restore — the same check for the persisted sector, and
         /// the persisted own-sector row for post-reboot progress
@@ -208,6 +219,13 @@ class CSvTakeover
             int         self_rank   = 0;              // 0 = not a candidate
             bool        we_claimed  = false;          // our 'remaining' claim out
             bool        activated   = false;          // activate cmd emitted
+            // P4B-12: every party seen in any sys.alloc.claim for this
+            // sector this run - a moot report is trusted from claimants
+            // only; not persisted (claims re-seen via catch-up)
+            std::set<std::string> claimants;
+            // the lanes done when WE claimed - the unactivated moot
+            // segment baseline
+            Json_de     claim_done  = Json_de::array();
         };
 
         // our own sector mission — progress emit + end detection
@@ -251,7 +269,19 @@ class CSvTakeover
         /// the progress/release publish commands (queued, not called
         /// directly) — progress drops silently inside the 10 s window
         void emitProgress (Own& o, uint64_t now_ms, bool force) noexcept;
+        /// the payload emitProgress and the self-online digest share -
+        /// done = inherited ∪ own, sector total per the takeover rules
+        Json_de progressPayload (Own& o, uint64_t now_ms,
+                                 bool complete) noexcept;
         void emitRelease (const Own& o, const std::string& reason) noexcept;
+
+        /// P4B-12: a claimant's report may moot our takeover - stands
+        /// the activated Own down (TAKEOVER_MOOT + withdraw + a forced
+        /// complete final emit) or resolves a claimed-not-activated
+        /// sector; partial coverage does nothing
+        void checkMoot (const std::string& aid, const int index,
+                        const std::string& party, const Json_de& extra_done,
+                        const uint64_t now_ms) noexcept;
 
         /// end-of-mission classification for one of our sectors —
         /// returns "" while alive, "skip" when the alloc layer already

@@ -9,10 +9,10 @@
  * The stateful wrapper (sv_takeover) keeps the tables; these helpers
  * carry the spec's deterministic rules:
  *
- *   progress  — progress[aid][index] = {done:[lane ids], total, t,
- *               complete}; the latest message wins (a progress payload
- *               with an older or equal `t` than the stored one is
- *               stale and ignored).
+ *   progress  — progress[aid][index] = {party, done:[lane ids], total,
+ *               t, complete, src}; staleness is per party (CLOCK T1):
+ *               src[party] tracks the newest accepted `t` per sender,
+ *               `done` unions and `complete` only ever sets.
  *   orphan    — a claimed sector whose owner the roster reports LOST
  *               (never merely STALE) is orphaned; `done` is the last
  *               progress seen — the lane in flight counts as NOT done.
@@ -61,13 +61,26 @@ void svAllocDoneUnion (Json_de& a, const Json_de& b) noexcept;
 
 /**
  * Merge one sys.alloc.progress payload into the table:
- *   table[aid][index] = {party, done:[ids], total, t, complete}
- * Latest message wins — a payload whose `t` is older than the stored
- * one is stale and ignored (equal `t` accepts, arrival order decides);
- * `done` unions so a lane once reported done stays done. Returns true
- * when the record changed.
+ *   table[aid][index] = {party, done:[ids], total, t, complete, src}
+ * Staleness is per party — a payload is stale only when the same
+ * sender already delivered a newer `t` (src[party]); two parties'
+ * monotonic clocks are never compared (P4B-12, CLOCK T1). `done` is
+ * the union across reports, `complete` ORs, `total` keeps the max,
+ * and `party`/`t` carry the latest accepted payload's values. A
+ * record restored without `src` treats it as seeded from its stored
+ * party/t. Returns true when the record changed.
  */
 bool svAllocProgressMerge (Json_de& table, const Json_de& p) noexcept;
+
+/**
+ * P4B-12 — is our takeover moot? True iff `segment` is non-empty and
+ * every lane id in it appears in `own_done` ∪ `merged_done`. For an
+ * activated takeover `segment` is the sector lanes minus inherited
+ * done; for a claim not yet activated it is the lanes not done at
+ * claim time.
+ */
+bool svAllocTakeoverMoot (const Json_de& segment, const Json_de& own_done,
+                          const Json_de& merged_done) noexcept;
 
 /// the merged record for (aid, index), or null when none is stored
 const Json_de* svAllocProgressGet (const Json_de& table,

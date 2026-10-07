@@ -368,8 +368,10 @@ void CSupervisor::takeoverRunLocked (std::vector<SvCommand>& out)
         }
         else if (c.type == "withdraw")
         {
+            // P4B-12: the takeover layer names the withdraw reason
+            // ("takeover moot"); empty keeps the "claim lost" default
             std::vector<SvCommand> wc =
-                m_core.onMissionWithdrawn(c.instance_key, nowMs());
+                m_core.onMissionWithdrawn(c.instance_key, nowMs(), c.name);
             out.insert(out.end(), wc.begin(), wc.end());
         }
     }
@@ -413,7 +415,7 @@ void CSupervisor::allocEventLocked (const bus::SvEvEnvelope& e,
     else if (e.n == "sys.alloc.release")
         m_takeover.noteRelease(e.p, e.src, false, (uint64_t) now);
     else if (e.n == "sys.alloc.progress")
-        m_takeover.noteProgress(e.p);
+        m_takeover.noteProgress(e.p, e.src, (uint64_t) now);
     m_alloc.onEnvelope(e.n, e.p, (uint64_t) now, out);
     takeoverRunLocked(out);
 }

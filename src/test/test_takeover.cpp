@@ -177,6 +177,84 @@ void pureTestReleaseAccept ()
 }
 
 
+/* ---- P4B-12: the merge is clock-correct and unions across parties -- */
+
+void pureTestProgressMergeCrossParty ()
+{
+    Json table = Json::object();
+    CHECK_TRUE(alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+             {"done", Json::array({0})}, {"total", 2}, {"t", 900000}}));
+    // a different party's clock is never compared (CLOCK T1): a report
+    // with a smaller `t` from another party still merges, done unions
+    CHECK_TRUE(alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"},
+             {"done", Json::array({1})}, {"total", 2}, {"t", 100}}));
+    const Json* rec = alloc::svAllocProgressGet(table, "a1", 0);
+    CHECK_TRUE((*rec)["done"] == Json::array({0, 1}));
+    // party and t carry the latest ACCEPTED payload
+    CHECK_TRUE((*rec)["party"] == "u9");
+    CHECK_TRUE((*rec)["t"] == 100);
+    // ...and that party's own older resend is still stale
+    CHECK_TRUE(!alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"},
+             {"done", Json::array()}, {"total", 2}, {"t", 50}}));
+    CHECK_TRUE((*alloc::svAllocProgressGet(table, "a1", 0))["done"] ==
+               Json::array({0, 1}));
+}
+
+void pureTestProgressMergeUnion ()
+{
+    Json table = Json::object();
+    CHECK_TRUE(alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+             {"done", Json::array({0, 1})}, {"total", 3}, {"t", 100}}));
+    // same party, newer t, SMALLER done: the union keeps lane 1 - a
+    // lane once reported done stays done
+    CHECK_TRUE(alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+             {"done", Json::array({0})}, {"total", 3}, {"t", 200}}));
+    const Json* rec = alloc::svAllocProgressGet(table, "a1", 0);
+    CHECK_TRUE((*rec)["done"] == Json::array({0, 1}));
+    CHECK_TRUE((*rec)["t"] == 200);   // newest accepted payload wins t
+
+    // complete only ever sets; total keeps the max
+    CHECK_TRUE(alloc::svAllocProgressMerge(table,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+             {"done", Json::array({0, 1, 2})}, {"total", 3}, {"t", 300},
+             {"complete", true}}));
+    CHECK_TRUE((*alloc::svAllocProgressGet(table, "a1", 0))["complete"] ==
+               true);
+
+    // a record restored from an older run file - no `src` map - merges
+    Json old = Json::object();
+    old["a1"]["0"] = Json{{"party", "u5"}, {"done", Json::array({0})},
+                          {"total", 2}, {"t", 100}, {"complete", false}};
+    CHECK_TRUE(alloc::svAllocProgressMerge(old,
+        Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"},
+             {"done", Json::array({1})}, {"total", 2}, {"t", 10}}));
+    CHECK_TRUE((*alloc::svAllocProgressGet(old, "a1", 0))["done"] ==
+               Json::array({0, 1}));
+}
+
+void pureTestTakeoverMoot ()
+{
+    const Json seg = Json::array({0, 1, 2});
+    // an empty segment never moots - nothing was adopted
+    CHECK_TRUE(!alloc::svAllocTakeoverMoot(Json::array(),
+        Json::array(), Json::array({0, 1, 2})));
+    // coverage split across our own lanes and the merged report
+    CHECK_TRUE(alloc::svAllocTakeoverMoot(seg,
+        Json::array({0}), Json::array({1, 2})));
+    // one lane still missing
+    CHECK_TRUE(!alloc::svAllocTakeoverMoot(seg,
+        Json::array({0}), Json::array({1})));
+    // the report alone covers it
+    CHECK_TRUE(alloc::svAllocTakeoverMoot(seg,
+        Json::array(), Json::array({0, 1, 2})));
+}
+
+
 /* ================================================================== *
  *  CSvTakeover harness                                                *
  * ================================================================== */
@@ -343,7 +421,8 @@ void makeOrphan (TkoHarness& h, const std::string& aid, const int index,
     h.tko.noteClaim(Json{{"aid", aid}, {"index", index}, {"party", owner},
                          {"part", "origin"}}, owner);
     h.tko.noteProgress(Json{{"aid", aid}, {"index", index}, {"party", owner},
-                            {"done", done}, {"total", 2}, {"t", now - 10}});
+                            {"done", done}, {"total", 2}, {"t", now - 10}},
+                       owner);
     h.tko.onPeerLost(owner, now);
     h.drain();
 }
@@ -655,7 +734,7 @@ void smTestReleaseOrphans ()
                          {"part", "origin"}}, "u5");
     h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
                             {"done", Json::array({0})}, {"total", 2},
-                            {"t", 900}});
+                            {"t", 900}}, "u5");
 
     // a release from a third party is ignored - only the owner (or the
     // GCS path) releases
@@ -678,7 +757,7 @@ void smTestReleaseOrphans ()
     // a partial release orphans and the takeover skips exactly done
     h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
                             {"done", Json::array({0})}, {"total", 3},
-                            {"t", 1100}});
+                            {"t", 1100}}, "u5");
     h.lanes["a1"].push_back(Json{{"id", 2},
                                  {"a", Json::array({10.002, 10.0})},
                                  {"b", Json::array({10.002, 10.001})}});
@@ -691,7 +770,10 @@ void smTestReleaseOrphans ()
     h.tick(1200);
     const SvTkoCommand* claim = h.lastPublish("sys.alloc.claim");
     CHECK_TRUE(claim != nullptr);
-    CHECK_TRUE((*claim).payload["skip"] == Json::array({0}));
+    // P4B-12 union semantics: the earlier done:[0,1] release stays
+    // unioned - the newer done:[0] report does not retract it, so the
+    // claim skips both lanes and only lane 2 remains
+    CHECK_TRUE((*claim).payload["skip"] == Json::array({0, 1}));
 }
 
 /* ---- conflicting takeover claims: lower party id wins -------------- */
@@ -826,7 +908,7 @@ void smTestGcsReleaseOrphans ()
                          {"part", "origin"}}, "u5");
     h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
                             {"done", Json::array({0})}, {"total", 2},
-                            {"t", 900}});
+                            {"t", 900}}, "u5");
 
     // the same input rejected without by_gcs when the party isn't the
     // recorded owner (u9), accepted by_gcs - like a GCS release would be
@@ -906,6 +988,289 @@ void smTestOperatorReleaseSkipsSecondEmit ()
     }
 }
 
+/* ---- P4B-12: the adopter stands down when the deaf owner's report
+ *      covers its whole remaining segment (TAKEOVER_MOOT) ------------ */
+
+/// adopt a1:0 (two lanes, lane 0 done) from the lost owner u5; returns
+/// the takeover mission's instance key in `ikey`
+void adoptOneLane (TkoHarness& h, std::string& ikey)
+{
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    h.tick(1000);
+    for (const SvTkoCommand& c : h.cmds)
+        if (c.type == "activate") ikey = c.instance_key;
+    h.posture["mission"] = "ACTIVE";
+    h.posture["active"] = ikey;
+    h.lane_counts[ikey] = 1;
+    h.tick(1500);
+}
+
+void smTestOwnerCompleteWhileDeafMootsAdopter ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    std::string ikey;
+    adoptOneLane(h, ikey);
+    CHECK_TRUE(!ikey.empty());
+
+    // u5 returns and reports the sector fully flown - our remaining
+    // lane is already done, so our takeover is moot
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0, 1})}, {"total", 2},
+                            {"t", 900}, {"complete", true}}, "u5");
+    h.drain();
+    CHECK_TRUE(h.journaled("TAKEOVER_MOOT a1:0 by u5"));
+    CHECK_TRUE(h.cmdCount("withdraw") == 1);
+    bool saw_reason = false;
+    for (const SvTkoCommand& c : h.cmds)
+        if (c.type == "withdraw")
+        {
+            CHECK_TRUE(c.instance_key == ikey);
+            CHECK_TRUE(c.name == "takeover moot");
+            saw_reason = true;
+        }
+    CHECK_TRUE(saw_reason);
+    // a forced complete final emit reports the union - never a release
+    const SvTkoCommand* p = h.lastPublish("sys.alloc.progress");
+    CHECK_TRUE(p != nullptr);
+    CHECK_TRUE((*p).payload["complete"] == true);
+    CHECK_TRUE((*p).payload["done"] == Json::array({0, 1}));
+    CHECK_TRUE(h.publishCount("sys.alloc.release") == 0);
+}
+
+void smTestPartialReportKeepsFlying ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    std::string ikey;
+    adoptOneLane(h, ikey);
+
+    // the owner's report does not cover our remaining lane - no moot,
+    // no withdraw, no journal
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0})}, {"total", 2},
+                            {"t", 900}}, "u5");
+    h.drain();
+    CHECK_TRUE(h.cmdCount("withdraw") == 0);
+    CHECK_TRUE(!h.journaled("TAKEOVER_MOOT"));
+}
+
+void smTestMootRefusedNonClaimant ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    std::string ikey;
+    adoptOneLane(h, ikey);
+
+    // u9 never claimed this sector - a complete report from a
+    // bystander cannot stand the adopter down
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u9"},
+                            {"done", Json::array({0, 1})}, {"total", 2},
+                            {"t", 900}, {"complete", true}}, "u9");
+    h.drain();
+    CHECK_TRUE(h.cmdCount("withdraw") == 0);
+    CHECK_TRUE(!h.journaled("TAKEOVER_MOOT"));
+}
+
+void smTestMootRefusedSrcMismatch ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    std::string ikey;
+    adoptOneLane(h, ikey);
+
+    // the server-stamped src differs from the payload's party - a
+    // forged or relayed report never moots (TRANSPORT L2)
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0, 1})}, {"total", 2},
+                            {"t", 900}, {"complete", true}}, "u2");
+    h.drain();
+    CHECK_TRUE(h.cmdCount("withdraw") == 0);
+    CHECK_TRUE(!h.journaled("TAKEOVER_MOOT"));
+}
+
+void smTestMootBeforeActivation ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.templates["a2"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.lanes["a2"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    h.states["a2"] = claimedState("a2", "search", "u5", 0);
+
+    // two orphans in one sweep: a1 claims and adopts, a2 claims but
+    // the one-adoption-per-sweep rule leaves it claimed, not activated
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    makeOrphan(h, "a2", 0, "u5", Json::array({0}), 1000);
+    h.tick(1000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 2);
+    CHECK_TRUE(h.cmdCount("activate") == 1);
+
+    // the owner's fresh report covers the lanes a2 claimed - drop the
+    // claim, never instantiate
+    h.tko.noteProgress(Json{{"aid", "a2"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0, 1})}, {"total", 2},
+                            {"t", 900}, {"complete", true}}, "u5");
+    h.drain();
+    CHECK_TRUE(h.journaled("TAKEOVER_MOOT a2:0 by u5"));
+    h.tick(2000);
+    CHECK_TRUE(h.cmdCount("activate") == 1);
+    CHECK_TRUE(h.cmdCount("withdraw") == 0);
+}
+
+void smTestAdoptZeroRemainingResolves ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.templates["a2"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.lanes["a2"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    h.states["a2"] = claimedState("a2", "search", "u5", 0);
+
+    // a2 claims but cannot adopt this sweep; a non-claimant's report
+    // covers the rest before it can - the adoption guard resolves it
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    makeOrphan(h, "a2", 0, "u5", Json::array({0}), 1000);
+    h.tick(1000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 2);
+    CHECK_TRUE(h.cmdCount("activate") == 1);
+
+    h.tko.noteProgress(Json{{"aid", "a2"}, {"index", 0}, {"party", "u9"},
+                            {"done", Json::array({0, 1})}, {"total", 2},
+                            {"t", 900}}, "u9");
+    h.drain();
+
+    h.tick(2000);
+    CHECK_TRUE(h.journaled("ORPHAN a2:0 nothing left"));
+    CHECK_TRUE(h.cmdCount("activate") == 1);
+    CHECK_TRUE(!h.journaled("TAKEOVER a2:0"));
+}
+
+void smTestDigestOnSelfOnline ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.states["a1"] = claimedState("a1", "search", "u1", 0, "search|e1");
+    h.posture["mission"] = "ACTIVE";
+    h.posture["active"] = "search|e1";
+    h.lane_counts["search|e1"] = 1;
+    h.steps[1] = "gen:lane0_a";
+    h.steps[2] = "gen:lane0_b";
+    h.tko.onReached(1, 1000);
+    h.tko.onReached(2, 1100);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);
+
+    // our link returns: the own row re-publishes a forced digest
+    h.tko.onSelfOnline(1500);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 2);
+    const SvTkoCommand* d = h.lastPublish("sys.alloc.progress");
+    CHECK_TRUE((*d).payload["done"] == Json::array({0}));
+    CHECK_TRUE(!(*d).payload.contains("complete"));   // not finished yet
+    CHECK_TRUE(h.journaled("PROGRESS_DIGEST a1:0 done 1/1"));
+
+    // the mission then completes; the row ends with complete:true
+    h.posture["mission"] = "NONE";
+    h.posture["active"] = "";
+    h.states["a1"].phase = alloc::SvAllocPhase::DONE;
+    h.states["a1"].outcome = "done";
+    h.tick(2000);
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 3);
+    CHECK_TRUE((*h.lastPublish("sys.alloc.progress")).payload["complete"] ==
+               true);
+
+    // a second offline→online edge digests again - the ended row
+    // re-states complete:true
+    h.tko.onSelfOnline(5000);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 4);
+    CHECK_TRUE((*h.lastPublish("sys.alloc.progress")).payload["complete"] ==
+               true);
+}
+
+void smTestDigestDoesNotResetThrottle ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.states["a1"] = claimedState("a1", "search", "u1", 0, "search|e1");
+    h.posture["mission"] = "ACTIVE";
+    h.posture["active"] = "search|e1";
+    h.lane_counts["search|e1"] = 2;
+    h.steps[1] = "gen:lane0_a";
+    h.steps[2] = "gen:lane0_b";
+    h.steps[3] = "gen:lane1_a";
+    h.steps[4] = "gen:lane1_b";
+
+    h.tko.onReached(1, 1000);
+    h.tko.onReached(2, 1100);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);   // emit at 1100
+
+    // lane 1 completes inside the 10 s window - dirty but throttled
+    h.tko.onReached(3, 1200);
+    h.tko.onReached(4, 1300);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);
+
+    // the digest is forced but must NOT reset the window: the pending
+    // emit still lands on the original schedule (11100, not 11500)
+    h.tko.onSelfOnline(1500);
+    h.drain();
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 2);   // the digest
+    CHECK_TRUE(h.journaled("PROGRESS_DIGEST a1:0 done 2/2"));
+
+    h.tick(11101);
+    CHECK_TRUE(h.publishCount("sys.alloc.progress") == 3);   // throttle kept
+    CHECK_TRUE((*h.lastPublish("sys.alloc.progress")).payload["done"] ==
+               Json::array({0, 1}));
+}
+
+void smTestRetakeoverAfterMootSeesUnion ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    std::string ikey;
+    adoptOneLane(h, ikey);
+    h.steps[1] = "gen:lane1_a";
+    h.steps[2] = "gen:lane1_b";
+    h.tko.onReached(1, 1600);
+    h.tko.onReached(2, 1700);
+    h.drain();
+
+    // the owner returns having finished lane 0 - the union (its lane 0
+    // + our lane 1) covers our remaining segment -> moot. The report is
+    // deliberately not complete: a complete record could never
+    // re-orphan and the retakeover below needs one
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0})}, {"total", 2},
+                            {"t", 900}}, "u5");
+    h.drain();
+    CHECK_TRUE(h.journaled("TAKEOVER_MOOT a1:0 by u5"));
+    CHECK_TRUE(h.cmdCount("withdraw") == 1);
+
+    // the sector re-orphans with a NEW lane - the fresh claim skips
+    // the union of our lanes and the owner's report
+    h.lanes["a1"].push_back(Json{{"id", 2},
+                                 {"a", Json::array({10.002, 10.0})},
+                                 {"b", Json::array({10.002, 10.001})}});
+    h.posture["mission"] = "NONE";
+    h.posture["active"] = "";
+    h.tko.onPeerLost("u5", 3000);
+    h.drain();
+    h.tick(3000);
+    const SvTkoCommand* claim = h.lastPublish("sys.alloc.claim");
+    CHECK_TRUE(claim != nullptr);
+    CHECK_TRUE((*claim).payload["skip"] == Json::array({0, 1}));
+}
+
 } // anonymous namespace
 
 
@@ -917,6 +1282,9 @@ int main ()
     pureTestTiming();
     pureTestClaimPrecedence();
     pureTestReleaseAccept();
+    pureTestProgressMergeCrossParty();
+    pureTestProgressMergeUnion();
+    pureTestTakeoverMoot();
 
     smTestLostOrphansAndRank1TakesOver();
     smTestForeignClaimCancelsTimer();
@@ -934,6 +1302,15 @@ int main ()
     smTestIsolatedNeverOrphansOrClaims();
     smTestGcsReleaseOrphans();
     smTestOperatorReleaseSkipsSecondEmit();
+    smTestOwnerCompleteWhileDeafMootsAdopter();
+    smTestPartialReportKeepsFlying();
+    smTestMootRefusedNonClaimant();
+    smTestMootRefusedSrcMismatch();
+    smTestMootBeforeActivation();
+    smTestAdoptZeroRemainingResolves();
+    smTestDigestOnSelfOnline();
+    smTestDigestDoesNotResetThrottle();
+    smTestRetakeoverAfterMootSeesUnion();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " takeover" << std::endl;

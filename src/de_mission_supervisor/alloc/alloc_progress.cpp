@@ -121,6 +121,7 @@ bool de::mission_supervisor::alloc::svAllocProgressMerge (Json_de& table,
             return false;
         const int index = (int) p["index"].get<double>();
         const std::string key = std::to_string(index);
+        const std::string party = strField(p, "party");
 
         if (!table.is_object()) table = Json_de::object();
         if (!table.contains(aid) || !table[aid].is_object())
@@ -130,22 +131,73 @@ bool de::mission_supervisor::alloc::svAllocProgressMerge (Json_de& table,
             (by_index.contains(key) && by_index[key].is_object())
           ? by_index[key] : Json_de(nullptr);
 
-        // latest message wins: an older `t` than the stored one is a
-        // stale resend; equal or missing `t` accepts, arrival decides
+        // P4B-12 (CLOCK T1): staleness is per PARTY - src[party] holds
+        // the newest `t` accepted from that sender and a different
+        // party's clock is never compared. A record restored from an
+        // older run file carries no `src`; seed it from the stored
+        // party/t so a same-party resend still drops.
         const int64_t t = (int64_t) numField(p, "t", -1);
-        const int64_t prev_t = prev.is_object() ? (int64_t) numField(prev, "t", -1) : -1;
-        if (prev.is_object() && prev_t >= 0 && t >= 0 && t < prev_t)
-            return false;
+        Json_de src = prev.is_object()
+                    ? prev.value("src", Json_de::object())
+                    : Json_de::object();
+        if (!src.is_object()) src = Json_de::object();
+        if (src.empty() && prev.is_object())
+        {
+            const std::string pp = strField(prev, "party");
+            const int64_t pt = (int64_t) numField(prev, "t", -1);
+            if (!pp.empty() && pt >= 0) src[pp] = pt;
+        }
+        if (!party.empty() && t >= 0 && src.contains(party) &&
+            src[party].is_number() && t < (int64_t) src[party].get<double>())
+            return false;                       // a stale resend
 
+        // a lane once reported done stays done; complete only sets
+        Json_de done = prev.is_object()
+                     ? prev.value("done", Json_de::array())
+                     : Json_de::array();
+        svAllocDoneUnion(done, p.value("done", Json_de()));
+        if (!party.empty() && t >= 0) src[party] = t;
         Json_de rec = {
-            {"party",    strField(p, "party")},
-            {"done",     normDone(p.value("done", Json_de()))},
-            {"total",    (int) numField(p, "total", 0)},
+            {"party",    party},
+            {"done",     std::move(done)},
+            {"total",    std::max((int) numField(p, "total", 0),
+                                  prev.is_object()
+                                      ? (int) numField(prev, "total", 0) : 0)},
             {"t",        t},
-            {"complete", p.value("complete", false)},
+            {"complete", p.value("complete", false) ||
+                         (prev.is_object() && prev.value("complete", false))},
+            {"src",      std::move(src)},
         };
         if (rec == prev) return false;
         by_index[key] = std::move(rec);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+
+bool de::mission_supervisor::alloc::svAllocTakeoverMoot (
+        const Json_de& segment, const Json_de& own_done,
+        const Json_de& merged_done) noexcept
+{
+    try
+    {
+        if (!segment.is_array() || segment.empty()) return false;
+        for (const Json_de& e : segment)
+        {
+            if (!e.is_number()) continue;
+            const double id = e.get<double>();
+            bool covered = false;
+            for (const Json_de* set : {&own_done, &merged_done})
+                if (set->is_array())
+                    for (const Json_de& d : *set)
+                        if (d.is_number() && d.get<double>() == id)
+                            covered = true;
+            if (!covered) return false;
+        }
         return true;
     }
     catch (...)

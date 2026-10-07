@@ -5184,6 +5184,41 @@ bool test_p607_end_mission_idle_refused ()
 }
 
 
+// ------------------------------------------------------------------ P4B-12
+
+// onMissionWithdrawn: the default journal text is unchanged ("claim
+// lost"); an explicit reason names itself ("takeover moot")
+bool test_p4b12_withdraw_reason ()
+{
+    std::cout << "Testing: P4B-12 withdraw reason default + custom..." << std::endl;
+
+    {
+        CSupervisorCore sv;
+        const int nav_id = startP207RunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(2, 200);
+        const std::vector<SvCommand> cmds = sv.onMissionWithdrawn("main", 300);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                        "mission main withdrawn (claim lost)"));
+    }
+    {
+        CSupervisorCore sv;
+        const int nav_id = startP207RunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(2, 200);
+        const std::vector<SvCommand> cmds =
+            sv.onMissionWithdrawn("main", 300, "takeover moot");
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                        "mission main withdrawn (takeover moot)"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -5288,6 +5323,7 @@ int main ()
     if (!test_p607_end_mission_resumes_stack())   return 1;
     if (!test_p607_end_mission_end_state())       return 1;
     if (!test_p607_end_mission_idle_refused())    return 1;
+    if (!test_p4b12_withdraw_reason())            return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

@@ -1797,6 +1797,18 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             cc = m_core.onCommLine(d == DRONE_COMM_LINE_ONLINE, nowMs());
+            // P4B-12: a real offline -> online edge while a run is live
+            // re-publishes our sector progress - the core's own journal
+            // condition detects the edge, we do not re-detect it
+            if (d == DRONE_COMM_LINE_ONLINE && !m_core.runId().empty())
+                for (const SvCommand& c : cc)
+                    if (c.kind == SvCmdKind::JOURNAL &&
+                        c.text == "comm line online")
+                    {
+                        m_takeover.onSelfOnline((uint64_t) nowMs());
+                        takeoverRunLocked(cc);
+                        break;
+                    }
         }
         execCommands(cc);
     }

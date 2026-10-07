@@ -383,9 +383,12 @@ class CSupervisorCore
                                                 const Json_de& alloc,
                                                 const int64_t now_ms);
         /// a lost sector claim ends the sector mission through its
-        /// end_state like a normal completion
+        /// end_state like a normal completion; `reason` journals as
+        /// "withdrawn (<reason>)" - empty keeps the claim-lost default
         std::vector<SvCommand> onMissionWithdrawn (const std::string& mission_id,
-                                                   const int64_t now_ms);
+                                                   const int64_t now_ms,
+                                                   const std::string& reason =
+                                                       "claim lost");
         /// P6-07: the operator's {a:"end_mission"} - the active (or
         /// ACTIVATING) mission ends through the normal completion path:
         /// end_state applies and the preemption stack resumes. Refused

@@ -1410,8 +1410,23 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
         else
         {
             m_pending_valid = false;
-            fault("activation of mission " + m_active_mission +
-                  " failed: " + err, cmds);
+            if (m_engine != SvEngineState::RUNNING)
+            {
+                // P4B-11: the activation was superseded while the run was
+                // already paused (a hold takeover aborts an in-flight
+                // upload_start; a pilot mode change pauses the same way) -
+                // journal and park the mission instead of faulting
+                cmds.push_back(SvCommand::journal(
+                    "activation of " + m_active_mission + " aborted while " +
+                    svEngineStateName(m_engine) + ": " + err));
+                m_mission_state = SvMissionState::NONE;
+                cmds.push_back(SvCommand::status());
+            }
+            else
+            {
+                fault("activation of mission " + m_active_mission +
+                      " failed: " + err, cmds);
+            }
         }
         return finish(std::move(cmds));
     }
@@ -1726,6 +1741,31 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
             // reports through the CONTINGENCY table even when we asked.
             expectModes({"guided", "loiter", "brake"}, now_ms);
         }
+    }
+    cmds.push_back(SvCommand::status());
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onHoldEnded (const std::string& why,
+                                                     const int64_t now_ms)
+{
+    std::vector<SvCommand> cmds;
+    (void) now_ms;
+
+    cmds.push_back(SvCommand::journal("hold ended (" + why + ")"));
+
+    if (m_engine == SvEngineState::RUNNING &&
+        (why == "gcs" || why == "depilot"))
+    {
+        // another owner controls the vehicle - same posture as a pilot
+        // mode change; the stack is kept
+        pauseRun("pilot:" + why, cmds);
+        // an in-flight activation must not FAULT on the late
+        // ok:false "hold taken over" result - disarm its bookkeeping;
+        // onNavResult journals the result without faulting a PAUSED run
+        m_awaiting_start_seq = -1;
+        m_activation_deadline_ms = -1;
     }
     cmds.push_back(SvCommand::status());
     return finish(std::move(cmds));

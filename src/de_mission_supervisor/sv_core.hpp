@@ -360,6 +360,13 @@ class CSupervisorCore
         std::vector<SvCommand> onGuidedEnded (const std::string& why,
                                               const int64_t now_ms);
 
+        /// P4B-11: adapter e:"hold" state:"ended" - an owned mission
+        /// hold (DE-Pilot op 5) was ended by an external party.
+        /// "gcs"/"depilot" hand control over -> pause; "mode"/"cmd"
+        /// are journal-only (onFcMode already owns the mode path)
+        std::vector<SvCommand> onHoldEnded (const std::string& why,
+                                            const int64_t now_ms);
+
         /// P2-08: paged mode turns activations into adapter uploads -
         /// the activation deadline must cover the 20 s upload_start
         /// budget instead of the in-layout goto budget

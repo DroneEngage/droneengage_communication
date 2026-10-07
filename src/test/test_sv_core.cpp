@@ -5219,6 +5219,96 @@ bool test_p4b12_withdraw_reason ()
 }
 
 
+// ------------------------------------------------------------------ P4B-11
+
+// e:"hold" state:"ended" why:"gcs"/"depilot" - another owner took the
+// vehicle out of an owned mission hold: pause the run, keep the stack,
+// and do NOT fault on the adapter's late ok:false "hold taken over"
+// result for an in-flight activation
+bool test_p4b11_hold_end_gcs_pauses ()
+{
+    std::cout << "Testing: P4B-11 hold ended (gcs) pauses..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);   // ACTIVATING, result pending
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+
+    std::vector<SvCommand> cmds = sv.onHoldEnded("gcs", 300);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "pilot:gcs");
+    ASSERT_TRUE(hasJournalContaining(cmds, "hold ended (gcs)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_p4b11_hold_end_depilot_pauses ()
+{
+    std::cout << "Testing: P4B-11 hold ended (depilot) pauses..." << std::endl;
+
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onHoldEnded("depilot", 300);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_EQ(sv.pauseReason(), "pilot:depilot");
+    ASSERT_TRUE(hasJournalContaining(cmds, "hold ended (depilot)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// why:"mode"/"cmd" never touch the run - the mode report itself owns
+// the pilot-mode path; an explicit adapter command is journal-only
+bool test_p4b11_hold_end_mode_cmd_journal_only ()
+{
+    std::cout << "Testing: P4B-11 hold ended (mode/cmd) journals only..." << std::endl;
+
+    CSupervisorCore sv;
+    startP207RunAtSeq(sv, 2);
+    std::vector<SvCommand> cmds = sv.onHoldEnded("mode", 300);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(hasJournalContaining(cmds, "hold ended (mode)"));
+    cmds = sv.onHoldEnded("cmd", 400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(hasJournalContaining(cmds, "hold ended (cmd)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// while PAUSED/IDLE a hold-end is a journal line only; and a takeover
+// during an in-flight activation leaves the late ok:false result as a
+// journal + parked mission instead of a FAULT
+bool test_p4b11_hold_end_while_paused_no_fault ()
+{
+    std::cout << "Testing: P4B-11 hold ended while paused - late result no fault..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);   // activation in flight
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    // the takeover pauses the run before the upload result arrives
+    std::vector<SvCommand> cmds = sv.onHoldEnded("gcs", 300);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    cmds = sv.onNavResult(nav_id, false, "hold taken over (gcs)", 400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);   // not FAULT
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 0);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_TRUE(hasJournalContaining(cmds, "aborted while"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -5324,6 +5414,11 @@ int main ()
     if (!test_p607_end_mission_end_state())       return 1;
     if (!test_p607_end_mission_idle_refused())    return 1;
     if (!test_p4b12_withdraw_reason())            return 1;
+
+    if (!test_p4b11_hold_end_gcs_pauses())          return 1;
+    if (!test_p4b11_hold_end_depilot_pauses())      return 1;
+    if (!test_p4b11_hold_end_mode_cmd_journal_only()) return 1;
+    if (!test_p4b11_hold_end_while_paused_no_fault()) return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

@@ -1573,6 +1573,28 @@ void CSupervisor::onNavStatus (const Json_de& ms)
         return;
     }
 
+    if (e == "hold")
+    {
+        // P4B-11: de_mavlink's owned mission hold (DE-Pilot op 5) -
+        // only state:"ended" mutates run state; "gcs"/"depilot" pause,
+        // "mode" is owned by the e:"mode" path, "cmd" is journal-only
+        const std::string state = ms.value("state", "");
+        if (state == "ended")
+        {
+            std::vector<SvCommand> cmds;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                cmds = m_core.onHoldEnded(ms.value("why", "?"), now);
+            }
+            execCommands(cmds);
+        }
+        else if (state == "active" || state == "refused")
+        {
+            journalAppend("mission hold " + state + " on the adapter");
+        }
+        return;
+    }
+
     if (e == "current" || e == "reached")
     {
         if (!ms.contains("seq") || !ms["seq"].is_number()) return;

@@ -137,6 +137,13 @@ void CSupervisor::init ()
     // P4F-02: the fact store stamps the same id - a restored evidence
     // block with a different boot marks its facts age_unknown
     m_core.setBootId(svBootId());
+    // TASK-07.1: the comm-server congestion level drives the roster
+    // rate - the listener fires on the manager's 1 Hz main-thread tick
+    de::andruav_servers::CAndruavCommServerManager::getInstance()
+        .addCongestionListener([this] (const int lvl)
+        {
+            onCongestionLevel(lvl);
+        });
     m_bus.deliver = [this] (const bus::SvEvEnvelope& e)
     {
         m_bus_pending.push(e);
@@ -244,6 +251,15 @@ void CSupervisor::init ()
         jsonConfig["sv_peer_lost_s"].is_number())
         m_cfg_peer_lost_ms =
             (int64_t) (jsonConfig["sv_peer_lost_s"].get<double>() * 1000);
+    // TASK-07.1: the per-level send-rate scale (P4A rule 7) - a bad
+    // value keeps the default [1,1,0.5,0.5] with a console error
+    if (!svParseRosterCongestionScale(jsonConfig, m_cfg_roster_scale))
+        std::cout << _ERROR_CONSOLE_TEXT_ << "Supervisor: "
+                  << "sv_roster_congestion_scale needs 4 numbers in (0,1] "
+                  << "- using [1,1,0.5,0.5]" << _NORMAL_CONSOLE_TEXT_
+                  << std::endl;
+    m_roster_effective_hz = svRosterEffectiveHz(m_cfg_roster_rate_hz,
+                                              m_cfg_roster_scale, 0);
     m_roster.setRates(m_cfg_roster_rate_hz, m_cfg_peer_lost_ms);
     // the bus's "heard again after silence" fallback must outlast a
     // roster period with margin (4 periods), never below its 12 s default

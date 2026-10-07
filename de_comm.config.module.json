@@ -91,6 +91,14 @@
     // "stale" after 3/hz s (15 s at 0.2 Hz).
     // "sv_roster_hz"             : 0.2,
 
+    // "sv_roster_congestion_scale" is optional, default [1,1,0.5,0.5] -
+    // TASK-07.1 (P4A rule 7): 4 numbers in (0,1] indexed by the outbound
+    // congestion level; the effective roster rate is sv_roster_hz x
+    // scale[level] (floor 0.05 Hz) and rides the roster "hz" field, so
+    // peers widen their stale/lost thresholds before the longer gap.
+    // [1,1,1,1] disables the scaling.
+    // "sv_roster_congestion_scale" : [1, 1, 0.5, 0.5],
+
     // "sv_peer_lost_s" is optional, default 15. Seconds without a roster
     // message before a fleet peer is "lost" (sys.peer_lost fires; a
     // later roster flips it back with sys.peer_back). Never below 2x the

@@ -21,6 +21,7 @@
  * briefly on its own.
  */
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -31,6 +32,7 @@
 #include <thread>
 
 #include "sv_types.hpp"
+#include "sv_roster_rate.hpp"
 #include "sv_package_file.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
@@ -184,6 +186,12 @@ class CSupervisor
          *  where no heartbeat runs. No-op on a v1 engine.
          */
         void onGcsSeen ();
+
+        /// TASK-07.1: the comm-server manager's congestion level (0-3)
+        /// changed - rescales the roster send rate by
+        /// sv_roster_congestion_scale and forces one roster so peers
+        /// widen their stale/lost thresholds before the longer gap
+        void onCongestionLevel (const int level);
 
     private:
         /// {e:"fc_mission_changed"} - another GCS (Mission Planner) replaced
@@ -748,6 +756,13 @@ class CSupervisor
         // roster send pacing (sv_roster_hz) + change-signature burst
         double      m_cfg_roster_rate_hz = bus::CEvRoster::EV_ROSTER_HZ_DEFAULT; // sv_roster_hz
         int64_t     m_cfg_peer_lost_ms = 15000; // sv_peer_lost_s * 1000
+        // TASK-07.1: per-level send-rate scale (sv_roster_congestion_scale)
+        // + the effective rate it yields; the roster "hz" field carries
+        // the effective value so peers re-derive stale/lost on a change
+        std::array<double,4> m_cfg_roster_scale = SV_ROSTER_CONGESTION_SCALE_DEFAULT;
+        double      m_roster_effective_hz = bus::CEvRoster::EV_ROSTER_HZ_DEFAULT;
+        int         m_congestion_level = 0;    // last manager level
+        bool        m_roster_rate_dirty = false; // force one roster send
         int64_t     m_roster_next_ms = 0;    // next periodic send
         int64_t     m_roster_burst_ms = 0;   // last change send (<=5/s)
         std::string m_roster_signature;      // st|mis|mst signature

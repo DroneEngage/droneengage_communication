@@ -55,7 +55,10 @@ void CSupervisor::sendStatus ()
                             {"sq_drop",
                              de::andruav_servers::CAndruavCommServerManager::getInstance().queueStats().critical_dropped},
                             {"cg",
-                             de::andruav_servers::CAndruavCommServerManager::getInstance().getCongestionLevel()}};
+                             de::andruav_servers::CAndruavCommServerManager::getInstance().getCongestionLevel()},
+                            // TASK-07.1: the roster's effective send
+                            // rate (sv_roster_hz x congestion scale)
+                            {"rhz", m_roster_effective_hz}};
                 // P4A-08 W9: the world model as this vehicle sees it -
                 // the GCS warns on a vehicle-vs-vehicle divergence
                 Json_de div = Json_de::array();

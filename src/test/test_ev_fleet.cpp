@@ -18,6 +18,7 @@
 #include "../de_mission_supervisor/bus/ev_clock.hpp"
 #include "../de_mission_supervisor/bus/ev_roster.hpp"
 #include "../de_mission_supervisor/bus/ev_routing.hpp"
+#include "../de_mission_supervisor/sv_roster_rate.hpp"
 
 using namespace de::mission_supervisor::bus;
 using Json = nlohmann::json;
@@ -486,6 +487,91 @@ static bool test_roster_roles ()
 }
 
 
+// ----------------------------------------------------- TASK-07.1 rate
+
+// band selection: the per-level scale applies, the level clamps 0-3
+static bool test_roster_effective_hz ()
+{
+    const std::array<double,4> scale = de::mission_supervisor::SV_ROSTER_CONGESTION_SCALE_DEFAULT;
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, 0), 0.2);
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, 1), 0.2);
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, 2), 0.1);
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, 3), 0.1);
+    // out-of-range levels clamp
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, -1), 0.2);
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, scale, 9), 0.1);
+    // a configured base is scaled, not snapped to the default
+    const std::array<double,4> half = {1.0, 1.0, 0.5, 0.25};
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(1.0, half, 3), 0.25);
+    // floor: the rate never drops below 0.05 Hz
+    const std::array<double,4> tiny = {0.01, 0.01, 0.01, 0.01};
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, tiny, 0),
+              de::mission_supervisor::SV_ROSTER_HZ_MIN);
+    // [1,1,1,1] disables the feature byte-identically
+    const std::array<double,4> off = {1.0, 1.0, 1.0, 1.0};
+    ASSERT_EQ(de::mission_supervisor::svRosterEffectiveHz(0.2, off, 3), 0.2);
+    return true;
+}
+
+// config parse: 4 numbers in (0,1] or the default stands
+static bool test_roster_congestion_scale_parse ()
+{
+    using de::mission_supervisor::svParseRosterCongestionScale;
+    using de::mission_supervisor::SV_ROSTER_CONGESTION_SCALE_DEFAULT;
+    std::array<double,4> out;
+    // absent -> default, no error
+    ASSERT_TRUE(svParseRosterCongestionScale(Json::object(), out));
+    ASSERT_TRUE(out == SV_ROSTER_CONGESTION_SCALE_DEFAULT);
+    // valid array kept
+    ASSERT_TRUE(svParseRosterCongestionScale(
+        Json{{"sv_roster_congestion_scale", {1.0, 0.75, 0.5, 0.25}}}, out));
+    ASSERT_TRUE((out == std::array<double,4>{1.0, 0.75, 0.5, 0.25}));
+    // wrong length / type / range -> false, default kept
+    ASSERT_FALSE(svParseRosterCongestionScale(
+        Json{{"sv_roster_congestion_scale", {1.0, 0.5}}}, out));
+    ASSERT_TRUE(out == SV_ROSTER_CONGESTION_SCALE_DEFAULT);
+    ASSERT_FALSE(svParseRosterCongestionScale(
+        Json{{"sv_roster_congestion_scale", "fast"}}, out));
+    ASSERT_FALSE(svParseRosterCongestionScale(
+        Json{{"sv_roster_congestion_scale", {1.0, 0.0, 0.5, 0.5}}}, out));
+    ASSERT_FALSE(svParseRosterCongestionScale(
+        Json{{"sv_roster_congestion_scale", {1.0, 1.5, 0.5, 0.5}}}, out));
+    return true;
+}
+
+// receiver side: a peer that goes 0.2 -> 0.1 Hz with an immediate
+// roster is not marked stale over the following 25 s gap
+static bool test_roster_rate_change ()
+{
+    CEvRoster r;
+    r.setScope("oh-1", "run-1", "me", false);
+    r.setRates(0.2, 15000);                  // own rate; lost = 30 s
+    Json_de ms = rosterMs("u2");
+    ms["hz"] = 0.2;
+    r.note(ms, "u2", 0);                     // stale at 15 s
+    ASSERT_TRUE(r.tick(14000).empty());
+
+    ms["hz"] = 0.1;                          // congestion: rate halves,
+    r.note(ms, "u2", 5000);                  // one roster goes out at once
+    // new stale = 3/0.1 = 30 s from the last note: the next 25 s stay ALIVE
+    ASSERT_TRUE(r.tick(5000 + 25000).empty());
+    ASSERT_EQ(r.state("u2"), EvPeerState::ALIVE);
+    std::vector<EvRosterTransition> t = r.tick(5000 + 30000);
+    ASSERT_TRUE(hasTransition(t, "u2", EvPeerState::STALE));
+    // lost = max(15 s, 2 x 30 s) = 60 s from the last note
+    ASSERT_TRUE(r.tick(5000 + 59999).empty());
+    t = r.tick(5000 + 60000);
+    ASSERT_TRUE(hasTransition(t, "u2", EvPeerState::LOST));
+    // back at full rate the thresholds tighten with the next roster
+    ms["hz"] = 0.2;
+    r.note(ms, "u2", 70000);
+    ASSERT_EQ(r.state("u2"), EvPeerState::ALIVE);
+    t = r.tick(70000 + 15000);
+    ASSERT_TRUE(hasTransition(t, "u2", EvPeerState::STALE));
+    return true;
+}
+
+
 // ------------------------------------------------------------- main
 
 int main ()
@@ -516,6 +602,9 @@ int main ()
         {"roster stale still expected", test_roster_stale_still_expected},
         {"roster beacon",               test_roster_beacon},
         {"roster roles",              test_roster_roles},
+        {"roster effective hz",       test_roster_effective_hz},
+        {"roster congestion scale",   test_roster_congestion_scale_parse},
+        {"roster rate change",        test_roster_rate_change},
     };
     int failed = 0;
     for (const auto& t : tests)

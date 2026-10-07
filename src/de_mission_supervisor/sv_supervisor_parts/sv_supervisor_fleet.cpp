@@ -308,6 +308,31 @@ void CSupervisor::rosterNoteLocked (const Json_de& ms,
 }
 
 
+/**
+ * TASK-07.1: the manager's congestion level (0-3) changed - rescale
+ * the roster send rate. A level change that moves the effective rate
+ * forces one roster so peers re-derive stale/lost from the new "hz"
+ * before the longer gap starts; signature-change bursts are untouched.
+ * Runs on the manager's 1 Hz main-thread tick; the roster tick itself
+ * runs under m_lock on the supervisor thread.
+ */
+void CSupervisor::onCongestionLevel (const int level)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    if (level == m_congestion_level) return;
+    m_congestion_level = level;
+    const double hz = svRosterEffectiveHz(m_cfg_roster_rate_hz,
+                                          m_cfg_roster_scale, level);
+    if (hz == m_roster_effective_hz) return;
+    m_roster_effective_hz = hz;
+    m_roster_rate_dirty = true;          // one roster at once (throttled)
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "ROSTER_RATE lvl=%d hz=%.3f",
+                  level, hz);
+    journalAppend(buf);
+}
+
+
 void CSupervisor::rosterTickLocked (const int64_t now,
                                     std::vector<SvCommand>& cmds)
 {
@@ -395,9 +420,14 @@ void CSupervisor::rosterTickLocked (const int64_t now,
                             svMissionStateName(m_core.missionState()) +
                             "|" + m_core.phaseId() +
                             (m_core.opEnded() ? "|e" : "");
-    const bool changed = sig != m_roster_signature;
+    // TASK-07.1: a congestion-level rate change forces one roster on
+    // the same throttled change path - the new "hz" reaches peers
+    // before the longer gap, so nobody marks us stale
+    const bool forced = m_roster_rate_dirty;
+    m_roster_rate_dirty = false;
+    const bool changed = forced || sig != m_roster_signature;
     m_roster_signature = sig;
-    const int64_t period = (int64_t) (1000.0 / m_cfg_roster_rate_hz);
+    const int64_t period = (int64_t) (1000.0 / m_roster_effective_hz);
     if (changed && now - m_roster_burst_ms >= SV_ROSTER_CHANGE_MS)
     {
         m_roster_burst_ms = now;
@@ -464,9 +494,10 @@ void CSupervisor::rosterSendLocked (const int64_t now,
     }
     ms["al"] = alt_layer;
     if (vehicleClassNow() == "static") ms["stc"] = true;
-    // our send rate: receivers derive stale/lost from it
-    if (m_cfg_roster_rate_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
-        ms["hz"] = m_cfg_roster_rate_hz;
+    // our effective send rate (TASK-07.1: scaled by congestion):
+    // receivers derive stale/lost from it
+    if (m_roster_effective_hz != bus::CEvRoster::EV_ROSTER_HZ_DEFAULT)
+        ms["hz"] = m_roster_effective_hz;
     if (clock_quality >= 1)
     {
         ms["t"]    = m_clock.nowFleet(now);

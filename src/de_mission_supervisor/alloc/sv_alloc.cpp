@@ -79,7 +79,8 @@ void CSvAlloc::onBegin (const std::string& aid,
                         const Json_de& alloc_spec,
                         const int cur_prio, const bool idle,
                         const uint64_t now_ms,
-                        std::vector<SvCommand>& cmds)
+                        std::vector<SvCommand>& cmds,
+                        const std::string& approved_kind)
 {
     SvAllocState* st = find(aid);
     const bool created = (st == nullptr);
@@ -105,6 +106,9 @@ void CSvAlloc::onBegin (const std::string& aid,
         st->instance_key = mission_id + "|" + eid;
         st->begin_ms = now_ms;
     }
+    // P4F-05: the approval kind the begin carried ("" on the plain
+    // trigger path) - a re-begin carrying one updates the state
+    if (!approved_kind.empty()) st->ak = approved_kind;
     if (st->own_bid) return;    // a re-emitted begin never bids twice
 
     if (m_hooks.flight_capable && !m_hooks.flight_capable())
@@ -244,7 +248,8 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
                 if (m_hooks.activate)
                 {
                     std::vector<SvCommand> ac =
-                        m_hooks.activate(st.mission_id, st.event, st.alloc_ctx);
+                        m_hooks.activate(st.mission_id, st.event,
+                                         st.alloc_ctx, st.ak);
                     cmds.insert(cmds.end(), ac.begin(), ac.end());
                 }
             }
@@ -497,7 +502,8 @@ void CSvAlloc::acceptAssign (SvAllocState& st, const Json_de& p,
     if (m_hooks.activate)
     {
         std::vector<SvCommand> ac =
-            m_hooks.activate(st.mission_id, st.event, st.alloc_ctx);
+            m_hooks.activate(st.mission_id, st.event,
+                             st.alloc_ctx, st.ak);
         cmds.insert(cmds.end(), ac.begin(), ac.end());
     }
 }

@@ -96,6 +96,14 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
 
     m_package = pkg;
     m_package_loaded = true;
+    // P4F-05: the launch envelope parses once at load - a package whose
+    // launch block is absent/malformed behaves exactly like P4B-09
+    // (the grant store's no_envelope reject covers it)
+    m_launch_env = SvLaunchEnvelope();
+    m_launch_env_ok =
+        m_package.launch.is_object() &&
+        m_package.launch.contains("envelope") &&
+        svLaunchEnvelopeFromJson(m_package.launch["envelope"], m_launch_env);
 
     // fresh package: drop any previous run state
     m_run_id.clear();
@@ -172,6 +180,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
 
     m_package = SvPackage();
     m_package_loaded = false;
+    m_launch_env = SvLaunchEnvelope();      // P4F-05
+    m_launch_env_ok = false;
     m_run_id.clear();
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
@@ -614,6 +624,8 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         seen.target_id    = meta.target_id;
         seen.payload = payload;
         seen.envelope_id   = meta.id;
+        seen.rl   = meta.rl;                 // P4F-05: provenance rides
+        seen.via  = meta.via;                // the trigger record
         m_seen_events.push_back(std::move(seen));
         while (m_seen_events.size() > SV_EVENT_SEEN_MAX)
             m_seen_events.pop_front();
@@ -1284,6 +1296,33 @@ std::vector<SvCommand> CSupervisorCore::onGeofenceHit (const int64_t now_ms)
     if (m_engine != SvEngineState::RUNNING)
         return finish(std::move(cmds));
     applyHandler("geofence", "DE geofence hit", now_ms, cmds);
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onLaunchTimeLimit (const int64_t now_ms)
+{
+    // P4F-05: the grant's max_flight_s backstop fired while armed - the
+    // same posture as a package-handler rtl: CONTINGENCY, stack cleared,
+    // PAUSED under the handler reason (pilot takeover / disarm ends it)
+    std::vector<SvCommand> cmds;
+    if (m_engine != SvEngineState::RUNNING &&
+        m_engine != SvEngineState::PAUSED)
+        return finish(std::move(cmds));
+    cmds.push_back(SvCommand::journal("LAUNCH_TIME_LIMIT"));
+    SvCommand c;
+    c.kind = SvCmdKind::NAV_MODE;
+    c.nav_id = nextNavId();
+    c.name = "rtl";
+    cmds.push_back(c);
+    m_mode_nav_id = c.nav_id;
+    m_mission_state = SvMissionState::CONTINGENCY;
+    m_awaiting_start_seq = -1;
+    m_activation_deadline_ms = -1;
+    clearStackForContingency("launch time limit", cmds);
+    pauseRun("handler:launch_time_limit", cmds);
+    expectModes({"rtl"}, now_ms);
+    cmds.push_back(SvCommand::status());
     return finish(std::move(cmds));
 }
 
@@ -2053,7 +2092,8 @@ Json_de CSupervisorCore::instCtx (const SvEventSeen* ev) const
         event = {{"id", ev->envelope_id}, {"n", ev->name},
                  {"p", ev->payload.is_object() ? ev->payload : Json_de::object()},
                  {"src", ev->source_party}, {"t", ev->fleet_time_ms},
-                 {"tgt", ev->target_id}};
+                 {"tgt", ev->target_id},
+                 {"rl", ev->rl}, {"via", ev->via}};   // P4F-05
     return buildInstCtx(event);
 }
 
@@ -2096,6 +2136,75 @@ const SvEventSeen* CSupervisorCore::newestEventSeen (const std::string& name) co
 void CSupervisorCore::consumeOnceKey (const std::string& key)
 {
     if (!key.empty()) m_once_keys.insert(key);
+}
+
+
+// ---------------------------------------------------------------- P4F-05
+// launch-grant route check + the live-approval fallback (D3)
+
+SvLaunchRouteResult CSupervisorCore::launchRouteCheckFor (
+        const std::vector<SvFcItem>& items, const Json_de& ctx) const
+{
+    SvLaunchRouteResult r;
+    if (!m_launch_env_ok)
+    {
+        r.ok = false;
+        r.reasons.push_back("no envelope");
+        return r;
+    }
+    // home = ctx.self.pos ([lat,lng,alt_rel] - the roster/self snapshot);
+    // a null/missing position cannot prove the area or range bounds
+    const Json_de pos = (ctx.is_object() && ctx.contains("self") &&
+                         ctx["self"].is_object())
+                      ? ctx["self"].value("pos", Json_de(nullptr))
+                      : Json_de(nullptr);
+    if (!pos.is_array() || pos.size() < 2 ||
+        !pos[0].is_number() || !pos[1].is_number())
+    {
+        r.ok = false;
+        r.reasons.push_back("home unknown");
+        return r;
+    }
+    const geo::GeoLla home{pos[0].get<double>(), pos[1].get<double>()};
+    return svLaunchRouteCheck(m_launch_env, items, home);
+}
+
+
+void CSupervisorCore::launchRefuseFallback (
+        const std::string& mission_id,
+        const std::vector<std::string>& reasons,
+        const Json_de& ctx, const bool manual,
+        const std::string& cause, const std::string& once_key,
+        std::vector<SvCommand>& cmds)
+{
+    std::string joined;
+    for (const std::string& w : reasons)
+    {
+        if (!joined.empty()) joined += ",";
+        joined += w;
+    }
+    cmds.push_back(SvCommand::journal("LAUNCH_REFUSED " + mission_id +
+                                      " " + joined));
+    // the same continuation the original launch request carried - the
+    // refused array tells the shell's grant check not to re-decide and
+    // the GCS why the grant failed (D3)
+    const Json_de event = ctx.contains("event") ? ctx["event"]
+                                                : Json_de(nullptr);
+    std::string eid;
+    if (event.is_object() && event.contains("id") && event["id"].is_string())
+        eid = event["id"].get<std::string>();
+    if (eid.empty()) eid = manual ? "manual" : "0";
+    Json_de cont = {{"event", event},
+                    {"manual", manual},
+                    {"cause", cause}};
+    if (ctx.contains("alloc")) cont["alloc"] = ctx["alloc"];
+    Json_de refused = Json_de::array();
+    for (const std::string& w : reasons) refused.push_back(w);
+    pushApprovalReq(cmds, "launch", mission_id, Json_de("operator"), cont,
+                    once_key, "launch|" + mission_id + "|" + eid,
+                    {{"refused", refused}});
+    cmds.push_back(SvCommand::journal("launch of " + mission_id +
+                                      " awaits approval"));
 }
 
 
@@ -2459,8 +2568,11 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // re-entry sets approved_kind "launch" and beginActivation emits
     // NAV_LAUNCH). A launch approval is NEVER "auto" - an auto policy
     // field degrades to "operator" here.
+    // P4F-05: "launch_grant" passes the same gate - the shell already
+    // decided the grant, the route check runs at activation time.
     if (m_fc_state_known && !m_fc_armed &&
-        !(approved_kind == "launch" && launchRoleEligible()))
+        !((approved_kind == "launch" || approved_kind == "launch_grant") &&
+          launchRoleEligible()))
     {
         if (launchRoleEligible())
         {
@@ -2557,11 +2669,40 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
             // P4B-05: an allocated template bids first - the assignment
             // (not this trigger) instantiates it via onAllocActivate
             if (svTemplateIsAllocated(*cand.tmpl) && !ctx.contains("alloc"))
-                beginAllocation(*cand.tmpl, ctx, 0, true, cmds);
+                beginAllocation(*cand.tmpl, ctx, 0, true, cmds,
+                                approved_kind);
             else
                 beginTemplateActivation(*cand.tmpl, cause, manual, ctx,
-                                        now_ms, cmds,
-                                        !approved_kind.empty());
+                                        now_ms, cmds, approved_kind);
+        }
+        else if (approved_kind == "launch_grant" && cand.mission != nullptr)
+        {
+            // P4F-05 hook B: a granted launch on a static mission checks
+            // the package segment against the envelope BEFORE the
+            // activation (a refusal raises the live approval instead)
+            const SvMission& mm = *cand.mission;
+            std::vector<SvFcItem> seg_items;
+            if (mm.hasSegment() &&
+                mm.seg_start >= 1 &&
+                mm.seg_end <= (int) m_package.fc_items.size())
+                seg_items.assign(m_package.fc_items.begin() + mm.seg_start - 1,
+                                 m_package.fc_items.begin() + mm.seg_end);
+            const SvLaunchRouteResult rc =
+                launchRouteCheckFor(seg_items, ctx);
+            if (!rc.ok)
+            {
+                launchRefuseFallback(cand_id, rc.reasons, ctx, manual,
+                                     cause,
+                                     inst::svInstOnceKey(mm.trigger,
+                                                         cand_id, ctx),
+                                     cmds);
+                return;
+            }
+            cmds.push_back(SvCommand::journal(
+                "LAUNCH_ROUTE_OK " + cand_id + " est=" +
+                std::to_string((int) rc.est_s) + "s"));
+            activateMissionById(cand_id, reason, now_ms, cmds,
+                                approved_kind);
         }
         else
             activateMissionById(cand_id, reason, now_ms, cmds);
@@ -2595,7 +2736,8 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     if (cand.tmpl != nullptr && svTemplateIsAllocated(*cand.tmpl) &&
         !ctx.contains("alloc"))
     {
-        beginAllocation(*cand.tmpl, ctx, cur_prio, false, cmds);
+        beginAllocation(*cand.tmpl, ctx, cur_prio, false, cmds,
+                        approved_kind);
         return;
     }
 
@@ -2640,7 +2782,7 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
                                                    : Json_de(nullptr);
     if (cand.tmpl != nullptr)
         beginTemplateActivation(*cand.tmpl, "preempt", manual, ctx, now_ms,
-                                cmds, !approved_kind.empty());
+                                cmds, approved_kind);
     else
         activateMissionById(cand_id, "preempt", now_ms, cmds);
 }
@@ -3215,7 +3357,8 @@ void CSupervisorCore::onHoldDeparted (const SvRow& row, const int new_seq,
 void CSupervisorCore::activateMissionById (const std::string& mission_id,
                                            const char* reason,
                                            const int64_t now_ms,
-                                           std::vector<SvCommand>& cmds)
+                                           std::vector<SvCommand>& cmds,
+                                           const std::string& approved_kind)
 {
     // P4B-04: a named template instantiates a fresh dynamic segment -
     // the id resolves against templates before missions so a branch or
@@ -3237,7 +3380,7 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
         }
         else
             beginTemplateActivation(tit->second, mission_id, true, ctx,
-                                    now_ms, cmds);
+                                    now_ms, cmds, approved_kind);
         return;
     }
     const auto it = m_package.missions.find(mission_id);
@@ -3259,7 +3402,7 @@ void CSupervisorCore::activateMissionById (const std::string& mission_id,
         cmds.push_back(sa);
         return;
     }
-    beginActivation(it->second, now_ms, cmds, reason);
+    beginActivation(it->second, now_ms, cmds, reason, approved_kind);
 }
 
 
@@ -3274,7 +3417,8 @@ int64_t CSupervisorCore::pagedActivationTimeoutMs () const
 
 void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t now_ms,
                                        std::vector<SvCommand>& cmds,
-                                       const char* reason)
+                                       const char* reason,
+                                       const std::string& approved_kind)
 {
     m_active_mission = mission.id;
     m_mission_state = SvMissionState::ACTIVATING;
@@ -3331,6 +3475,10 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     go.nav_id = nextNavId();
     go.seq = mission.seg_start;
     go.auto_mode = true;
+    // P4F-05: a grant launch marks the stepper command - the shell's
+    // launchStart picks the grant min_bat / use / unattended window up
+    if (launch && approved_kind == "launch_grant")
+        go.payload = {{"grant", true}};
     m_pending_nav_id = go.nav_id;
     m_awaiting_start_seq = mission.seg_start;
     m_activation_deadline_ms = now_ms +
@@ -3348,7 +3496,7 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
                                                const bool manual, const Json_de& ctx,
                                                const int64_t now_ms,
                                                std::vector<SvCommand>& cmds,
-                                               const bool approval_granted)
+                                               const std::string& approved_kind)
 {
     // P4B-04: a dynamic activation while DE-Pilot owns the vehicle is
     // refused cleanly - the trigger stays consumable for a later event
@@ -3362,7 +3510,7 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
     // instantiation against a copy whose field is "auto" so every other
     // step (precheck/when/once/generation) re-evaluates fresh
     SvTemplate tmpl_eff = tmpl;
-    if (approval_granted) tmpl_eff.approval = Json_de("auto");
+    if (!approved_kind.empty()) tmpl_eff.approval = Json_de("auto");
     const inst::SvInstResult res =
         inst::svInstantiate(tmpl.id, tmpl_eff, ctx, m_once_keys);
 
@@ -3425,6 +3573,24 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
         return;
     }
 
+    // P4F-05 hook A: a grant launch checks the generated segment against
+    // the launch envelope BEFORE the once key is consumed and the
+    // segment injected - a refusal falls back to the live approval
+    if (approved_kind == "launch_grant")
+    {
+        const SvLaunchRouteResult rc =
+            launchRouteCheckFor(res.segment.items, ctx);
+        if (!rc.ok)
+        {
+            launchRefuseFallback(tmpl.id, rc.reasons, ctx, manual,
+                                 cause, res.once_key, cmds);
+            return;
+        }
+        cmds.push_back(SvCommand::journal(
+            "LAUNCH_ROUTE_OK " + tmpl.id + " est=" +
+            std::to_string((int) rc.est_s) + "s"));
+    }
+
     // a successful instantiation consumes the once_per key
     consumeOnceKey(res.once_key);
     for (const std::string& w : res.warnings)
@@ -3448,7 +3614,8 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
                                       " items " + hash8));
 
     m_active_trigger_event = seg.trigger_event;
-    beginActivation(m_package.missions[seg.instance_key], now_ms, cmds, "gen");
+    beginActivation(m_package.missions[seg.instance_key], now_ms, cmds, "gen",
+                    approved_kind);
 }
 
 
@@ -3457,7 +3624,8 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
 void CSupervisorCore::beginAllocation (const SvTemplate& tmpl,
                                        const Json_de& ctx,
                                        const int cur_prio, const bool idle,
-                                       std::vector<SvCommand>& cmds)
+                                       std::vector<SvCommand>& cmds,
+                                       const std::string& approved_kind)
 {
     // same refusal as instantiation - DE-Pilot owns the vehicle
     if (m_depilot_active)
@@ -3514,13 +3682,17 @@ void CSupervisorCore::beginAllocation (const SvTemplate& tmpl,
         {"cur_prio", cur_prio},
         {"idle",     idle},
     };
+    // P4F-05 (D7): a granted approval kind survives the bid round - the
+    // claim's re-entry must not raise the same approval twice
+    if (!approved_kind.empty()) c.payload["ak"] = approved_kind;
     cmds.push_back(c);
 }
 
 
 std::vector<SvCommand> CSupervisorCore::onAllocActivate (
         const std::string& mission_id, const Json_de& event,
-        const Json_de& alloc, const int64_t now_ms)
+        const Json_de& alloc, const int64_t now_ms,
+        const std::string& approved_kind)
 {
     std::vector<SvCommand> cmds;
     const auto it = m_package.templates.find(mission_id);
@@ -3538,7 +3710,7 @@ std::vector<SvCommand> CSupervisorCore::onAllocActivate (
     if (event.is_object() && event.contains("n") && event["n"].is_string())
         cause = event["n"].get<std::string>();
     maybeActivate({nullptr, &it->second, it->second.priority, 0},
-                  cause, false, ctx, now_ms, cmds);
+                  cause, false, ctx, now_ms, cmds, approved_kind);
     return finish(std::move(cmds));
 }
 
@@ -3891,6 +4063,8 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 e.fleet_time_ms = svJsonInt(se, "t", 0);
                 e.target_id     = se.value("tgt", "");
                 e.envelope_id   = se.value("eid", "");
+                e.rl    = se.value("rl", "");       // P4F-05
+                e.via   = se.value("via", "");      // P4F-05
                 e.payload = (se.contains("p") && se["p"].is_object())
                           ? se["p"] : Json_de::object();
                 if (!e.name.empty()) m_seen_events.push_back(std::move(e));
@@ -4209,6 +4383,9 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
                           {"p", e.payload}};
             // P4B-04: the envelope id feeds once_per:'event' + ctx.event.id
             if (!e.envelope_id.empty()) se["eid"] = e.envelope_id;
+            // P4F-05: provenance restores with the trigger record
+            if (!e.rl.empty())   se["rl"]  = e.rl;
+            if (!e.via.empty())  se["via"] = e.via;
             seen.push_back(se);
         }
         j["seen"] = seen;

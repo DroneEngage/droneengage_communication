@@ -114,6 +114,14 @@
     // arm -> goto); arming is never automatic.
     // "sv_allow_auto_launch"     : false,
 
+    // "sv_standby_preflight_s" is optional, default 60, 0 disables -
+    // P4F-05: while a launch grant is valid and the unit sits disarmed,
+    // re-run the read-only preflight on this cadence. The result
+    // surfaces as launch.ready/reasons/age_s on the 1094 status + 1087
+    // push so the GCS sees "standby vehicle is actually launchable"
+    // before it spends the grant.
+    // "sv_standby_preflight_s"   : 60,
+
     // "outbound_queue" is optional - TASK-07: the bounded class-aware
     // send queue on each comm-server session. Classes: critical
     // (system ty:"s", errors, the 1090/1091/1092/1093/1094 fleet bus)

@@ -77,9 +77,12 @@ void CSupervisor::allocBindHooks ()
         journalAppend(kind + " " + text);
     };
     h.activate = [this] (const std::string& mission_id,
-                         const Json_de& event, const Json_de& alloc_ctx)
+                         const Json_de& event, const Json_de& alloc_ctx,
+                         const std::string& ak)
     {
-        return m_core.onAllocActivate(mission_id, event, alloc_ctx, nowMs());
+        // P4F-05: ak carries the begin's approved kind (D7)
+        return m_core.onAllocActivate(mission_id, event, alloc_ctx,
+                                      nowMs(), ak);
     };
     h.withdraw = [this] (const std::string& instance_key)
     {
@@ -395,7 +398,8 @@ void CSupervisor::allocBeginLocked (const SvCommand& c,
                     p.contains("event") ? p["event"] : Json_de(nullptr),
                     p.contains("alloc") ? p["alloc"] : Json_de::object(),
                     (int) p.value("cur_prio", 0),
-                    p.value("idle", false), (uint64_t) now, out);
+                    p.value("idle", false), (uint64_t) now, out,
+                    p.value("ak", std::string()));    // P4F-05 (D7)
 }
 
 

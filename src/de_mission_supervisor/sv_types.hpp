@@ -375,6 +375,12 @@ struct SvEventMeta
     int64_t     age_ms = 0;
     // P4F-03: the author's fact sequence (0 = not a fact / unknown)
     int64_t     fact_sequence = 0;  // wire "fq"
+    // P4F-05: provenance for the launch-grant decision. rl is the 1090
+    // fact-replay relay party ("" = direct); via is the transport that
+    // delivered the trigger: "bus" (1090), "gcs" (1086 fire/manual),
+    // "legacy" (1061 Sync_EventFire) or "local" (in-process/self).
+    std::string rl;
+    std::string via;
 };
 
 /// one latched occurrence of an event - the fleet world-model seed the
@@ -391,6 +397,11 @@ struct SvEventSeen
     // P4B-04: the 1090 envelope id ("" on legacy/local paths) - ctx.event
     // carries it for once_per:event keys and the instance_key
     std::string envelope_id;
+    // P4F-05: relay + transport markers (same meaning as SvEventMeta) -
+    // persisted with the trigger event so a restored run keeps the
+    // launch-grant provenance
+    std::string rl;
+    std::string via;
 };
 
 
@@ -456,6 +467,9 @@ struct SvPackage
     Json_de     params;             // op params verbatim or null
     std::string role_start;         // "air" | "ground" ("" = not a 2.3 pkg)
     bool        auto_launch = false;
+    // P4F-04: the package "launch" block ({envelope, envelope_hash}) -
+    // verbatim JSON; the launch-grant paths parse it once per load
+    Json_de     launch;
     int         role_layer = -1;    // P4B-07 altitude-layer index (-1 none)
     Json_de     reserved_layers;    // P4B-07: every role's `layer` claim
                                     // (sorted unique ints) or absent

@@ -31,6 +31,7 @@
 #include "sv_evidence.hpp"
 #include "sv_cond.hpp"
 #include "inst/de_inst.hpp"
+#include "launch/sv_launch_decide.hpp"   // P4F-05: the launch envelope + route check
 
 namespace de
 {
@@ -284,8 +285,9 @@ class CSupervisorCore
         /// P4B-09: a granted activate/launch approval re-enters the
         /// normal activation path. `cont` is the request's stored
         /// continuation ({event,alloc,manual,cause}); `approved_kind` is
-        /// "activate" or "launch" - a launch grant covers the activation
-        /// approval too and admits the controlled launch path
+        /// "activate", "launch" or (P4F-05) "launch_grant" - a grant
+        /// covers the activation approval, admits the controlled launch
+        /// path and arms the envelope route check
         std::vector<SvCommand> onActivationApproved (
                 const std::string& mission_id, const Json_de& cont,
                 const std::string& approved_kind, const int64_t now_ms);
@@ -309,6 +311,10 @@ class CSupervisorCore
         /// running, the mission parks at NONE and may be re-triggered.
         std::vector<SvCommand> onActivationAborted (
                 const std::string& why, const int64_t now_ms);
+        /// P4F-05: the unattended launch window expired while armed -
+        /// reuse the handler rtl path (CONTINGENCY + NAV_MODE rtl) and
+        /// journal LAUNCH_TIME_LIMIT. Called by the shell's tick.
+        std::vector<SvCommand> onLaunchTimeLimit (const int64_t now_ms);
 
         /// P2-08: the IO layer detected an adapter/supervisor desync
         /// (e.g. an FC seq outside the loaded segment) - always a FAULT
@@ -377,11 +383,15 @@ class CSupervisorCore
 
         /// the assignment accepted + our sector claimed: instantiate the
         /// template with ctx.alloc set and activate the dynamic segment
-        /// (goes through maybeActivate like the trigger path did)
+        /// (goes through maybeActivate like the trigger path did).
+        /// P4F-05: `approved_kind` rides the ALLOC_BEGIN payload so a
+        /// granted launch does not raise a second approval (D7)
         std::vector<SvCommand> onAllocActivate (const std::string& mission_id,
                                                 const Json_de& event,
                                                 const Json_de& alloc,
-                                                const int64_t now_ms);
+                                                const int64_t now_ms,
+                                                const std::string& approved_kind
+                                                    = std::string());
         /// a lost sector claim ends the sector mission through its
         /// end_state like a normal completion; `reason` journals as
         /// "withdrawn (<reason>)" - empty keeps the claim-lost default
@@ -551,6 +561,22 @@ class CSupervisorCore
         inline int64_t holdReleaseMonoMs () const { return m_hold_release_mono_ms; }
         /// this unit's run start (local mono) - the after_start_s base
         inline int64_t runStartMs () const { return m_run_start_ms; }
+        /// P4F-05: the compiled launch envelope ("" hash/absent = the
+        /// package declares no launch block). The grant store reads the
+        /// hash; the shell's checks read the envelope itself.
+        inline bool hasLaunchEnvelope () const
+        {
+            return m_package.launch.is_object() &&
+                   m_package.launch.contains("envelope_hash");
+        }
+        inline std::string launchEnvelopeHash () const
+        {
+            return hasLaunchEnvelope()
+                 ? m_package.launch.value("envelope_hash", std::string())
+                 : std::string();
+        }
+        inline const SvLaunchEnvelope& launchEnvelope () const
+        { return m_launch_env; }
 
     protected:
 
@@ -571,7 +597,9 @@ class CSupervisorCore
         /// (mission or template; ctx is the gate's context). P4B-09:
         /// `approved_kind` is ""/"activate"/"launch" - a granted request
         /// re-entering through onActivationApproved; "launch" admits the
-        /// disarmed launch path, either covers a template's approval field
+        /// disarmed launch path, either covers a template's approval field.
+        /// P4F-05: "launch_grant" behaves like "launch" and additionally
+        /// runs the launch-envelope route check before activation
         void maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
                             const bool manual, const Json_de& ctx,
                             const int64_t now_ms, std::vector<SvCommand>& cmds,
@@ -603,27 +631,50 @@ class CSupervisorCore
         /// hold timer expired (timeout) or someone else jumped it
         void onHoldDeparted (const SvRow& row, const int new_seq,
                              const int64_t now_ms, std::vector<SvCommand>& cmds);
-        /// branch (then|else) -> activation of the target mission
+        /// branch (then|else) -> activation of the target mission.
+        /// P4F-05: `approved_kind` "launch_grant" route-checks the static
+        /// segment against the launch envelope before activation (hook B)
         void activateMissionById (const std::string& mission_id, const char* reason,
-                                  const int64_t now_ms, std::vector<SvCommand>& cmds);
+                                  const int64_t now_ms, std::vector<SvCommand>& cmds,
+                                  const std::string& approved_kind = std::string());
         void beginActivation (const SvMission& mission, const int64_t now_ms,
                               std::vector<SvCommand>& cmds,
-                              const char* reason = nullptr);
+                              const char* reason = nullptr,
+                              const std::string& approved_kind = std::string());
         /// P4B-04: instantiate a template and activate the resulting
         /// dynamic segment. Precheck/approval/generator failures journal
         /// their code and do not activate (never a FAULT). P4B-09:
-        /// `approval_granted` skips the approval field check (a granted
-        /// request re-entered through onActivationApproved)
+        /// a non-empty `approved_kind` skips the approval field check
+        /// (a granted request re-entered through onActivationApproved).
+        /// P4F-05: "launch_grant" route-checks the generated segment
+        /// against the launch envelope before the once key is consumed
+        /// and the segment injected (hook A)
         void beginTemplateActivation (const SvTemplate& tmpl,
                                       const std::string& cause,
                                       const bool manual, const Json_de& ctx,
                                       const int64_t now_ms,
                                       std::vector<SvCommand>& cmds,
-                                      const bool approval_granted = false);
+                                      const std::string& approved_kind
+                                          = std::string());
         /// P4B-09: the launch gate's role condition - the package role
         /// declares start:"ground" and auto_launch:true
         bool launchRoleEligible () const
         { return m_package.role_start == "ground" && m_package.auto_launch; }
+        /// route-check `items` against the launch envelope from the
+        /// home position in ctx.self.pos ([lat,lng,alt] or null ->
+        /// "home unknown"). ok=false fills reasons deterministically.
+        SvLaunchRouteResult launchRouteCheckFor (
+            const std::vector<SvFcItem>& items, const Json_de& ctx) const;
+        /// the grant-launch fallback (D3): journal LAUNCH_REFUSED, then
+        /// raise the ordinary live launch approval carrying the same
+        /// continuation and `refused:[...]` so the shell's grant check
+        /// does not re-decide this raise
+        void launchRefuseFallback (const std::string& mission_id,
+                                   const std::vector<std::string>& reasons,
+                                   const Json_de& ctx, const bool manual,
+                                   const std::string& cause,
+                                   const std::string& once_key,
+                                   std::vector<SvCommand>& cmds);
         /// P4B-09: append an APPROVAL_REQ command the IO layer raises on
         /// its pending table. `payload` carries the kind-specific fields
         /// (policy/mission/continuation ctx/once_key/dedup/...)
@@ -637,11 +688,14 @@ class CSupervisorCore
                               const Json_de& extra = Json_de::object());
         /// P4B-05: the trigger won for an allocated template - emit
         /// ALLOC_BEGIN so the IO layer bids/coordinates/claims before
-        /// instantiation (the sector ctx comes back via onAllocActivate)
+        /// instantiation (the sector ctx comes back via onAllocActivate).
+        /// P4F-05: `approved_kind` rides the payload so the claim's
+        /// re-entry keeps it (D7 - a granted launch must not re-ask)
         void beginAllocation (const SvTemplate& tmpl,
                               const Json_de& ctx,
                               const int cur_prio, const bool idle,
-                              std::vector<SvCommand>& cmds);
+                              std::vector<SvCommand>& cmds,
+                              const std::string& approved_kind = std::string());
         /// P4B-04: the expression ctx for trigger gates + instantiation:
         /// {event,target,self,op} built from the triggering envelope,
         /// the bound provider and the package op metadata
@@ -861,6 +915,11 @@ class CSupervisorCore
         // P4B-09: config sv_allow_auto_launch (default false) - the site
         // switch the disarmed launch gate checks after the role fields
         bool            m_allow_auto_launch   = false;
+        // P4F-05: the parsed package.launch.envelope - filled at package
+        // load (malformed/absent -> m_launch_env_ok false, grantless
+        // behaviour byte-identical to P4B-09)
+        SvLaunchEnvelope m_launch_env;
+        bool             m_launch_env_ok    = false;
         // P4A-11: fleet comm_lost - the newest roster rx stamp of any
         /// bound peer (the IO layer feeds it every tick; -1 = none heard)
         int64_t         m_peer_heard_ms       = -1;

@@ -85,6 +85,10 @@ struct SvAllocState
     bool        claimed        = false;
     bool        sector_started = false;
     Json_de     alloc_ctx;        ///< {sector,index,n,layer,layer_alt} for retries
+    /// P4F-05 (D7): the approved kind the trigger carried into the bid
+    /// ("launch"/"launch_grant") - the claim's activation re-entry keeps
+    /// it so a granted launch never raises the same approval twice
+    std::string ak;
 
     SvAllocPhase phase = SvAllocPhase::BIDDING;
     std::string  outcome;         ///< terminal note (phase == DONE)
@@ -114,11 +118,13 @@ struct SvAllocHooks
                         const Json_de& payload)>                publish;
     std::function<void (const std::string& kind,
                         const std::string& text)>               journal;
-    /// start the sector mission: (mission_id, trigger event, alloc ctx) —
-    /// returns the core's command batch the caller appends to its own
+    /// start the sector mission: (mission_id, trigger event, alloc ctx,
+    /// approved kind) — returns the core's command batch the caller
+    /// appends to its own. `ak` carries the P4F-05 approval kind through.
     std::function<std::vector<SvCommand> (const std::string& mission_id,
                         const Json_de& event,
-                        const Json_de& alloc_ctx)>              activate;
+                        const Json_de& alloc_ctx,
+                        const std::string& ak)>                 activate;
     /// end our sector mission cleanly (its end_state) after a lost claim
     std::function<std::vector<SvCommand> (const std::string& instance_key)> withdraw;
     /// CSupervisorCore::activeMissionId()
@@ -152,7 +158,8 @@ public:
                   const Json_de& event,
                   const Json_de& alloc_spec,
                   int cur_prio, bool idle, uint64_t now_ms,
-                  std::vector<SvCommand>& cmds);
+                  std::vector<SvCommand>& cmds,
+                  const std::string& approved_kind = std::string());
 
     /// A sys.alloc.* envelope arrived (already deduped/self-echoed by the bus).
     void onEnvelope (const std::string& name, const Json_de& payload,

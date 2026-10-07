@@ -49,6 +49,8 @@
 #include "alloc/sv_alloc.hpp"
 #include "alloc/sv_takeover.hpp"
 #include "approval/sv_approval.hpp"
+#include "launch/sv_launch_grant.hpp"
+#include "launch/sv_launch_decide.hpp"
 
 namespace de
 {
@@ -366,6 +368,41 @@ class CSupervisor
         /// build the current stage's nav action into `send`
         /// (lock held; the caller sends it after the lock)
         void launchStepLocked (std::vector<SvCommand>& out, Json_de& send);
+        // -------- P4F-05: the launch grant (callers hold m_lock)
+        /// the store-transition funnel: journal lines, the {a:"grant"}
+        /// ALL_GCS broadcast, status dirty + the grant file write
+        void launchGrantApply (const SvGrantResult& r);
+        /// {a:"authorize"} - the accept matrix against the bound
+        /// run + package envelope (1094 handler)
+        void opAuthorize (const std::string& sender, const Json_de& cmd);
+        /// {a:"revoke_launch"} - void("revoked") / rejected unknown_grant
+        void opRevokeLaunch (const std::string& sender, const Json_de& cmd);
+        /// classify a launch request's trigger from its continuation
+        /// (event src/rl/via + manual + binding + registry + world model)
+        SvLaunchTrigger launchTriggerFor (const Json_de& cont) const;
+        /// the party registry's is_gcs flag (registry only - never the
+        /// payload)
+        bool partyIsGcs (const std::string& party) const;
+        /// the launch block for `status`/1087: {st,id8,left_s,uses_left,
+        /// standby:{...},refused?}; null when the role has no envelope
+        Json_de launchStatusBlock (const int64_t now) const;
+        /// write de_launch_grant.json next to the run file (accept /
+        /// void / use / every 60 s while valid); the file carries st so
+        /// a void is still auditable - NONE removes it
+        void persistLaunchGrant (const int64_t now);
+        /// read it back after the package + binding restore (boot only)
+        void restoreLaunchGrant (const int64_t now);
+        /// the tick's grant work: expiry, the engine-edge voids
+        /// (run_end/fault), the unattended window and the standby
+        /// preflight schedule (its send comes back through `send`)
+        void launchTickLocked (const int64_t now,
+                               std::vector<SvCommand>& cmds,
+                               Json_de& send);
+        /// a standby-preflight result owns its nav id - updates the
+        /// ready/reasons/age surface and journals on a change only
+        /// (never forwarded to launchResultLocked or the core)
+        bool standbyPreflightResult (const int nav_id, const bool ok,
+                                     const Json_de& ms, const int64_t now);
         // -------- P4A-08 W8: cached digest + the append log
         /// the world-model log: one JSON record per line, next to the run
         /// file ({k:h,run} header, then d/o/x/t records)
@@ -740,7 +777,39 @@ class CSupervisor
             int64_t         deadline_ms = -1;   // in-flight step's deadline
             SvLoadedSegment segment;            // what stage 1 wrote
             std::string     mission_id;
+            // P4F-05: this launch rides a grant (NAV_LAUNCH payload
+            // "grant") - stage 2 merges the envelope's min_bat and the
+            // arm consumes a use + arms the unattended window
+            bool            grant = false;
         } m_launch;
+
+        // -------- P4F-05: the launch grant store + its shell state
+        /// the pure store - accept from 1094 authorize; void on revoke /
+        /// abort / re-prepare / run end / fault / expiry / boot restore
+        CSvLaunchGrant  m_launch_grant;
+        /// engine RUNNING/PAUSED edge detector for the run_end/fault void
+        bool            m_engine_was_live = false;
+        /// the unattended window: armed on a grant launch's arm - the
+        /// tick sends it home at deadline (max_flight_s backstop);
+        /// disarm (LAUNCH_DONE) or a pilot mode change
+        /// (LAUNCH_PILOT_TAKEOVER) ends it, keeping the grant's uses
+        struct {
+            bool        active = false;
+            std::string grant_id;
+            int64_t     deadline_ms = -1;
+        } m_unattended;
+        /// standby preflight (sv_standby_preflight_s, default 60, 0=off):
+        /// a periodic preflight while a grant is valid + the unit sits
+        /// disarmed - keeps ready/reasons/age_s, journals on a change
+        int64_t     m_cfg_standby_preflight_s = 60;
+        int64_t     m_standby_next_ms   = 0;    // next periodic send
+        int         m_standby_nav_id    = -1;   // in-flight result id
+        int64_t     m_standby_sent_ms   = -1;   // last send (age base)
+        bool        m_standby_ready     = false;
+        Json_de     m_standby_reasons = Json_de::array(); // wire: string[]
+        /// the last grant refusal reasons (the 1087 launch.refused field)
+        std::string m_launch_last_refusal;
+        int64_t     m_grant_persist_ms  = 0;    // last periodic file write
 
         int         m_io_nav_counter = 100000;  // supervisor-owned nav ids
 

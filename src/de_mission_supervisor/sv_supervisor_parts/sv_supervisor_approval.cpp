@@ -86,6 +86,57 @@ void CSupervisor::approvalRaiseLocked (const SvCommand& c,
             break;
     }
 
+    // P4F-05: the launch grant's pre-approval (kind "launch" only). A
+    // `refused` array on the payload means the core's route check already
+    // refused it - this IS the live fallback raise (D3), never re-decided.
+    if (kind == approval::SvApprovalKind::LAUNCH &&
+        !(p.contains("refused") && p["refused"].is_array()))
+    {
+        const SvLaunchTrigger trig = launchTriggerFor(cont);
+        const std::vector<std::string> prov = svLaunchProvenance(
+            trig, m_core.launchEnvelope(), m_op_party_roles);
+        double site_min_bat = -1;
+        if (m_core.hasPackage() && m_core.package().params.is_object())
+        {
+            const Json_de b = m_core.package().params.value(
+                                  "launch_min_bat", Json_de());
+            if (b.is_number()) site_min_bat = b.get<double>();
+        }
+        const SvLaunchVerdict v = svLaunchTriggerDecision(
+            m_launch_grant.state(), m_core.launchEnvelope(),
+            r.mission, prov, (double) m_health_battery_pct, site_min_bat);
+        if (v.decision == SvLaunchDecision::GRANTED)
+        {
+            // the grant covers this launch - no request is raised; the
+            // continuation re-enters with the grant kind so the core
+            // route-checks and flags the NAV_LAUNCH (X12)
+            out.push_back(SvCommand::journal("LAUNCH_AUTH " + r.mission +
+                                             " grant=" +
+                                             m_launch_grant.id8()));
+            m_status_dirty = true;
+            std::vector<SvCommand> cc = m_core.onActivationApproved(
+                r.mission, cont, "launch_grant", now);
+            out.insert(out.end(), cc.begin(), cc.end());
+            return;
+        }
+        if (v.decision == SvLaunchDecision::REFUSED)
+        {
+            // D3: the refusal is journaled and rides the live request's
+            // summary so the operator sees exactly what failed
+            std::string joined;
+            for (const std::string& w : v.reasons)
+            {
+                if (!joined.empty()) joined += ",";
+                joined += w;
+            }
+            out.push_back(SvCommand::journal("LAUNCH_REFUSED " + r.mission +
+                                             " " + joined));
+            m_launch_last_refusal = joined;
+            r.summary += " - grant refused: " + joined;
+        }
+        // NO_GRANT: the P4B-09 path runs byte-identical
+    }
+
     bool is_new = false;
     const approval::SvApprovalRequest* raised = m_approval.raise(r, is_new);
     if (raised == nullptr || !is_new)
@@ -265,7 +316,9 @@ void CSupervisor::launchStepLocked (std::vector<SvCommand>& out,
         }
         case 2:
             // P4B-09 cond 5: the read-only preflight - min_bat rides
-            // op.params.launch_min_bat (adapter default 60)
+            // op.params.launch_min_bat (adapter default 60). P4F-05: a
+            // grant launch takes the tighter of that and the envelope's
+            // min_bat (the same floor the pre-approval checked)
             m_launch.step_nav_id = ++m_io_nav_counter;
             send = {{"a", "preflight"}, {"id", m_launch.step_nav_id}};
             if (m_core.hasPackage() && m_core.package().params.is_object())
@@ -273,6 +326,14 @@ void CSupervisor::launchStepLocked (std::vector<SvCommand>& out,
                 const Json_de b = m_core.package().params.value(
                                       "launch_min_bat", Json_de());
                 if (b.is_number()) send["min_bat"] = b;
+            }
+            if (m_launch.grant && m_core.hasLaunchEnvelope())
+            {
+                const double env_bat = m_core.launchEnvelope().min_bat;
+                const double cur = send.contains("min_bat") &&
+                                   send["min_bat"].is_number()
+                                 ? send["min_bat"].get<double>() : 60.0;
+                send["min_bat"] = std::max(cur, env_bat);
             }
             out.push_back(SvCommand::journal("launch: preflight"));
             break;
@@ -390,6 +451,10 @@ void CSupervisor::launchStart (const SvCommand& c)
             m_launch.nav_id     = c.nav_id;
             m_launch.pkg_seq    = c.seq;
             m_launch.mission_id = m->id;
+            // P4F-05: a granted launch - stage 2 merges the envelope's
+            // min_bat and the arm consumes a use + arms the backstop
+            m_launch.grant      = c.payload.is_object() &&
+                                  c.payload.value("grant", false);
 
             const SvNavPlan plan =
                 m->is_dynamic
@@ -485,6 +550,23 @@ bool CSupervisor::launchResultLocked (const int nav_id, const bool ok,
             break;
         case 3:
             out.push_back(SvCommand::journal("launch: armed"));
+            // P4F-05: a grant launch consumes one use only when arm
+            // actually succeeded; the max_flight_s backstop arms here
+            if (m_launch.grant)
+            {
+                const SvGrantResult u = m_launch_grant.use(now);
+                const SvLaunchGrantRecord* g = m_launch_grant.current();
+                out.push_back(SvCommand::journal(
+                    "LAUNCH_GO grant=" + m_launch_grant.id8() + " use=" +
+                    std::to_string(g != nullptr ? g->uses : 0) + "/" +
+                    std::to_string(g != nullptr ? g->max_launches : 0)));
+                m_unattended.active      = true;
+                m_unattended.grant_id    = m_launch_grant.id8();
+                m_unattended.deadline_ms =
+                    now + (int64_t) (m_core.launchEnvelope().max_flight_s *
+                                     1000.0);
+                launchGrantApply(u);    // {a:"grant"} broadcast + persist
+            }
             m_launch.stage = 4;
             launchStepLocked(out, send);
             break;

@@ -80,6 +80,13 @@ MSGBUF_TEST_SOURCES = test_message_buffer.cpp
 # TASK-07 A2: bounded class-aware outbound queue + congestion meter
 OUTQ_SOURCES = $(SRCDIR)/comm_server/de_outbound_queue.cpp
 OUTQ_TEST_SOURCES = test_outbound_queue.cpp
+# P4F-05: the launch-grant store + the pure launch decision
+GRANT_SOURCES = $(SRCDIR)/de_mission_supervisor/launch/sv_launch_grant.cpp
+GRANT_TEST_SOURCES = test_sv_launch_grant.cpp
+DECIDE_SOURCES = $(SRCDIR)/de_mission_supervisor/launch/sv_launch_decide.cpp \
+                 $(SRCDIR)/de_mission_supervisor/launch/sv_launch_grant.cpp \
+                 $(SRCDIR)/de_mission_supervisor/geo/geo_core.cpp
+DECIDE_TEST_SOURCES = test_sv_launch_decide.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model_core.o sv_evidence_core.o sv_core.o
@@ -124,6 +131,10 @@ MSGBUF_OBJECTS = andruav_message_buffer.o
 MSGBUF_TEST_OBJECTS = test_message_buffer.o
 OUTQ_OBJECTS = de_outbound_queue.o
 OUTQ_TEST_OBJECTS = test_outbound_queue.o
+GRANT_OBJECTS = sv_launch_grant_t.o
+GRANT_TEST_OBJECTS = test_sv_launch_grant.o
+DECIDE_OBJECTS = sv_launch_decide_t.o sv_launch_grant_t.o geo_core_lg.o
+DECIDE_TEST_OBJECTS = test_sv_launch_decide.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -151,10 +162,12 @@ SEP_TARGET = test_sep
 APPR_TARGET = test_approval
 MSGBUF_TARGET = test_message_buffer
 OUTQ_TARGET = test_outbound_queue
+GRANT_TARGET = test_sv_launch_grant
+DECIDE_TARGET = test_sv_launch_decide
 
 .PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -206,6 +219,10 @@ message-buffer: $(MSGBUF_TARGET)
 
 outbound-queue: $(OUTQ_TARGET)
 
+sv-launch-grant: $(GRANT_TARGET)
+
+sv-launch-decide: $(DECIDE_TARGET)
+
 # header-only: de_package_file restore on a failed load (review 6.1)
 $(SV_PKG_FILE_TARGET): test_sv_package_file.cpp $(SRCDIR)/de_mission_supervisor/sv_package_file.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_package_file.cpp
@@ -218,10 +235,10 @@ $(SV_OPC_TARGET): test_sv_op_control.cpp $(SRCDIR)/de_mission_supervisor/sv_op_c
 $(SV_FENCES_TARGET): test_sv_fences.cpp $(SRCDIR)/de_mission_supervisor/sv_fences.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_fences.cpp
 
-$(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o $(SV_CORE_TEST_OBJECTS)
+$(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
-$(SV_PKG_TARGET): $(SV_PKG_OBJECTS) $(SV_PKG_TEST_OBJECTS)
+$(SV_PKG_TARGET): $(SV_PKG_OBJECTS) sv_launch_decide_t.o sv_launch_grant_t.o geo_core_lg.o $(SV_PKG_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 sv_package_model_core.o: $(SRCDIR)/de_mission_supervisor/sv_package_model.cpp
@@ -247,7 +264,7 @@ $(SV_CORE_TEST_OBJECTS): $(SV_CORE_TEST_SOURCES)
 
 # P4B-03A: the pattern-compiled package walk (same core objects as
 # test_sv_core; fixture synced from the webclient goldens)
-$(SV_PATTERNS_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o $(SV_PATTERNS_TEST_OBJECTS)
+$(SV_PATTERNS_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(SV_PATTERNS_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 $(SV_PATTERNS_TEST_OBJECTS): $(SV_PATTERNS_TEST_SOURCES)
@@ -556,7 +573,37 @@ $(OUTQ_TARGET): $(OUTQ_OBJECTS) $(OUTQ_TEST_OBJECTS)
 run-outbound-queue: $(OUTQ_TARGET)
 	./$(OUTQ_TARGET)
 
-test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue
+# P4F-05 step 1/2: the launch-grant store + the pure launch decision.
+# Dedicated rules (not the shared %.o pattern) so -j cannot race the
+# two launch objects against each other's prerequisites.
+sv_launch_grant_t.o: $(SRCDIR)/de_mission_supervisor/launch/sv_launch_grant.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+sv_launch_decide_t.o: $(SRCDIR)/de_mission_supervisor/launch/sv_launch_decide.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+geo_core_lg.o: $(SRCDIR)/de_mission_supervisor/geo/geo_core.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+$(GRANT_TEST_OBJECTS): $(GRANT_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $(GRANT_TEST_SOURCES)
+
+$(DECIDE_TEST_OBJECTS): $(DECIDE_TEST_SOURCES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $(DECIDE_TEST_SOURCES)
+
+$(GRANT_TARGET): $(GRANT_OBJECTS) $(GRANT_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+$(DECIDE_TARGET): $(DECIDE_OBJECTS) $(DECIDE_TEST_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
+
+run-sv-launch-grant: $(GRANT_TARGET)
+	./$(GRANT_TARGET)
+
+run-sv-launch-decide: $(DECIDE_TARGET)
+	./$(DECIDE_TARGET)
+
+test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -582,6 +629,8 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(APPR_TARGET)
 	./$(MSGBUF_TARGET)
 	./$(OUTQ_TARGET)
+	./$(GRANT_TARGET)
+	./$(DECIDE_TARGET)
 
 run: test
 

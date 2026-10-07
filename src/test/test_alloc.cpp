@@ -147,10 +147,11 @@ struct AllocHarness
             journals.push_back(kind + " " + text);
         };
         h.activate = [this] (const std::string& mid, const Json& ev,
-                             const Json& alloc_ctx)
+                             const Json& alloc_ctx, const std::string& ak)
         {
             (void) ev;
-            activations.push_back(Json{{"mid", mid}, {"alloc", alloc_ctx}});
+            activations.push_back(Json{{"mid", mid}, {"alloc", alloc_ctx},
+                                       {"ak", ak}});
             return std::vector<SvCommand>{};
         };
         h.withdraw = [this] (const std::string& ikey)

@@ -12,15 +12,19 @@ void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
     // P6-07 (U5): every mutating operator input is audited here, before
     // any refusal path returns - an attempt the engine rejects is still
     // on record. "status" is a pure query; "release" journals its
-    // aid:index target inside opRelease.
-    if (a == "prepare" || a == "start" || a == "abort")
+    // aid:index target inside opRelease. P4F-05: authorize/revoke_launch
+    // join the audit line.
+    if (a == "prepare" || a == "start" || a == "abort" ||
+        a == "authorize" || a == "revoke_launch")
         journalAppend("OPERATOR " + a + " by " +
                       (sender.empty() ? std::string("local") : sender));
-    if (a == "prepare")      opPrepare(sender, cmd);
-    else if (a == "start")   opStart(sender, cmd);
-    else if (a == "abort")   opAbort(sender, cmd);
-    else if (a == "release") opRelease(sender, cmd);
-    else if (a == "status")  opStatus(sender);
+    if (a == "prepare")            opPrepare(sender, cmd);
+    else if (a == "start")         opStart(sender, cmd);
+    else if (a == "abort")         opAbort(sender, cmd);
+    else if (a == "release")       opRelease(sender, cmd);
+    else if (a == "status")        opStatus(sender);
+    else if (a == "authorize")     opAuthorize(sender, cmd);   // P4F-05
+    else if (a == "revoke_launch") opRevokeLaunch(sender, cmd);// P4F-05
     else
         errorToGcs("unknown op-control action '" + a + "'");
 }
@@ -44,6 +48,11 @@ void CSupervisor::opResetLocked ()
     m_op_run_id.clear();
     m_op_party_roles.clear();
     m_roster.setBinding({});
+    // P4F-05: a re-PREPARE / unload voids the launch grant (the package
+    // it was bound to is leaving)
+    launchGrantApply(m_launch_grant.voidGrant("re_prepare"));
+    m_unattended.active = false;
+    m_launch_last_refusal.clear();
 }
 
 
@@ -91,8 +100,23 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
         m_op_prepare = decltype(m_op_prepare){};
     }
     if (!sender.empty())
-        opReply(sender, ok ? svOpReplyReady(run, hash)
+    {
+        // P4F-04 wire: ready carries the site switch + (for a launch
+        // role) the envelope fingerprint the GCS binds its grant to
+        Json_de launch = Json_de(nullptr);
+        int site_auto_launch = -1;
+        if (ok)
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            site_auto_launch = m_cfg_allow_auto_launch ? 1 : 0;
+            if (m_core.hasPackage() && m_core.hasLaunchEnvelope())
+                launch = {{"has_envelope", true},
+                          {"envelope_hash", m_core.launchEnvelopeHash()}};
+        }
+        opReply(sender, ok ? svOpReplyReady(run, hash,
+                                          site_auto_launch, launch)
                            : svOpReplyFail(run, why));
+    }
 }
 
 
@@ -350,6 +374,9 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
             m_op_run_id.clear();
             m_op_party_roles.clear();
             m_roster.setBinding({});
+            // P4F-05: an operator abort voids the launch grant
+            launchGrantApply(m_launch_grant.voidGrant("abort"));
+            m_unattended.active = false;
             m_persist_dirty = true;
             m_status_dirty = true;
         }
@@ -458,7 +485,8 @@ void CSupervisor::opStatus (const std::string& sender)
                 svEngineStateName(m_core.engineState()),
                 m_core.hasPackage() ? m_core.package().role : "",
                 m_core.hasPackage() ? m_core.package().hash : "",
-                m_last_armed);
+                m_last_armed,
+                launchStatusBlock(nowMs()));   // P4F-05 launch block
     }
     opReply(sender, r);
 }

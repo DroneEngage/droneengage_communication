@@ -67,7 +67,8 @@ SvPackage::SvPackage (const SvPackage& o)
       handlers(o.handlers), fences(o.fences),
       templates(o.templates), area(o.area), alt_layers(o.alt_layers),
       confirm(o.confirm), params(o.params), role_start(o.role_start),
-      auto_launch(o.auto_launch), role_layer(o.role_layer),
+      auto_launch(o.auto_launch), launch(o.launch),
+      role_layer(o.role_layer),
       reserved_layers(o.reserved_layers)
 {
     buildIndexes();
@@ -84,7 +85,8 @@ SvPackage& SvPackage::operator= (const SvPackage& o)
     handlers = o.handlers; fences = o.fences;
     templates = o.templates; area = o.area; alt_layers = o.alt_layers;
     confirm = o.confirm; params = o.params; role_start = o.role_start;
-    auto_launch = o.auto_launch; role_layer = o.role_layer;
+    auto_launch = o.auto_launch; launch = o.launch;
+    role_layer = o.role_layer;
     reserved_layers = o.reserved_layers;
     buildIndexes();
     return *this;
@@ -667,6 +669,10 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
         pkg.auto_launch = j.contains("auto_launch") &&
                           j["auto_launch"].is_boolean() &&
                           j["auto_launch"].get<bool>();
+        // P4F-04: verbatim launch block ({envelope, envelope_hash}) -
+        // the grant store/decision parse it lazily per load
+        if (j.contains("launch") && j["launch"].is_object())
+            pkg.launch = j["launch"];
         pkg.role_layer  = optInt(j, "role_layer", -1);
     }
 

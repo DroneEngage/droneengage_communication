@@ -233,6 +233,16 @@ void CSupervisor::init ()
                   << "enabled (approval still required)"
                   << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    // P4F-05: the standby preflight cadence (sv_standby_preflight_s,
+    // default 60, 0 = off) - while a launch grant is valid and the unit
+    // sits disarmed the supervisor re-checks the preflight so the GCS
+    // sees a live ready/reasons surface
+    if (jsonConfig.contains("sv_standby_preflight_s") &&
+        jsonConfig["sv_standby_preflight_s"].is_number())
+        m_cfg_standby_preflight_s =
+            jsonConfig["sv_standby_preflight_s"].get<int64_t>();
+    if (m_cfg_standby_preflight_s < 0) m_cfg_standby_preflight_s = 0;
+
     // P2-10: handler thresholds - comm_lost needs sv_comm_lost_s seconds
     // offline; battery_low needs sv_battery_low_pct percent for 5 s
     if (jsonConfig.contains("sv_comm_lost_s") &&
@@ -399,6 +409,11 @@ void CSupervisor::loadPackageFileAtBoot ()
                     m_roster.setBinding(parties);
                 }
             }
+            // P4F-05: the launch grant restores last - after the package
+            // (envelope/hash) and the binding are in place. Same boot ->
+            // remaining time; a different boot -> new_boot, a hash drift
+            // -> package_changed; the operator re-authorizes either way.
+            restoreLaunchGrant(nowMs());
             if (have_run && saved_run.is_object())
             {
                 m_bus.setBusSeq(saved_run.value("bus_seq", (int64_t) 0));
@@ -1497,6 +1512,14 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
         }
 
+        // P4F-05: a standby preflight result owns its shell nav id -
+        // it updates the launch block's ready/reasons/age_s and is never
+        // forwarded to the core's pending-nav table
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            if (standbyPreflightResult(nav_id, ok, ms, now)) return;
+        }
+
         // P2-09: lease/guided_end results share the guided action's nav
         // id - only failures are journaled, ok results would spam. The
         // guided start result itself has no "a" tag and must reach the
@@ -1635,9 +1658,27 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             }
             // P2-10: mode policy - an unexpected mode pauses the run
             // (pilot override) or lands it in contingency (fc failsafe)
+            const std::string pause_before = m_core.pauseReason();
             std::vector<SvCommand> mc =
                 m_core.onFcMode(svModeName(mode), armed, flying, now);
             cmds.insert(cmds.end(), mc.begin(), mc.end());
+            // P4F-05: the unattended window ends on a disarm (LAUNCH_DONE)
+            // or a pilot takeover (the core's pilot:<mode> pause) - the
+            // grant keeps its remaining uses either way
+            if (m_unattended.active)
+            {
+                if (was_armed && !armed)
+                {
+                    journalAppend("LAUNCH_DONE");
+                    m_unattended.active = false;
+                }
+                else if (m_core.pauseReason().rfind("pilot:", 0) == 0 &&
+                         m_core.pauseReason() != pause_before)
+                {
+                    journalAppend("LAUNCH_PILOT_TAKEOVER");
+                    m_unattended.active = false;
+                }
+            }
             if (was_armed && !armed)
             {
                 std::vector<SvCommand> dc = m_core.onVehicleDisarmed(now);
@@ -1824,6 +1865,11 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         SvEventMeta meta;
         meta.source_party = src;
+        // P4F-05: transport marker for the launch-grant provenance -
+        // "gcs" (1086 fire), "local" (in-process self) or "legacy" (a
+        // module's 1061 Sync_EventFire that did not republish)
+        meta.via = (src == "gcs") ? "gcs"
+                 : (src == "self") ? "local" : "legacy";
         cmds = m_core.onEvent(name, payload, src, nowMs(), meta);
         // SU-02: the same edge feeds the sensor lane - event-triggered
         // missions activate, waiting gates/branches release
@@ -2007,6 +2053,7 @@ void CSupervisor::onTick ()
     int64_t journal_from = 0;
     std::string op_fire_run, op_fire_mission, op_fire_sender; // P4A-09
     Json_de resync_saved;                       // SU-02: restore the lane on abort
+    Json_de standby_send;                       // P4F-05: standby preflight
     // P3-03: {id, module_id, invoke_ms} needing a same-id resend this tick
     std::vector<std::tuple<std::string, std::string, Json_de>> invoke_resends;
     {
@@ -2183,6 +2230,12 @@ void CSupervisor::onTick ()
                               " result lost", now, cmds);
         }
 
+        // P4F-05: the launch grant's tick work - expiry, the
+        // run_end/fault voids, the unattended max_flight_s backstop and
+        // the standby preflight cadence (its preflight send goes out
+        // after the lock)
+        launchTickLocked(now, cmds, standby_send);
+
         // P4A-08 W8: one recompute per tick for whatever arrived since.
         // P4B-08: an auto_with_veto candidate moves on time alone - the
         // veto window is re-evaluated every tick until it resolves
@@ -2274,6 +2327,7 @@ void CSupervisor::onTick ()
     wmWriteLog(wm_flush);               // P4A-08: append-log I/O, no lock
     drainBus();                         // P4A-04: due events deliver here
     if (probe_hello) sendNavAction({{"a", "hello"}});
+    if (standby_send.is_object()) sendNavAction(standby_send);  // P4F-05
     if (load_timed_out)
     {
         rollbackPackageFile();

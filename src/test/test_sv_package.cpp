@@ -5,7 +5,9 @@
  *
  * Build & run:  make -C src/test sv-package   &&   ./src/test/test_sv_package
  */
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 #include "../de_common/helpers/json_nlohmann.hpp"
@@ -14,6 +16,7 @@
 #include "../de_mission_supervisor/sv_package_io.hpp"
 #include "../de_mission_supervisor/sv_package_model.hpp"
 #include "../de_mission_supervisor/sv_action_bridge.hpp"
+#include "../de_mission_supervisor/launch/sv_launch_decide.hpp"
 
 using namespace de::mission_supervisor;
 using Json = nlohmann::json;
@@ -501,6 +504,45 @@ bool test_persisted_shape ()
 }
 
 
+// P4F-04/P4F-05 contract: the webclient golden package's launch block
+// parses on the vehicle side (fixture synced from the webclient goldens)
+bool test_launch_envelope_fixture ()
+{
+    std::cout << "Testing: the launch-envelope golden package parses..." << std::endl;
+
+    std::ifstream f("fixtures/launch_envelope.pkg.json");
+    ASSERT_TRUE(f.is_open());
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    SvPackage pkg = svPackageFromJson(Json::parse(text));
+    ASSERT_TRUE(pkg.launch.is_object());
+    ASSERT_EQ(pkg.launch.value("envelope_hash", std::string()),
+              "sha256:abc59b346b4b5b2f83ae39d03a67a010809b7628f9be22023afa57529149f118");
+
+    SvLaunchEnvelope env;
+    ASSERT_TRUE(svLaunchEnvelopeFromJson(pkg.launch["envelope"], env));
+    ASSERT_TRUE(env.sources.count("gcs") == 1);
+    ASSERT_TRUE(env.sources.count("searcher") == 1);
+    ASSERT_TRUE(env.missions.count("deliver_med") == 1);
+    ASSERT_EQ(env.area.size(), 4u);
+    ASSERT_EQ(env.max_alt_m, 80.0);
+    ASSERT_EQ(env.max_range_m, 3000.0);
+    ASSERT_EQ(env.max_flight_s, 900.0);
+    ASSERT_EQ(env.min_bat, 70.0);
+    ASSERT_EQ(env.valid_for_s, 14400);
+    ASSERT_EQ(env.max_launches, 1);
+    ASSERT_EQ(env.speed_mps, 7.0);
+
+    // a package without the block leaves `launch` null (the grant
+    // store's no_envelope reject covers it)
+    SvPackage plain = svPackageFromJson(Json::parse(TEST_PKG));
+    ASSERT_FALSE(plain.launch.is_object());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor package IO + bridge tests (P2-03/P2-05) ===" << std::endl;
@@ -515,6 +557,7 @@ int main ()
     if (!test_sensor_package())     return 1;
     if (!test_sensor_package_rejects()) return 1;
     if (!test_persisted_shape())    return 1;
+    if (!test_launch_envelope_fixture()) return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

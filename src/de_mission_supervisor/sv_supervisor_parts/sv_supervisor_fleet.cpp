@@ -122,6 +122,9 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
     meta.id     = e.id;      // P4F-02: fact ordering key
     meta.age_ms = e.age;     // P4F-02: freshness at receipt
     meta.fact_sequence     = e.fq;      // P4F-03: the author's fact sequence
+    // P4F-05: relay + transport for the launch-grant provenance
+    meta.rl   = e.rl;
+    meta.via  = "bus";
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -257,6 +260,7 @@ std::vector<SvCommand> CSupervisor::onLocalEvent (const std::string& name,
     // for itself).
     SvEventMeta meta;
     meta.source_party = "self";
+    meta.via = "local";     // P4F-05: in-process trigger (sys.peer_* etc.)
     std::vector<SvCommand> cmds =
         m_core.onEvent(name, payload, "self", now_ms, meta);
     std::vector<SvCommand> sc =

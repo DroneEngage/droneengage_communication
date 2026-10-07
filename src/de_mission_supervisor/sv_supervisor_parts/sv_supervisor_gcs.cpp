@@ -107,6 +107,11 @@ void CSupervisor::sendStatus ()
         const Json_de approvals = m_approval.pendingJson(nowMs());
         if (approvals.is_array() && !approvals.empty())
             j["approvals"] = approvals;
+        // P4F-05: the launch block (grant state + standby preflight
+        // surface + last refusal) - additive, absent for a role without
+        // a launch envelope so old clients see an unchanged payload
+        const Json_de launch = launchStatusBlock(nowMs());
+        if (launch.is_object()) j["launch"] = launch;
         j["err"] = m_core.lastError();
         // P2-10/P2-12: pause reason, last FC mode report, generic reason
         const std::string& pause = m_core.pauseReason();

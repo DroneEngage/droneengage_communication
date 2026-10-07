@@ -17,10 +17,14 @@
  *   {a:"abort",   run, why}
  *   {a:"release", run, aid, index}                     (P6-07 sector reassign)
  *   {a:"status",  run}
+ *   {a:"authorize", run, grant:{id,role,party,envelope_hash,
+ *                               valid_for_s,max_launches,by,gcs}} (P4F-05)
+ *   {a:"revoke_launch", run, grant:"<id>"}             (P4F-05)
  * Wire (unit -> GCS):
  *   {a:"ready", run, hash}   {a:"fail", run, why}   {a:"started", run}
  *   {a:"released", run, aid, index}                    (P6-07)
  *   {a:"status", run, st, role, hash, armed}
+ *   {a:"grant", run, grant:"<id>", st, why?, left_s?, uses_left?} (P4F-05)
  */
 
 #include <cstdint>
@@ -28,6 +32,7 @@
 #include <string>
 
 #include "../de_common/helpers/json_nlohmann.hpp"
+#include "launch/sv_launch_grant.hpp"        // SvLaunchGrantRecord (P4F-05)
 using Json_de = nlohmann::json;
 
 namespace de
@@ -228,12 +233,83 @@ inline SvOpStartDecision svOpScheduleStart (
 }
 
 // ---------------------------------------------------------------------------
+// P4F-05: authorize / revoke_launch
+// ---------------------------------------------------------------------------
+
+/// the grant object an {a:"authorize"} carries - field-shape only; the
+/// store applies the accept matrix (party/run/role/hash/bounds)
+struct SvOpAuthorize
+{
+    bool        ok = false;
+    std::string why;
+    std::string run_id;
+    SvLaunchGrantRecord grant;
+};
+
+inline SvOpAuthorize svOpParseAuthorize (const Json_de& cmd)
+{
+    SvOpAuthorize a;
+    if (!cmd.contains("run") || !cmd["run"].is_string() ||
+        !cmd.contains("grant") || !cmd["grant"].is_object())
+    {
+        a.why = "authorize needs run + grant object";
+        return a;
+    }
+    a.run_id = cmd["run"].get<std::string>();
+    const Json_de& g = cmd["grant"];
+    a.grant.id            = g.value("id", std::string());
+    a.grant.role          = g.value("role", std::string());
+    a.grant.party         = g.value("party", std::string());
+    a.grant.envelope_hash = g.value("envelope_hash", std::string());
+    a.grant.valid_for_s   = g.value("valid_for_s", (int64_t) 0);
+    a.grant.max_launches  = g.value("max_launches", 0);
+    a.grant.by            = g.value("by", std::string());
+    a.grant.gcs           = g.value("gcs", std::string());
+    a.ok = true;
+    return a;
+}
+
+struct SvOpRevoke
+{
+    bool        ok = false;
+    std::string why;
+    std::string run_id;
+    std::string grant_id;
+};
+
+inline SvOpRevoke svOpParseRevoke (const Json_de& cmd)
+{
+    SvOpRevoke r;
+    r.run_id    = cmd.value("run", "");
+    r.grant_id  = cmd.value("grant", "");
+    if (r.grant_id.empty())
+    {
+        r.why = "revoke_launch needs grant id";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
 // replies (unit -> GCS)
 // ---------------------------------------------------------------------------
 
-inline Json_de svOpReplyReady (const std::string& run, const std::string& hash)
+/**
+ * P4F-05: `site_auto_launch` <0 keeps the field absent (legacy shape);
+ * `launch` is the {has_envelope, envelope_hash} block for a role with a
+ * launch envelope (null keeps it absent).
+ */
+inline Json_de svOpReplyReady (const std::string& run, const std::string& hash,
+                               const int site_auto_launch = -1,
+                               const Json_de& launch = Json_de(nullptr))
 {
-    return Json_de{{"a", "ready"}, {"run", run}, {"hash", hash}};
+    Json_de j{{"a", "ready"}, {"run", run}, {"hash", hash}};
+    if (site_auto_launch >= 0)
+        j["site_auto_launch"] = (site_auto_launch != 0);
+    if (launch.is_object())
+        j["launch"] = launch;
+    return j;
 }
 
 inline Json_de svOpReplyFail (const std::string& run, const std::string& why)
@@ -255,12 +331,39 @@ inline Json_de svOpReplyReleased (const std::string& run,
                    {"aid", aid}, {"index", index}};
 }
 
+/**
+ * P4F-05: `launch` is the additive launch block (grant/ready/reasons/...);
+ * null keeps it absent for roles without a launch envelope.
+ */
 inline Json_de svOpReplyStatus (const std::string& run, const std::string& st,
                                 const std::string& role, const std::string& hash,
-                                const bool armed)
+                                const bool armed,
+                                const Json_de& launch = Json_de(nullptr))
 {
-    return Json_de{{"a", "status"}, {"run", run}, {"st", st},
-                   {"role", role}, {"hash", hash}, {"armed", armed}};
+    Json_de j{{"a", "status"}, {"run", run}, {"st", st},
+              {"role", role}, {"hash", hash}, {"armed", armed}};
+    if (launch.is_object()) j["launch"] = launch;
+    return j;
+}
+
+/**
+ * P4F-05: the {a:"grant"} reply - on every grant state change and as the
+ * answer to authorize/revoke_launch. `why`/`left_s`/`uses_left` are
+ * emitted only when meaningful (<0 leaves the field absent).
+ */
+inline Json_de svOpReplyGrant (const std::string& run,
+                               const std::string& grant_id,
+                               const std::string& st,
+                               const std::string& why = std::string(),
+                               const int64_t left_s = -1,
+                               const int uses_left = -1)
+{
+    Json_de j{{"a", "grant"}, {"run", run}, {"grant", grant_id},
+              {"st", st}};
+    if (!why.empty()) j["why"] = why;
+    if (left_s >= 0)  j["left_s"] = left_s;
+    if (uses_left >= 0) j["uses_left"] = uses_left;
+    return j;
 }
 
 } // namespace mission_supervisor

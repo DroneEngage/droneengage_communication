@@ -173,6 +173,11 @@ inline const char* svJournalKind (const std::string& l)
     if (pre("APPROVAL_TIMEOUT"))                          return "APPROVAL_TIMEOUT";
     if (pre("APPROVAL_REFUSED") || pre("APPROVAL_REQUIRED"))
                                                         return "APPROVAL";
+    // P4F-05: launch-grant lifecycle + decision + flight lines
+    if (pre("LAUNCH_GRANT"))                              return "LAUNCH_GRANT";
+    if (pre("LAUNCH_"))                                   return "LAUNCH";
+    if (pre("STANDBY_"))                                  return "STANDBY";
+    if (pre("OPERATOR"))                                  return "OPERATOR";
     if (pre("launch") || has(" launch "))                 return "LAUNCH";
     // P4A-12: package fence erase/install
     if (pre("FENCES"))                                    return "FENCES";

@@ -52,3 +52,5 @@ src/test/test_takeover
 src/test/test_approval
 src/test/test_message_buffer
 src/test/test_outbound_queue
+src/test/test_sv_launch_grant
+src/test/test_sv_launch_decide

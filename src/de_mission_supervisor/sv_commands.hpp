@@ -54,10 +54,14 @@ enum class SvCmdKind
                         // preflight -> non-forced arm -> goto 1). seq is
                         // the mission segment start; nav_id correlates
                         // the final goto like NAV_GOTO does; name=mission
-    APPROVAL_REQ        // P4B-09: the core asks the shell to raise an
+    APPROVAL_REQ,       // P4B-09: the core asks the shell to raise an
                         // approval request - payload={kind,mission,...
                         // (see sv_supervisor_approval.cpp)}; only emitted
                         // for approval fields != "auto"
+    LAUNCH_REFUSAL      // P4F-05: a launch refusal's joined reasons (the
+                        // route-check fallback lives in the core and can
+                        // not reach shell state) - the shell mirrors it
+                        // into the 1087 launch.last_refusal field
 };
 
 struct SvCommand
@@ -94,6 +98,12 @@ struct SvCommand
     static SvCommand status ()
     {
         SvCommand c; c.kind = SvCmdKind::STATUS; return c;
+    }
+
+    static SvCommand launch_refusal (const std::string& reasons)
+    {
+        SvCommand c; c.kind = SvCmdKind::LAUNCH_REFUSAL; c.text = reasons;
+        return c;
     }
 
     static SvCommand error (const std::string& text)

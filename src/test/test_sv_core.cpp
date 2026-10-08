@@ -5027,6 +5027,135 @@ bool test_p4b09_template_approval ()
 }
 
 
+// ------------------------------------------------------------------ P4F-05
+
+// P4F-05 package: the P4B-09 layout plus a "launch" block whose envelope
+// area [30.00-30.05, 31.00-31.05] excludes the mission waypoints
+// (30.1/31.1, 30.2/31.2) - a granted launch is refused by the route
+// check before any upload
+static const char* TEST_PACKAGE_P4F05 = R"json(
+{
+  "schema": "de.package/2.3",
+  "op": "drop_op",
+  "role": "dropper",
+  "role_start": "ground",
+  "auto_launch": true,
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "params": {},
+  "launch": {
+    "envelope": {
+      "sources": ["dropper","gcs"], "missions": ["main"],
+      "area": [[30.0,31.0],[30.05,31.0],[30.05,31.05],[30.0,31.05]],
+      "max_alt_m":120,"max_range_m":1500,"max_flight_s":600,
+      "min_bat":60,"speed_mps":10,"valid_for_s":14400,"max_launches":2
+    },
+    "envelope_hash": "sha256:test"
+  },
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [60,0,0,0,30.2,31.2,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.2,31.2,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,30.2,31.2,0] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": { "type": "op.start" },
+      "priority": 0,
+      "segment": { "start": 1, "end": 6 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "t",  "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "main", "step": "w1", "kind": "nav.wp" },
+    { "seq": 3, "mission": "main", "step": "dh", "kind": "nav.loiter" },
+    { "seq": 4, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 5, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 6, "mission": "main", "step": "end", "kind": "end.guard" }
+  ],
+  "templates": {
+    "noop": {
+      "trigger": { "type": "event", "event": "ev.noop",
+                   "once_per": "target" },
+      "priority": 5,
+      "precheck": [],
+      "gen": { "type": "orbit",
+               "params": { "center": "${target.pos}", "r": 30,
+                           "turns": 1, "alt": 40 } },
+      "each_point": { "actions": [] },
+      "post_items": [
+        { "c": 19, "ft": 3, "mv": [60,0,0,0,0,0,0] },
+        { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+        { "c": 17, "ft": 3, "mv": [0,0,0,0,0,0,0] }
+      ],
+      "post_rows": [
+        { "seq": 1, "mission": "noop", "step": "end", "kind": "end.hold" },
+        { "seq": 2, "mission": "noop", "step": "end", "kind": "end.contingency" },
+        { "seq": 3, "mission": "noop", "step": "end", "kind": "end.guard" }
+      ],
+      "end_state": "hold",
+      "end_backstop": { "timeout": 120, "then": "rtl" }
+    }
+  },
+  "events": { "ev.noop": {} },
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+static SvPackage loadP4f05Package ()
+{
+    return svPackageFromJson(Json::parse(TEST_PACKAGE_P4F05));
+}
+
+
+// P4F-05: a grant-authorized launch whose route check refuses must
+// journal LAUNCH_REFUSED AND emit LAUNCH_REFUSAL so the shell can mirror
+// the reasons into the 1087 launch.last_refusal field - the p4f05
+// outside_area/time asserts read it. Regression: the core's fallback
+// journaled the refusal but never surfaced it to status
+bool test_p4f05_launch_refusal_status ()
+{
+    std::cout << "Testing: P4F-05 route-check refusal surfaces last_refusal..."
+              << std::endl;
+
+    // the route check reads ctx.self.pos from the inst context - a home
+    // fix inside the envelope with the segment waypoints outside it
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.02,31.02,0],"bat":80,"role":"dropper","party":"u1","alt_layer":0})");
+
+    CSupervisorCore sv;
+    sv.setInstCtx(&ictx);
+    sv.setAllowAutoLaunch(true);
+    sv.onPackageLoaded(loadP4f05Package());
+    sv.onFcMode("stabilize", false, false, 500);   // known disarmed
+
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+    ASSERT_TRUE(req != nullptr);
+
+    cmds = sv.onActivationApproved("main", req->payload.value("ctx", Json_de::object()),
+                                   "launch_grant", 1500);
+
+    ASSERT_TRUE(hasJournalContaining(cmds, "LAUNCH_REFUSED main"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "area seq"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_LAUNCH), 0);
+    // the refusal reasons ride to the shell for launch.last_refusal
+    const SvCommand* rf = findCmd(cmds, SvCmdKind::LAUNCH_REFUSAL);
+    ASSERT_TRUE(rf != nullptr);
+    ASSERT_TRUE(rf->text.find("area seq") != std::string::npos);
+    // the live approval fallback still rides (D3)
+    ASSERT_TRUE(findCmd(cmds, SvCmdKind::APPROVAL_REQ) != nullptr);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // ------------------------------------------------------------------ P6-07
 
 // 1086 {a:"end_mission"}: the operator end rides the normal completion
@@ -5408,6 +5537,8 @@ int main ()
     if (!test_p4b09_launch_gate())                return 1;
     if (!test_p4b09_action_gate())                return 1;
     if (!test_p4b09_template_approval())          return 1;
+
+    if (!test_p4f05_launch_refusal_status())      return 1;
 
     if (!test_p607_end_mission_active())          return 1;
     if (!test_p607_end_mission_resumes_stack())   return 1;

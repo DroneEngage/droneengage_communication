@@ -2225,6 +2225,9 @@ void CSupervisorCore::launchRefuseFallback (
     }
     cmds.push_back(SvCommand::journal("LAUNCH_REFUSED " + mission_id +
                                       " " + joined));
+    // the status surface mirrors every refusal - the decision-path
+    // refusals set it directly, this core fallback rides a command
+    cmds.push_back(SvCommand::launch_refusal(joined));
     // the same continuation the original launch request carried - the
     // refused array tells the shell's grant check not to re-decide and
     // the GCS why the grant failed (D3)

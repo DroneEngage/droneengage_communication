@@ -2623,6 +2623,17 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                 }
                 break;
 
+            case SvCmdKind::LAUNCH_REFUSAL:
+                // P4F-05: a route-check refusal surfaced by the core -
+                // mirror it into the 1087 launch block like the shell's
+                // own decision refusals do (launch.last_refusal)
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    m_launch_last_refusal = c.text;
+                    m_status_dirty = true;
+                }
+                break;
+
             case SvCmdKind::ERROR_CMD:
                 journalAppend("error: " + c.text);
                 errorToGcs(c.text);

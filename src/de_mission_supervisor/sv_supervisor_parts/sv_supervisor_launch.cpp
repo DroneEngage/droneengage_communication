@@ -300,11 +300,13 @@ void CSupervisor::launchTickLocked (const int64_t now,
 
     // the max_flight_s backstop: an armed vehicle past the window goes
     // home through the same CONTINGENCY + NAV_MODE rtl path a package
-    // handler takes
+    // handler takes. Firing spends the deadline only - the window
+    // still ends on the disarm (LAUNCH_DONE) or a pilot takeover, so
+    // the forced return leg journals its ending like any other
     if (m_unattended.active && m_last_armed &&
         m_unattended.deadline_ms >= 0 && now >= m_unattended.deadline_ms)
     {
-        m_unattended.active = false;
+        m_unattended.deadline_ms = -1;
         std::vector<SvCommand> lc = m_core.onLaunchTimeLimit(now);
         cmds.insert(cmds.end(), lc.begin(), lc.end());
     }

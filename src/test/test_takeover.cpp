@@ -678,6 +678,10 @@ void smTestProgressEmitAndRelease ()
     h.tko.onReached(2, 1000);
     h.drain();
     CHECK_TRUE(h.publishCount("sys.alloc.progress") == 0);
+    // SG-05: a generated lane step names its alloc (<aid>:<index>) so the
+    // run graph maps gen:* rows back to their generator
+    CHECK_TRUE(h.journaled("GEN_STEP a1:0 gen:lane0_a"));
+    CHECK_TRUE(!h.journaled("GEN_STEP a1:0 gen:transit"));
     h.tko.onReached(3, 1100);
     h.drain();
     CHECK_TRUE(h.publishCount("sys.alloc.progress") == 1);

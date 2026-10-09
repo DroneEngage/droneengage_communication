@@ -405,6 +405,45 @@ struct SvEventSeen
 };
 
 
+// ------------------------------------------------------------------ SG-05
+
+/// SG-05: the exact cause of the last gate/branch release. `by` is the
+/// journal cause token (the event/fact name, or "cond"/"time_at"/
+/// "arrive_at"); `id`/`src` are the firing envelope's 1090 uuid and
+/// source party ("" on legacy/local paths and for non-event causes).
+/// Journaled as "released by <by> id=<id> src=<src>" and mirrored into
+/// the 1087 "rel" block {st,by,id,src,t}.
+struct SvReleaseCause
+{
+    std::string step;            // released step id           (1087 "st")
+    std::string by;              // cause token                (1087 "by")
+    std::string id;              // cause envelope uuid        (1087 "id")
+    std::string src;             // cause source party         (1087 "src")
+    int64_t     t_ms    = 0;     // fleet ms of the release    (1087 "t")
+    int64_t     mono_ms = 0;     // local mono ms - ordering only
+    bool        valid   = false;
+};
+
+/// SG-05: journal suffix for an event/fact cause - " id=<id> src=<src>",
+/// each field present only when known ("" when neither is - the bare
+/// token keeps a legacy/local release byte-identical to before).
+inline std::string svReleaseCauseSuffix (const std::string& id,
+                                       const std::string& src)
+{
+    std::string s;
+    if (!id.empty())  s += " id=" + id;
+    if (!src.empty()) s += " src=" + src;
+    return s;
+}
+
+/// SG-05: the 1087 "rel" block {st,by,id,src,t} for a release cause.
+inline Json_de svReleaseStatusJson (const SvReleaseCause& r)
+{
+    return {{"st", r.step}, {"by", r.by}, {"id", r.id},
+            {"src", r.src}, {"t", r.t_ms}};
+}
+
+
 // ------------------------------------------------------------------ P4A-11
 
 /// one operation phase (fleet.phases[i]): entered when an event equal to

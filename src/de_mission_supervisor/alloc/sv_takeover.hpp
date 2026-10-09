@@ -82,7 +82,8 @@ struct SvTakeoverHooks
     /// our position + flight posture snapshot:
     /// {pos:[lat,lng]|null, role, engine:"RUNNING"|"PAUSED"|...,
     /// mission:"NONE"|"ACTIVATING"|"ACTIVE"|"ENDING"|"CONTINGENCY",
-    /// active:"<instance key>"|"", pause:"", stack:["<paused keys>"]}
+    /// active:"<instance key>"|"", pause:"", stack:["<paused keys>"],
+    /// op_ended:bool}
     std::function<Json_de ()>                                   posture;
     /// the fleet snapshot used for ranking — every non-LOST peer:
     /// [{party, role, act:"IDLE"|"ACTIVE"|..., pos:[lat,lng]|null,

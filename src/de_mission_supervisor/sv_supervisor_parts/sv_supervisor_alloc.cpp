@@ -177,6 +177,7 @@ void CSupervisor::takeoverBindHooks ()
             {"active",  m_core.activeMissionId()},
             {"pause",   m_core.pauseReason()},
             {"stack",   stack},
+            {"op_ended", m_core.opEnded()},
         };
     };
     // the roster snapshot every vehicle ranks from - party order, the

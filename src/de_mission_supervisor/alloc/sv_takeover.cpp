@@ -438,6 +438,11 @@ void CSvTakeover::onTick (const uint64_t now_ms) noexcept
             emitProgress(o, now_ms, false);
     }
 
+    // P4A-11: after OP_END nobody takes over - the unit is on its op-end
+    // policy (rtl/land/hold), and a claim it never flies would stand the
+    // rest of the fleet down
+    if (post.value("op_ended", false)) return;
+
     // --- open orphans: timer + claim, then adopt when the slot frees -
     // one adoption per sweep: the posture snapshot predates the first
     // activate command, and a candidate never flies two sectors at once

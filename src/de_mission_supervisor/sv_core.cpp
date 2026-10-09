@@ -3745,6 +3745,14 @@ std::vector<SvCommand> CSupervisorCore::onAllocActivate (
                                           mission_id));
         return finish(std::move(cmds));
     }
+    // P4A-11: after OP_END no mission activates - an allocation or a
+    // takeover that resolves late must not override the op-end policy
+    if (m_operation_ended)
+    {
+        cmds.push_back(SvCommand::journal("alloc activation of " + mission_id +
+                                          " suppressed (op ended)"));
+        return finish(std::move(cmds));
+    }
     Json_de ctx = buildInstCtx(event);
     ctx["alloc"] = alloc;
     // cause = the trigger event name when the claim came from one - the

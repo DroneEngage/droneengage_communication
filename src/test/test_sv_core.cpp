@@ -4497,6 +4497,46 @@ static SvPackage loadP4b04Package ()
 }
 
 
+// P4A-11: an allocation/takeover activation that resolves after OP_END
+// is refused - the p4b10_b sweep saw an idle searcher on its op-end RTL
+// take over a released sector and fly it in AUTO
+bool test_p4a11_no_alloc_activation_after_op_end ()
+{
+    std::cout << "Testing: P4A-11 no alloc/takeover activation after OP_END..."
+              << std::endl;
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"unc_m":2.0,"conf":0.9,"st":"confirmed","members":["x"],"srcs":["u2"]})");
+
+    Json j = Json::parse(TEST_PACKAGE_P4B04);
+    j["op_hash"] = "sha256:op-p4a11";
+    j["fleet"] = Json::object({
+        {"roles", Json::object({{"scout", 1}})},
+        {"end", Json::object({{"on", Json::array({"payload.dropped"})},
+                              {"then", Json::object({{"*", "rtl"}})}})}});
+    CSupervisorCore sv;
+    sv.setInstCtx(&ictx);
+    sv.onPackageLoaded(svPackageFromJson(j));
+    sv.onStart("run-1", 1000);
+    sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+    sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+    ASSERT_TRUE(sv.opEnded());
+
+    const Json event = {{"type", "takeover"}, {"id", "tko:a1:0:1"}};
+    std::vector<SvCommand> cmds =
+        sv.onAllocActivate("orbit_track", event, Json::object(), 3000);
+    ASSERT_TRUE(hasJournalContaining(
+        cmds, "alloc activation of orbit_track suppressed (op ended)"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "GEN orbit_track"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(sv.activeMissionId() != "orbit_track|tko:a1:0:1");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p4b04_template_lifecycle ()
 {
     std::cout << "Testing: P4B-04 template gate -> instantiate -> preempt "
@@ -5526,6 +5566,7 @@ int main ()
 
     if (!test_p4a11_phases())                     return 1;
     if (!test_p4a11_op_end())                     return 1;
+    if (!test_p4a11_no_alloc_activation_after_op_end()) return 1;
     if (!test_p4a11_op_end_completion())          return 1;
     if (!test_p4a11_peer_lost())                  return 1;
     if (!test_p4a11_fleet_comm_lost())            return 1;

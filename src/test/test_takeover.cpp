@@ -461,6 +461,27 @@ void smTestLostOrphansAndRank1TakesOver ()
     CHECK_TRUE(h.tko.orphanPending("a1", 0) == false);
 }
 
+/* ---- P4A-11: no takeover after OP_END ---------------------------- */
+
+void smTestNoTakeoverAfterOpEnd ()
+{
+    // the p4b10_b sweep case: an idle unit already on its op-end RTL
+    // sees a peer release its sector with lanes left - it must stay home
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    h.posture["op_ended"] = true;
+
+    makeOrphan(h, "a1", 0, "u5", Json::array({0}), 1000);
+    h.tick(1000);
+    h.tick(60000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 0);
+    CHECK_TRUE(h.cmdCount("activate") == 0);
+    CHECK_TRUE(!h.journaled("TAKEOVER"));
+}
+
 /* ---- a seen claim cancels the wait -------------------------------- */
 
 void smTestForeignClaimCancelsTimer ()
@@ -1287,6 +1308,7 @@ int main ()
     pureTestTakeoverMoot();
 
     smTestLostOrphansAndRank1TakesOver();
+    smTestNoTakeoverAfterOpEnd();
     smTestForeignClaimCancelsTimer();
     smTestRank2WaitsFiveSeconds();
     smTestCandidateLostWhileWaiting();

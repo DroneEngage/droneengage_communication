@@ -980,6 +980,124 @@ bool test_p4f02_fact_release ()
 }
 
 
+// SG-05: sensor-lane releases and activations journal the firing
+// envelope's exact id/src; the lane's lastRelease() feeds the 1087
+// "rel" block. Legacy senders keep their bare token.
+bool test_sg05_causality_ids ()
+{
+    std::cout << "Testing: SG-05 sensor-lane causality ids..." << std::endl;
+
+    // --- event edge with a full envelope: journal + lastRelease
+    {
+        SvMission m = sensorMission("m", 1,
+            {gateStep("g", "ev.x", 10, "end")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 1000);
+
+        SvEventMeta meta;
+        meta.id = "env-sx-1";
+        meta.source_party = "uav_7";
+        std::vector<SvCommand> cmds =
+            lane.onEvent("ev.x", Json::object(), "uav_7", 2000, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "gate g released by ev.x id=env-sx-1 src=uav_7"));
+        ASSERT_TRUE(lane.lastRelease().valid);
+        ASSERT_EQ(lane.lastRelease().id, "env-sx-1");
+        ASSERT_EQ(lane.lastRelease().src, "uav_7");
+        ASSERT_EQ(lane.lastRelease().by, "ev.x");
+        ASSERT_EQ(lane.lastRelease().step, "g");
+    }
+
+    // --- activation journals the triggering envelope
+    {
+        SvMission m = sensorMission("m", 1, {emitStep("e", "done")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+
+        SvEventMeta meta;
+        meta.id = "env-trig-4";
+        meta.source_party = "uav_3";
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "ev.k", Json::object(),
+                            1500, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "S: m activated (act 1, by ev.k id=env-trig-4 src=uav_3)"));
+    }
+
+    // --- a branch carries the firing envelope outside the parens
+    {
+        SvMission m2 = sensorMission("m2", 1, {emitStep("e", "m2.report")});
+        SvMission m1 = sensorMission("m1", 1,
+            {branchStep("b", "ev.go", 10, "m2", "standby")});
+        SvPackage pkg = makePkg({m1, m2});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m1"), "manual", Json::object(), 1000);
+
+        SvEventMeta meta;
+        meta.id = "env-br-2";
+        meta.source_party = "uav_5";
+        std::vector<SvCommand> cmds =
+            lane.onEvent("ev.go", Json::object(), "uav_5", 2000, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "branch b -> m2 (ev.go) id=env-br-2 src=uav_5"));
+        ASSERT_EQ(lane.lastRelease().id, "env-br-2");
+    }
+
+    // --- a stored fact's envelope rides the fact release
+    {
+        CSvEvidence ev;
+        SvFact f;
+        f.name = "ev.x"; f.source_party = "u2"; f.id = "fact-env-9";
+        f.fleet_time_ms = 100;
+        f.sticky = true; f.payload_json = "{}";
+        f.age_at_rx_ms = 100; f.rx_mono_ms = 500;
+        ev.add(f);
+
+        SvMission m = sensorMission("m", 1,
+            {gateStep("g", "ev.x", 10, "end")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.bindEvidence(&ev);
+        lane.onRunStart("run1", 0);
+        std::vector<SvCommand> cmds =
+            lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 3000);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "gate g released by fact ev.x id=fact-env-9 src=u2"));
+        ASSERT_EQ(lane.lastRelease().id, "fact-env-9");
+        ASSERT_EQ(lane.lastRelease().by, "fact ev.x");
+    }
+
+    // --- a legacy/local edge keeps the bare token (src falls back to
+    //     the sender arg when the envelope carries no source_party)
+    {
+        SvMission m = sensorMission("m", 1,
+            {gateStep("g", "ev.x", 10, "end")});
+        SvPackage pkg = makePkg({m});
+        CSensorLane lane;
+        lane.bindPackage(&pkg);
+        lane.onRunStart("run1", 0);
+        lane.onActivate(pkg.missions.at("m"), "manual", Json::object(), 1000);
+        std::vector<SvCommand> cmds =
+            lane.onEvent("ev.x", Json::object(), "", 2000);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "gate g released by ev.x"));
+        ASSERT_TRUE(lane.lastRelease().valid);
+        ASSERT_EQ(lane.lastRelease().id, "");
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // ------------------------------------------------------------------ P4A-10
 
 // the fake roster/binding view a cond's {event, from, n} terms consult
@@ -1705,6 +1823,7 @@ int main ()
     if (!test_double_free_in_one_event()) return 1;
     if (!test_already_active_edge())    return 1;
     if (!test_p4f02_fact_release())     return 1;
+    if (!test_sg05_causality_ids())     return 1;
     if (!test_p4a10_cond_gates())       return 1;
     if (!test_p4a11_op_end())           return 1;
 

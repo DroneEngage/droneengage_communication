@@ -208,6 +208,10 @@ class CSensorLane
         inline const std::string& runId () const { return m_run_id; }
         /// P4A-11: sys.op_end already drained the lane this run
         inline bool ended () const { return m_operation_ended; }
+        /// SG-05: the exact cause of the last gate/branch release in
+        /// this lane (status 1087 "rel"; cleared on run start)
+        inline const SvReleaseCause& lastRelease () const
+        { return m_last_release; }
 
         /// the persisted "sensor" object (P2-11 run file)
         Json_de serializeState (const int64_t now_ms) const;
@@ -309,6 +313,8 @@ class CSensorLane
         uint64_t         m_slot_uid_serial = 0;
         // P4A-11: the operation ended (sys.op_end) - activations refuse
         bool             m_operation_ended = false;
+        // SG-05: the last release's exact cause - the 1087 "rel" block
+        SvReleaseCause   m_last_release;
         // P4B-04/X3: ctx provider + the run's shared once_per keys
         const ISvInstCtx* m_inst_ctx = nullptr;
         std::set<std::string>* m_once_keys = nullptr;

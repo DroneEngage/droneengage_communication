@@ -19,6 +19,22 @@ static bool svTemplateIsAllocated (const SvTemplate& t)
     return t.allocate.is_object() && !t.allocate.is_null();
 }
 
+/// SG-05: the {id,src} pair of ctx["event"] ("" each when absent) - the
+/// exact firing envelope a mission switch journals as its cause
+static std::pair<std::string, std::string> svCtxEventIdSrc (const Json_de& ctx)
+{
+    std::string id, src;
+    if (ctx.contains("event") && ctx["event"].is_object())
+    {
+        const Json_de& e = ctx["event"];
+        if (e.contains("id") && e["id"].is_string())
+            id = e["id"].get<std::string>();
+        if (e.contains("src") && e["src"].is_string())
+            src = e["src"].get<std::string>();
+    }
+    return {id, src};
+}
+
 
 CSupervisorCore::CSupervisorCore()
 {
@@ -147,6 +163,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_phase_index = -1;
     m_phase_entered.clear();
     m_operation_ended = false;
+    m_last_release = SvReleaseCause();       // SG-05
     // P4B-04
     m_once_keys.clear();
     m_dyn_segments.clear();
@@ -220,6 +237,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_phase_index = -1;
     m_phase_entered.clear();
     m_operation_ended = false;
+    m_last_release = SvReleaseCause();       // SG-05
     // P4B-04
     m_once_keys.clear();
     m_dyn_segments.clear();
@@ -326,6 +344,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_phase_index = -1;
     m_phase_entered.clear();
     m_operation_ended = false;
+    m_last_release = SvReleaseCause();       // SG-05
 
     cmds.push_back(SvCommand::journal("run " + run_id + " started" +
                                       (first != nullptr ? " with mission " + first->id +
@@ -905,7 +924,12 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
             c.action_id = makeActionId(index);
             cmds.push_back(c);
             cmds.push_back(SvCommand::journal("action " + row->extraString("do") +
-                                              " id=" + c.action_id));
+                                              " id=" + c.action_id +
+                                              // SG-05: a generated lane step
+                                              // names its instance (generator)
+                                              (row->step.rfind("gen:", 0) == 0
+                                                   ? " gen=" + row->mission
+                                                   : "")));
         }
         else
         {
@@ -1571,7 +1595,8 @@ std::vector<SvCommand> CSupervisorCore::onGuidedRequest (const Json_de& params,
                                           f.ended_kind + ") - on_end rtl"));
     }
     {
-        std::vector<SvCommand> pc = pushFrame(f);
+        // SG-05: the guided behaviour is what preempts the mission
+        std::vector<SvCommand> pc = pushFrame(f, "guided " + k);
         cmds.insert(cmds.end(), pc.begin(), pc.end());
         if (m_engine == SvEngineState::FAULT) return finish(std::move(cmds));
     }
@@ -2066,7 +2091,10 @@ std::vector<SvCommand> CSupervisorCore::onActionApproved (
                 : makeActionId(row_index);
     cmds.push_back(c);
     cmds.push_back(SvCommand::journal("action " + row->extraString("do") +
-                                      " approved id=" + c.action_id));
+                                      " approved id=" + c.action_id +
+                                      (row->step.rfind("gen:", 0) == 0
+                                           ? " gen=" + row->mission
+                                           : "")));
     return finish(std::move(cmds));
 }
 
@@ -2703,7 +2731,14 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     if (m_mission_state == SvMissionState::NONE)
     {
         if (!manual)
-            cmds.push_back(SvCommand::journal("trigger " + cause + " -> mission " + cand_id));
+        {
+            // SG-05: the firing envelope's id/src rides the switch line
+            const auto [ce_id, ce_src] = svCtxEventIdSrc(ctx);
+            cmds.push_back(SvCommand::journal("trigger " + cause +
+                                              " -> mission " + cand_id +
+                                              svReleaseCauseSuffix(ce_id,
+                                                                   ce_src)));
+        }
         // P4B-04/X2: the activation keeps its triggering envelope
         m_active_trigger_event = ctx.contains("event") ? ctx["event"]
                                                        : Json_de(nullptr);
@@ -2817,7 +2852,12 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
                                           std::to_string(f.resume_seq)));
     }
     {
-        std::vector<SvCommand> pc = pushFrame(f);   // overflow -> FAULT
+        // SG-05: the preemption cause is the winner's id and the firing
+        // envelope ("by <mission> (<event> id=.. src=..)")
+        const auto [ce_id, ce_src] = svCtxEventIdSrc(ctx);
+        std::vector<SvCommand> pc =
+            pushFrame(f, cand_id + " (" + cause +
+                         svReleaseCauseSuffix(ce_id, ce_src) + ")");
         cmds.insert(cmds.end(), pc.begin(), pc.end());
         if (m_engine == SvEngineState::FAULT) return;
     }
@@ -2848,8 +2888,12 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
                                               f.ended_kind + ")"));
             continue;
         }
+        // SG-05: the resume's cause is the mission that just completed
+        // (end -> next switch); m_active_mission still names it here
         cmds.push_back(SvCommand::journal("resume " + f.mission + " at seq " +
-                                          std::to_string(f.resume_seq)));
+                                          std::to_string(f.resume_seq) +
+                                          " after " + m_active_mission +
+                                          " ended"));
         m_active_mission = f.mission;
         m_activation_no = f.activation_no;      // saved activation continues
         m_fired_rows = f.fired_rows;            // anchored rows do not refire
@@ -3217,6 +3261,10 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
 
     bool released = false;
     std::string released_by;
+    // SG-05: the releasing fact's envelope identity - "" for a
+    // cond/time_at/arrive_at release (the token is the whole cause)
+    std::string released_id;
+    std::string released_src;
 
     // P4A-10: a gate.hold carrying "cond" evaluates the condition
     // object (event barriers, per-role counts, time gates); every other
@@ -3282,6 +3330,17 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
                  ? m_evidence.isLatched(ev, max_age_s, now_ms)
                  : isLatched(ev);
         released_by = ev;
+        if (released)
+        {
+            // SG-05: the newest stored occurrence's envelope id/src is
+            // the exact cause - the firing that latched this gate
+            const SvFact* rf = m_evidence.fact(ev);
+            if (rf != nullptr)
+            {
+                released_id  = rf->id;
+                released_src = rf->source_party;
+            }
+        }
         if (!released && max_age_s > 0 && m_evidence.hasFact(ev))
         {
             // a fact exists but is too old - the gate stays blocked and the
@@ -3313,14 +3372,23 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
         m_release_retried = false;
         cmds.push_back(go);
         cmds.push_back(SvCommand::journal("gate " + row->step +
-                                          " released by " + released_by));
+                                          " released by " + released_by +
+                                          svReleaseCauseSuffix(released_id,
+                                                               released_src)));
+        // SG-05: the 1087 "rel" block carries the exact cause
+        m_last_release = { row->step, released_by, released_id, released_src,
+                           now_ms + m_fleet_offset_ms, now_ms, true };
         cmds.push_back(SvCommand::status());
         return;
     }
 
     // BRANCH: replaces the active mission (no preemption stack push)
     cmds.push_back(SvCommand::journal("branch " + row->step + " -> mission " +
-                                      d.mission + " (" + released_by + ")"));
+                                      d.mission + " (" + released_by + ")" +
+                                      svReleaseCauseSuffix(released_id,
+                                                           released_src)));
+    m_last_release = { row->step, released_by, released_id, released_src,
+                       now_ms + m_fleet_offset_ms, now_ms, true };
     activateMissionById(d.mission, "branch", now_ms, cmds);
 }
 
@@ -3652,9 +3720,16 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
                                                    : seg.hash;
     injectSegment(seg);
     m_dyn_segments.push_back(seg);
-    cmds.push_back(SvCommand::journal("GEN " + tmpl.id + " " +
-                                      std::to_string(seg.items.size()) +
-                                      " items " + hash8));
+    // SG-05: the instance key maps every gen:* row back to the static
+    // template (the generator node); the allocation's aid rides along
+    // when the instantiation came through an alloc round
+    std::string gen_line = "GEN " + tmpl.id + " " +
+                           std::to_string(seg.items.size()) + " items " + hash8;
+    if (ctx.contains("alloc") && ctx["alloc"].is_object() &&
+        ctx["alloc"].contains("aid") && ctx["alloc"]["aid"].is_string())
+        gen_line += " aid=" + ctx["alloc"]["aid"].get<std::string>();
+    gen_line += " inst=" + seg.instance_key;
+    cmds.push_back(SvCommand::journal(gen_line));
 
     m_active_trigger_event = seg.trigger_event;
     beginActivation(m_package.missions[seg.instance_key], now_ms, cmds, "gen",
@@ -3811,7 +3886,8 @@ std::vector<SvCommand> CSupervisorCore::onMissionEndedByOperator (
 
 // ---------------------------------------------------------------- stack / ids
 
-std::vector<SvCommand> CSupervisorCore::pushFrame (const SvFrame& frame)
+std::vector<SvCommand> CSupervisorCore::pushFrame (const SvFrame& frame,
+                                                   const std::string& cause)
 {
     std::vector<SvCommand> cmds;
     m_preemption_stack.push_back(frame);
@@ -3822,7 +3898,8 @@ std::vector<SvCommand> CSupervisorCore::pushFrame (const SvFrame& frame)
         return finish(std::move(cmds));
     }
     cmds.push_back(SvCommand::journal("preempted " + frame.mission +
-                                      " resume_seq=" + std::to_string(frame.resume_seq)));
+                                      " resume_seq=" + std::to_string(frame.resume_seq) +
+                                      (cause.empty() ? "" : " by " + cause)));
     return finish(std::move(cmds));
 }
 

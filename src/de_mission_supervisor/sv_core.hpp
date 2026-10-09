@@ -519,11 +519,19 @@ class CSupervisorCore
         /// null otherwise (status 1087 "wait" field)
         Json_de waitStatus (const int64_t now_ms) const;
 
+        /// SG-05: the exact cause of the last gate/branch release this
+        /// lane ran (status 1087 "rel" field; cleared on run start)
+        inline const SvReleaseCause& lastRelease () const
+        { return m_last_release; }
+
         /// run_id:activation_no:row_index (idempotent actions, P2-11)
         std::string makeActionId (const int row_index) const;
 
-        /// push a preemption frame; > SV_STACK_MAX frames is a FAULT
-        std::vector<SvCommand> pushFrame (const SvFrame& frame);
+        /// push a preemption frame; > SV_STACK_MAX frames is a FAULT.
+        /// SG-05: `cause` names what is preempting ("<mission> (<event>
+        /// id=.. src=..)", "guided <k>") and rides the PREEMPT journal.
+        std::vector<SvCommand> pushFrame (const SvFrame& frame,
+                                          const std::string& cause = std::string());
         bool popFrame (SvFrame& out);
 
         /// P2-11: run-state snapshot in the de_run_file format. `paged`
@@ -817,6 +825,8 @@ class CSupervisorCore
         std::string     m_release_step;
         int64_t         m_release_retry_at_ms = -1;
         bool            m_release_retried = false;
+        // SG-05: the last release's exact cause - the 1087 "rel" block
+        SvReleaseCause  m_last_release;
 
         // P2-05: after NAV_GOTO the FC must report current == segment start
         // before this deadline or the activation is a FAULT.

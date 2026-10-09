@@ -473,6 +473,121 @@ bool test_p206_gate_release ()
 }
 
 
+static int startP207RunAndGetNavId (CSupervisorCore& sv);
+static void confirmGoto (CSupervisorCore& sv, const std::vector<SvCommand>& cmds,
+                         const int seq, const int64_t now_ms);
+
+
+// SG-05: every event/fact gate-release line appends id=<env.id>
+// src=<env.src>; the 1087 "rel" block carries the last release
+// {st,by,id,src,t}; mission switches journal their exact cause.
+bool test_sg05_causality_ids ()
+{
+    std::cout << "Testing: SG-05 causality ids (release/switch journal + 1087 rel)..." << std::endl;
+
+    // --- release with a full envelope: journal carries id + src, the
+    //     last-release record feeds the 1087 "rel" block
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);        // park at the gate (hold row)
+
+        SvEventMeta meta;
+        meta.id = "env-drop-9";
+        meta.source_party = "uav_2";
+        std::vector<SvCommand> cmds =
+            sv.onEvent("drop.ready", Json::object(), "uav_2", 400, meta);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "gate g released by drop.ready id=env-drop-9 src=uav_2"));
+
+        const SvReleaseCause& rel = sv.lastRelease();
+        ASSERT_TRUE(rel.valid);
+        ASSERT_EQ(rel.step, "g");
+        ASSERT_EQ(rel.by, "drop.ready");
+        ASSERT_EQ(rel.id, "env-drop-9");
+        ASSERT_EQ(rel.src, "uav_2");
+
+        // the 1087 "rel" block: {st,by,id,src,t}
+        const Json_de rj = svReleaseStatusJson(rel);
+        ASSERT_EQ(rj["st"], "g");
+        ASSERT_EQ(rj["by"], "drop.ready");
+        ASSERT_EQ(rj["id"], "env-drop-9");
+        ASSERT_EQ(rj["src"], "uav_2");
+        ASSERT_TRUE(rj.contains("t"));
+    }
+
+    // --- a legacy/local firing still releases; src falls back to the
+    //     sender arg, id stays empty
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        sv.onFcCurrent(3, 300);
+        std::vector<SvCommand> cmds =
+            sv.onEvent("drop.ready", Json::object(), "gcs", 400);
+        ASSERT_TRUE(hasJournalContaining(cmds, "gate g released by drop.ready"));
+        ASSERT_TRUE(sv.lastRelease().valid);
+        ASSERT_EQ(sv.lastRelease().id, "");
+        ASSERT_EQ(sv.lastRelease().src, "gcs");
+    }
+
+    // --- mission switches carry their cause:
+    //     activate ("trigger <ev> -> mission <m> id= src="),
+    //     preempt  ("preempted <m> resume_seq=N by <winner> (<ev> id= src=)"),
+    //     resume   ("resume <m> at seq N after <completed> ended")
+    {
+        CSupervisorCore sv;
+        const int nav_id = startP207RunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcCurrent(1, 100);
+        std::vector<SvCommand> cmds = sv.onFcCurrent(2, 200);
+        ASSERT_EQ(sv.activeMissionId(), "main");
+
+        // ev.hi preempts main (priority 20 > 10)
+        SvEventMeta meta;
+        meta.id = "env-hi-1";
+        meta.source_party = "uav_2";
+        cmds = sv.onEvent("ev.hi", Json::object(), "uav_2", 300, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "preempted main resume_seq=2 by hi (ev.hi id=env-hi-1 src=uav_2)"));
+        confirmGoto(sv, cmds, 11, 400);
+
+        // hi completes -> main resumes; the resume names the ending cause
+        sv.onFcCurrent(12, 500);
+        cmds = sv.onFcCurrent(13, 600);          // hi end.hold
+        ASSERT_TRUE(hasJournalContaining(cmds, "mission hi completed"));
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "resume main at seq 2 after hi ended"));
+
+        // run main out: park at its gate, release it, reach end.hold ->
+        // mission NONE; the next event trigger is the activate switch
+        confirmGoto(sv, cmds, 2, 700);
+        cmds = sv.onFcCurrent(3, 800);
+        cmds = sv.onFcCurrent(4, 900);
+        cmds = sv.onFcCurrent(5, 1000);          // gate.hold on drop.ready
+        cmds = sv.onEvent("drop.ready", Json::object(), "", 1100);
+        cmds = sv.onFcCurrent(7, 1200);          // release target wp
+        cmds = sv.onFcCurrent(8, 1300);          // main end.hold -> done
+        ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+
+        meta.id = "env-hi-2";
+        meta.source_party = "uav_3";
+        cmds = sv.onEvent("ev.hi", Json::object(), "uav_3", 1400, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds,
+            "trigger ev.hi -> mission hi id=env-hi-2 src=uav_3"));
+        ASSERT_EQ(sv.activeMissionId(), "hi");
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p206_gate_timeout_and_continue ()
 {
     std::cout << "Testing: gate timeout contingency + continue pass-through..." << std::endl;
@@ -5490,6 +5605,7 @@ int main ()
     if (!test_event_latch())               return 1;
     if (!test_p206_decide_hold())               return 1;
     if (!test_p206_gate_release())              return 1;
+    if (!test_sg05_causality_ids())             return 1;
     if (!test_p206_gate_timeout_and_continue()) return 1;
     if (!test_p206_gate_release_retry())        return 1;
     if (!test_p206_gate_paused_never_releases()) return 1;

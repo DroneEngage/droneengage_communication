@@ -398,6 +398,9 @@ void CSvTakeover::onReached (const int seq, const uint64_t now_ms) noexcept
     // a lane counts done only after its SECOND endpoint, order-free
     int& mask = o->ends_seen[lane];
     mask |= (end == 'a' ? 1 : 2);
+    // SG-05: a generated lane step names its allocation (<aid>:<index>)
+    // so the run graph maps gen:* rows back to the alloc that made them
+    journal("GEN_STEP", o->aid + ":" + std::to_string(o->index) + " " + step);
     if (mask != 3 || hasLane(o->own_done, lane)) return;
     pushLane(o->own_done, lane);
     o->emit_dirty = true;

@@ -137,6 +137,7 @@ std::vector<SvCommand> CSensorLane::onRunStart (const std::string& run_id,
     m_emit_counter = 0;
     m_slots.clear();
     m_operation_ended = false;                 // P4A-11: a fresh run is not ended
+    m_last_release = SvReleaseCause();         // SG-05
 
     if (m_package == nullptr) return cmds;
 
@@ -318,17 +319,26 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         }
         const SvMission* mm = s.mission;
         s.released[st.id] = payload;
+        const std::string rel_src = !meta.source_party.empty()
+                                  ? meta.source_party : src;
         if (st.kind == SvSensorStepKind::GATE)
         {
             cmds.push_back(SvCommand::journal("S: " + mm->id +
-                    " gate " + st.id + " released by " + name));
+                    " gate " + st.id + " released by " + name +
+                    svReleaseCauseSuffix(meta.id, rel_src)));
+            m_last_release = { st.id, name, meta.id, rel_src,
+                               now_ms + m_fleet_offset_ms, now_ms, true };
             ++s.cursor;
             advanceSlot(i, now_ms, cmds);
         }
         else
         {
             cmds.push_back(SvCommand::journal("S: " + mm->id +
-                    " branch " + st.id + " -> " + st.then_mission));
+                    " branch " + st.id + " -> " + st.then_mission +
+                    " (" + name + ")" +
+                    svReleaseCauseSuffix(meta.id, rel_src)));
+            m_last_release = { st.id, name, meta.id, rel_src,
+                               now_ms + m_fleet_offset_ms, now_ms, true };
             const std::string target = st.then_mission;
             // end this pass first so a conflicting target sees
             // the claims it needs released
@@ -437,7 +447,8 @@ std::vector<SvCommand> CSensorLane::onActivate (const SvMission& mission,
 
     cmds.push_back(SvCommand::journal("S: " + mission.id + " activated (act " +
             std::to_string(s.activation_no) + ", by " +
-            (trigger_event.empty() ? "manual" : trigger_event) + ")"));
+            (trigger_event.empty() ? "manual" : trigger_event) +
+            svReleaseCauseSuffix(meta.id, meta.source_party) + ")"));
     cmds.push_back(SvCommand::status());
     advanceSlot(si, now_ms, cmds);
     return cmds;
@@ -820,17 +831,31 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                             fm.age_ms = f->age_at_rx_ms;
                         }
                         s.released[st.id] = p;
+                        const std::string fact_id =
+                            (f != nullptr) ? f->id : std::string();
+                        const std::string fact_src =
+                            (f != nullptr) ? f->source_party : std::string();
                         if (st.kind == SvSensorStepKind::GATE)
                         {
                             cmds.push_back(SvCommand::journal("S: " + m->id +
                                     " gate " + st.id + " released by fact " +
-                                    st.event));
+                                    st.event +
+                                    svReleaseCauseSuffix(fact_id, fact_src)));
+                            m_last_release = { st.id, "fact " + st.event,
+                                               fact_id, fact_src,
+                                               now_ms + m_fleet_offset_ms,
+                                               now_ms, true };
                             ++s.cursor;
                             continue;   // re-enter on the next step
                         }
                         cmds.push_back(SvCommand::journal("S: " + m->id +
                                 " branch " + st.id + " -> " + st.then_mission +
-                                " (fact " + st.event + ")"));
+                                " (fact " + st.event + ")" +
+                                svReleaseCauseSuffix(fact_id, fact_src)));
+                        m_last_release = { st.id, "fact " + st.event,
+                                           fact_id, fact_src,
+                                           now_ms + m_fleet_offset_ms,
+                                           now_ms, true };
                         const std::string target = st.then_mission;
                         endPass(slot_index, now_ms, cmds);
                         activateBranchTarget(target, st.event, p, now_ms,
@@ -913,9 +938,13 @@ bool CSensorLane::evalCondGate (const int slot_index,
     if (!r.released) return false;
     // a cond release carries no event payload - payload_from reads {}
     s.released[st.id] = Json_de::object();
+    // SG-05: the token alone is the cause - no envelope id/src
+    const std::string rel_by = r.arrive ? "arrive_at"
+                             : (r.time_gate ? "time_at" : "cond");
     cmds.push_back(SvCommand::journal("S: " + s.mission->id + " gate " + st.id +
-            " released by " + (r.arrive ? "arrive_at"
-                              : (r.time_gate ? "time_at" : "cond"))));
+            " released by " + rel_by));
+    m_last_release = { st.id, rel_by, "", "",
+                       now_ms + m_fleet_offset_ms, now_ms, true };
     return true;
 }
 

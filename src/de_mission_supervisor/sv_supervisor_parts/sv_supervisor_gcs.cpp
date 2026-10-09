@@ -128,6 +128,15 @@ void CSupervisor::sendStatus ()
         // gate/branch ({"step","event","since"}); absent otherwise
         const Json_de wait = m_core.waitStatus(nowMs());
         if (!wait.is_null()) j["wait"] = wait;
+        // SG-05: the last gate/branch release's exact cause
+        // {st,by,id,src,t} - whichever lane released most recently;
+        // absent until the first release (compact: field stays off)
+        {
+            const SvReleaseCause& rc = m_core.lastRelease();
+            const SvReleaseCause& rs = m_sensor_lane.lastRelease();
+            const SvReleaseCause& rel = (rs.mono_ms > rc.mono_ms) ? rs : rc;
+            if (rel.valid) j["rel"] = svReleaseStatusJson(rel);
+        }
         j["t"] = (int64_t) std::time(nullptr);
         // P2-12: request replies (a:"status", GCS greeting) pace against
         // the coalesced change sends too - a send is a send

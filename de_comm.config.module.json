@@ -153,10 +153,15 @@
     // one append-only journal file per run (<run_id>.log, or
     // <pkg-hash-prefix>.pre.log before the first run). Lines are
     // "<unix_ms> <engine> <mission|-> <seq|-> <KIND> <message>"; fsync at
-    // most once a second, newest 20 files kept. Default: ./journal/
+    // most once a second. Default: ./journal/
     // Relative paths in de_plan_file, de_package_file, de_run_file and
     // de_journal_dir resolve against de_comm's working directory.
     "de_journal_dir"           : "./journal/",
+
+    // "de_journal_keep" is optional, default 20. How many journal files
+    // the rotation retains in de_journal_dir - a retained run stays
+    // collectable over {a:"journal", run} (TASK-SG-10).
+    // "de_journal_keep"          : 20,
 
     // Static location configuration. Seeds the unit position at startup;
     // when no module reports a 9102 for 3 s, de_comm publishes it as the

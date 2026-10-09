@@ -102,6 +102,14 @@ void CSupervisor::init ()
     std::cout << _INFO_CONSOLE_TEXT << "Journal dir: " << _LOG_CONSOLE_BOLD_TEXT
               << m_journal_dir << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    // TASK-SG-10: de_journal_keep (optional, default SV_JOURNAL_KEEP_FILES)
+    // - how many journal files the rotation retains in de_journal_dir
+    if (jsonConfig.contains("de_journal_keep") &&
+        jsonConfig["de_journal_keep"].is_number())
+        m_cfg_journal_keep =
+            (std::size_t) std::max<int64_t>(1,
+                jsonConfig["de_journal_keep"].get<int64_t>());
+
     // P4A-04: event bus hooks. The bus knows no de_comm types - every
     // side effect crosses these callbacks (context/journal run under
     // m_lock via the callbacks themselves; deliver() only queues -
@@ -1075,6 +1083,11 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         const int64_t from =
             cmd.contains("from") && cmd["from"].is_number()
                 ? cmd["from"].get<int64_t>() : 0;
+        // TASK-SG-10: optional "run" pages that run's retained file;
+        // absent = the live in-memory buffer (old clients unchanged)
+        const std::string run =
+            (cmd.contains("run") && cmd["run"].is_string())
+                ? cmd["run"].get<std::string>() : std::string();
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             const int64_t gap = now - m_journal_last_send_ms;
@@ -1082,13 +1095,20 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             {
                 m_journal_req.pending = true;
                 m_journal_req.target = sender;
+                m_journal_req.run = run;
                 m_journal_req.from = from;
                 m_journal_req.due_ms = now + (SV_JOURNAL_REQ_MIN_MS - gap);
                 return;
             }
             m_journal_last_send_ms = now;
         }
-        sendJournalPage(sender, from);
+        sendJournalPage(sender, run, from);
+        return;
+    }
+    else if (a == "journals")
+    {
+        // TASK-SG-10: the retained-run listing ({run,size,t0,t1})
+        sendJournalList(sender);
         return;
     }
     else
@@ -2072,6 +2092,7 @@ void CSupervisor::onTick ()
     WmLogFlush wm_flush;            // P4A-08: log lines to write
     int64_t ping_bid = 0;
     std::string journal_target;
+    std::string journal_run;
     int64_t journal_from = 0;
     std::string op_fire_run, op_fire_mission, op_fire_sender; // P4A-09
     Json_de resync_saved;                       // SU-02: restore the lane on abort
@@ -2312,6 +2333,7 @@ void CSupervisor::onTick ()
             m_journal_req.pending = false;
             m_journal_last_send_ms = now;
             journal_target = m_journal_req.target;
+            journal_run = m_journal_req.run;
             journal_from = m_journal_req.from;
         }
 
@@ -2344,7 +2366,7 @@ void CSupervisor::onTick ()
             .API_pingServer(ping_bid);
     }
     if (!journal_target.empty())
-        sendJournalPage(journal_target, journal_from);
+        sendJournalPage(journal_target, journal_run, journal_from);
     if (persist_now) persistRunFileNow();
     wmWriteLog(wm_flush);               // P4A-08: append-log I/O, no lock
     drainBus();                         // P4A-04: due events deliver here

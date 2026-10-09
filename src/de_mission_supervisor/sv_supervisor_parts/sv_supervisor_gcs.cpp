@@ -200,34 +200,81 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
 }
 
 
-void CSupervisor::sendJournalPage (const std::string& target, const int64_t from)
+void CSupervisor::sendJournalPage (const std::string& target,
+                                   const std::string& run, const int64_t from)
 {
     Json_de j;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        const int64_t oldest = m_journal_total - (int64_t) m_journal.size();
-        int64_t first = from;
-        if (first < oldest) first = oldest;   // dropped lines are gone
-        if (first > m_journal_total) first = m_journal_total;
-
-        Json_de lines = Json_de::array();
-        std::size_t bytes = 0;
-        bool more = false;
-        for (int64_t i = first; i < m_journal_total; ++i)
+        // TASK-SG-10: an explicit "run" pages that run's retained
+        // <run>.log file - the file is the run's authoritative journal
+        // (a de_comm restart's buffer forgets the pre-restart lines).
+        // No file but the run is live: the buffer answers. Any other
+        // missing file is a pruned/unknown run -> "not_retained".
+        // No "run" at all keeps today's behaviour verbatim so an old
+        // GCS sees an unchanged reply.
+        SvJournalFilePage page;
+        if (!run.empty())
+            page = svJournalPageFile(m_journal_dir, run, from,
+                                     SV_JOURNAL_PAGE_BYTES);
+        if (page.found)
         {
-            const std::string& line = m_journal[(std::size_t)(i - oldest)];
-            if (bytes + line.size() + 4 > SV_JOURNAL_PAGE_BYTES)
-            {
-                more = true;
-                break;
-            }
-            lines.push_back(line);
-            bytes += line.size() + 4;
+            j["run"] = run;
+            j["from"] = page.from;
+            j["lines"] = page.lines;
+            j["more"] = page.more;
         }
-        j["run"] = m_core.runId();
-        j["from"] = first;
-        j["lines"] = lines;
-        j["more"] = more;
+        else if (!run.empty() && run != m_core.runId())
+        {
+            j["run"] = run;
+            j["err"] = "not_retained";
+        }
+        else
+        {
+            const int64_t oldest = m_journal_total - (int64_t) m_journal.size();
+            int64_t first = from;
+            if (first < oldest) first = oldest;   // dropped lines are gone
+            if (first > m_journal_total) first = m_journal_total;
+
+            Json_de lines = Json_de::array();
+            std::size_t bytes = 0;
+            bool more = false;
+            for (int64_t i = first; i < m_journal_total; ++i)
+            {
+                const std::string& line = m_journal[(std::size_t)(i - oldest)];
+                if (bytes + line.size() + 4 > SV_JOURNAL_PAGE_BYTES)
+                {
+                    more = true;
+                    break;
+                }
+                lines.push_back(line);
+                bytes += line.size() + 4;
+            }
+            j["run"] = m_core.runId();
+            j["from"] = first;
+            j["lines"] = lines;
+            j["more"] = more;
+        }
+    }
+
+    de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
+        target.empty() ? std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS) : target,
+        TYPE_AndruavMessage_DE_Supervisor_Journal, j);
+}
+
+
+void CSupervisor::sendJournalList (const std::string& target)
+{
+    // TASK-SG-10: {a:"journals"} - the retained runs of de_journal_dir,
+    // {run,size,t0,t1} per entry, newest first
+    Json_de j;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        Json_de runs = Json_de::array();
+        for (const SvJournalFile& f : svJournalList(m_journal_dir))
+            runs.push_back({{"run", f.run}, {"size", f.size},
+                            {"t0", f.t0}, {"t1", f.t1}});
+        j["journals"] = runs;
     }
 
     de::andruav_servers::CAndruavCommServerManager::getInstance().API_sendCMD(
@@ -313,17 +360,10 @@ void CSupervisor::journalFileFlush (const int64_t now)
 
 void CSupervisor::journalFileRotate ()
 {
-    // keep the newest SV_JOURNAL_KEEP_FILES *.log files in de_journal_dir
-    std::error_code ec;
-    std::vector<std::filesystem::directory_entry> logs;
-    for (const auto& e : std::filesystem::directory_iterator(m_journal_dir, ec))
-        if (e.path().extension() == ".log") logs.push_back(e);
-    if ((int) logs.size() <= (int) SV_JOURNAL_KEEP_FILES) return;
-    std::sort(logs.begin(), logs.end(),
-        [](const auto& a, const auto& b)
-        { return a.last_write_time() > b.last_write_time(); });
-    for (std::size_t i = SV_JOURNAL_KEEP_FILES; i < logs.size(); ++i)
-        std::filesystem::remove(logs[i].path(), ec);
+    // keep the newest de_journal_keep *.log files in de_journal_dir
+    // (SG-10: the count is configurable now; the prune itself is the
+    // shared sv_journal_store helper)
+    svJournalPrune(m_journal_dir, m_cfg_journal_keep);
 }
 
 

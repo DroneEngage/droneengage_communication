@@ -33,6 +33,7 @@
 
 #include "sv_types.hpp"
 #include "sv_roster_rate.hpp"
+#include "sv_journal_store.hpp"
 #include "sv_package_file.hpp"
 #include "sv_commands.hpp"
 #include "sv_core.hpp"
@@ -494,7 +495,14 @@ class CSupervisor
         /// out - the actual API_pingServer runs after the lock
         bool pingTickLocked (const int64_t now);
         void sendStatus ();
-        void sendJournalPage (const std::string& target, const int64_t from);
+        /// P2-12/SG-10: one journal page - `run` empty or the live run
+        /// serves the in-memory buffer; any other run pages its retained
+        /// <run>.log file (a pruned/unknown id answers "not_retained")
+        void sendJournalPage (const std::string& target, const std::string& run,
+                              const int64_t from);
+        /// TASK-SG-10: {a:"journals"} - the retained-run listing
+        /// ({run,size,t0,t1} per entry) on 1088
+        void sendJournalList (const std::string& target);
         /// {a:"plan", mission}: one mission's FC items (+ manifest kind/step)
         /// for the GCS map, as a 1087 carrying only "plan", to the requester
         void sendPlan (const std::string& target, const std::string& mission);
@@ -851,6 +859,9 @@ class CSupervisor
         // P2-12: journal file sink - one file per run in de_journal_dir,
         // written on every line, fsync'd at most once a second
         std::string m_journal_dir;              // config de_journal_dir
+        // TASK-SG-10: config de_journal_keep - how many journal files the
+        // rotation retains (default SV_JOURNAL_KEEP_FILES)
+        std::size_t m_cfg_journal_keep = SV_JOURNAL_KEEP_FILES;
         std::string m_journal_path;             // currently open file
         int         m_journal_fd = -1;
         bool        m_journal_fsync_pending = false;
@@ -859,6 +870,7 @@ class CSupervisor
         struct {
             bool        pending = false;
             std::string target;
+            std::string run;                // SG-10: "" = the live buffer
             int64_t     from = 0;
             int64_t     due_ms = 0;
         } m_journal_req;

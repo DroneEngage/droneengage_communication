@@ -61,8 +61,9 @@ constexpr int64_t SV_RESYNC_CHECK_MS = 35000;   // adapter check deadline (30) +
 constexpr int64_t SV_RESYNC_FC_MS    = 10000;   // mode/current collection
 constexpr int64_t SV_PERSIST_MIN_MS  = 200;     // max 5 run-file writes/s
 
-// P2-12: journal file rotation, fsync pacing, page throttle, status pacing
-constexpr std::size_t SV_JOURNAL_KEEP_FILES = 20;
+// P2-12: journal file rotation, fsync pacing, page throttle, status
+// pacing - SV_JOURNAL_KEEP_FILES lives in sv_journal_store.hpp now
+// (SG-10: de_journal_keep overrides it)
 constexpr int64_t     SV_JOURNAL_FSYNC_MS = 1000;
 constexpr int64_t     SV_JOURNAL_REQ_MIN_MS = 200;
 constexpr int64_t     SV_STATUS_MIN_MS = 200;      // max 5 status/s

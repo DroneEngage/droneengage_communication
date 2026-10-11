@@ -1,0 +1,90 @@
+#include "./de_static_location_policy.hpp"
+
+#include "../comm_server/andruav_unit.hpp"   // ANDRUAV_UNIT_TYPE
+
+
+/**
+ * @brief the merged static position config: canonical "location", or the
+ * legacy "baselocation" when "location" is absent.
+ */
+de::comm::StaticLocationCfg de::comm::svParseStaticLocation (const Json_de& config)
+{
+    StaticLocationCfg loc;
+
+    const Json_de* src = nullptr;
+    bool legacy = false;
+    if (config.contains("location") && config["location"].is_object())
+    {
+        src = &config["location"];
+    }
+    else if (config.contains("baselocation") && config["baselocation"].is_object())
+    {
+        src = &config["baselocation"];
+        legacy = true;
+    }
+    if (src == nullptr) return loc;
+    if ((!src->contains("lat")) || (!src->contains("lng"))) return loc;
+
+    loc.latitude  = (*src)["lat"].get<int32_t>();
+    loc.longitude = (*src)["lng"].get<int32_t>();
+    if (legacy)
+    {
+        loc.alt_abs = src->contains("alt") ? (*src)["alt"].get<int32_t>() : 0;
+        loc.alt_rel = loc.alt_abs;
+    }
+    else
+    {
+        loc.alt_abs = src->contains("alt_abs") ? (*src)["alt_abs"].get<int32_t>() : 0;
+        loc.alt_rel = src->contains("alt_rel") ? (*src)["alt_rel"].get<int32_t>() : loc.alt_abs;
+    }
+    loc.acc_mm   = src->contains("acc_mm") ? (*src)["acc_mm"].get<uint32_t>() : 0;
+    // heading is in degrees (0 = north); the 9102 "y" field is cdeg.
+    loc.yaw_cdeg = src->contains("heading")
+                        ? static_cast<uint16_t>((*src)["heading"].get<double>() * 100.0)
+                        : 0;
+    // B7: "static": true declares a fixed object (mast, fixed camera).
+    // Default false - a configured location alone does not make a unit static.
+    loc.declared_static = src->contains("static") && (*src)["static"].is_boolean()
+                            ? (*src)["static"].get<bool>()
+                            : false;
+
+    loc.valid = true;
+    return loc;
+}
+
+
+de::comm::StaticLocationDecision de::comm::svStaticLocationDecide (const StaticLocationInputs& in)
+{
+    StaticLocationDecision decision;
+
+    const uint64_t silence_us = in.now_us - in.last_module_fix_us;
+
+    decision.publish_static =
+        in.cfg.valid && (silence_us >= in.timeout_us);
+
+    decision.projector_on =
+        in.projector_configured && in.cfg.valid && !in.fcb_alive;
+
+    decision.source_lost = false;
+    decision.pos_age_s = -1;
+
+    return decision;
+}
+
+
+std::string de::comm::svStaticClass (const int vehicle_type, const bool /*declared_static*/,
+                                     const bool /*fcb_ever_seen*/, const bool fcb_alive,
+                                     const std::string& vt_class)
+{
+    // VT unknown/control-unit is "static" only while no fcb module is
+    // alive - on a real drone de_mavlink may simply not be up yet
+    if (vt_class.empty() &&
+        (vehicle_type == de::ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN ||
+         vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) &&
+        !fcb_alive)
+    {
+        return "static";
+    }
+
+    return vt_class;
+}

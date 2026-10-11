@@ -4,6 +4,7 @@
  */
 
 #include "sv_supervisor_parts/sv_supervisor_internal.hpp"
+#include "../de_broker/de_static_location_policy.hpp"
 
 namespace
 {
@@ -569,16 +570,14 @@ void CSupervisor::onPackageUpload (const Json_de& cmd)
 std::string CSupervisor::vehicleClassNow () const
 {
     const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
-    std::string cls = svVehicleClassName(vt);
+    const std::string cls = svVehicleClassName(vt);
     // SU-02: UNKNOWN (or a de_comm-only "control_unit" before de_mavlink
     // reports the real VT) maps to "static" only while no de_mavlink is
     // registered - on a real drone it may simply not be up yet
-    if (cls.empty() && (vt == 0 /*VEHICLE_TYPE_UNKNOWN*/ ||
-            vt == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) &&
-        !de::comm::CUavosModulesManager::getInstance()
-                .hasAliveModuleOfClass(MODULE_CLASS_FCB))
-        cls = "static";
-    return cls;
+    de::comm::CUavosModulesManager& modules_manager =
+        de::comm::CUavosModulesManager::getInstance();
+    return de::comm::svStaticClass(vt, false, false,
+            modules_manager.hasAliveModuleOfClass(MODULE_CLASS_FCB), cls);
 }
 
 

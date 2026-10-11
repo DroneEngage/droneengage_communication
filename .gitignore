@@ -55,3 +55,4 @@ src/test/test_outbound_queue
 src/test/test_sv_launch_grant
 src/test/test_sv_launch_decide
 src/test/test_sv_journal
+src/test/test_static_location_policy

@@ -89,6 +89,9 @@ DECIDE_SOURCES = $(SRCDIR)/de_mission_supervisor/launch/sv_launch_decide.cpp \
 DECIDE_TEST_SOURCES = test_sv_launch_decide.cpp
 # TASK-SG-10: the retained journal-file store (header-only)
 JRN_TEST_SOURCES = test_sv_journal.cpp
+# TASK-SU-06: the static-location policy (pure - parse + decide + class)
+SLOC_SOURCES = $(SRCDIR)/de_broker/de_static_location_policy.cpp
+SLOC_TEST_SOURCES = test_static_location_policy.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model_core.o sv_evidence_core.o sv_core.o
@@ -167,10 +170,11 @@ OUTQ_TARGET = test_outbound_queue
 GRANT_TARGET = test_sv_launch_grant
 DECIDE_TARGET = test_sv_launch_decide
 JRN_TARGET = test_sv_journal
+SLOC_TARGET = test_static_location_policy
 
-.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue sv-journal run-sv-journal clean help
+.PHONY: all sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue sv-journal run-sv-journal static-location-policy run-static-location-policy clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal static-location-policy
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -241,6 +245,13 @@ $(SV_FENCES_TARGET): test_sv_fences.cpp $(SRCDIR)/de_mission_supervisor/sv_fence
 # TASK-SG-10: header-only retained-journal store (list/page/prune)
 $(JRN_TARGET): test_sv_journal.cpp $(SRCDIR)/de_mission_supervisor/sv_journal_store.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ test_sv_journal.cpp
+
+# TASK-SU-06: the static-location policy - own rule, not the shared
+# multi-object pattern (review A2.4: that rule races under make -j)
+static-location-policy: $(SLOC_TARGET)
+
+$(SLOC_TARGET): $(SLOC_TEST_SOURCES) $(SLOC_SOURCES) $(SRCDIR)/de_broker/de_static_location_policy.hpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -o $@ $(SLOC_TEST_SOURCES) $(SLOC_SOURCES)
 
 $(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
@@ -613,6 +624,9 @@ run-sv-launch-decide: $(DECIDE_TARGET)
 run-sv-journal: $(JRN_TARGET)
 	./$(JRN_TARGET)
 
+run-static-location-policy: $(SLOC_TARGET)
+	./$(SLOC_TARGET)
+
 test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
@@ -642,11 +656,12 @@ test: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane
 	./$(GRANT_TARGET)
 	./$(DECIDE_TARGET)
 	./$(JRN_TARGET)
+	./$(SLOC_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(TKO_OBJECTS) $(TKO_TEST_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(APPR_OBJECTS) $(APPR_TEST_OBJECTS) $(MSGBUF_OBJECTS) $(MSGBUF_TEST_OBJECTS) $(OUTQ_OBJECTS) $(OUTQ_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(JRN_TARGET) $(JRN_TEST_SOURCES:.cpp=.o)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(TKO_OBJECTS) $(TKO_TEST_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(APPR_OBJECTS) $(APPR_TEST_OBJECTS) $(MSGBUF_OBJECTS) $(MSGBUF_TEST_OBJECTS) $(OUTQ_OBJECTS) $(OUTQ_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(JRN_TARGET) $(JRN_TEST_SOURCES:.cpp=.o) $(SLOC_TARGET)
 
 help:
 	@echo "Available targets:"
@@ -674,6 +689,7 @@ help:
 	@echo "  run-alloc      - Build and run the allocation conformance test (P4B-05)"
 	@echo "  run-sep        - Build and run the separation conformance test (P4B-07)"
 	@echo "  run-sv-journal - Build and run the retained-journal store test (TASK-SG-10)"
+	@echo "  run-static-location-policy - Build and run the static-location policy test (TASK-SU-06)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"

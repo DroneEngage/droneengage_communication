@@ -35,6 +35,7 @@
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
 #include "de_capability_registry.hpp"
+#include "de_static_location_policy.hpp"
 
 
 
@@ -52,68 +53,10 @@ static std::mutex g_i_mutex_process2;
 
 
 /**
- * @brief the configured static unit position (merged "location" config).
+ * @brief the configured static unit position: the merged "location"
+ * (legacy alias "baselocation") parsed by the pure
+ * de_static_location_policy unit - see StaticLocationCfg there.
  */
-typedef struct STATIC_LOCATION_TAG
-{
-    bool     valid      = false;
-    int32_t  latitude   = 0;   // [degE7]
-    int32_t  longitude  = 0;   // [degE7]
-    int32_t  alt_abs    = 0;   // [mm] AMSL
-    int32_t  alt_rel    = 0;   // [mm] above home
-    uint32_t acc_mm     = 0;   // [mm] position uncertainty
-    uint16_t yaw_cdeg   = 0;   // [cdeg] heading * 100
-} STATIC_LOCATION;
-
-
-/**
- * @brief reads the configured static unit position into @p loc.
- * "location" {lat,lng (E7); alt_abs,alt_rel (mm); heading (deg);
- * acc_mm (mm)} is canonical; a legacy "baselocation" {lat,lng,alt,
- * heading,acc_mm} is still accepted when "location" is absent, with
- * "alt" feeding both alt fields.
- * @return false when no usable static position is configured.
- */
-static bool readStaticLocationConfig (STATIC_LOCATION& loc)
-{
-    de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
-    const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
-
-    const Json_de* src = nullptr;
-    bool legacy = false;
-    if (jsonConfig.contains("location") && jsonConfig["location"].is_object())
-    {
-        src = &jsonConfig["location"];
-    }
-    else if (jsonConfig.contains("baselocation") && jsonConfig["baselocation"].is_object())
-    {
-        src = &jsonConfig["baselocation"];
-        legacy = true;
-    }
-    if (src == nullptr) return false;
-    if ((!src->contains("lat")) || (!src->contains("lng"))) return false;
-
-    loc.latitude  = (*src)["lat"].get<int32_t>();
-    loc.longitude = (*src)["lng"].get<int32_t>();
-    if (legacy)
-    {
-        loc.alt_abs = src->contains("alt") ? (*src)["alt"].get<int32_t>() : 0;
-        loc.alt_rel = loc.alt_abs;
-    }
-    else
-    {
-        loc.alt_abs = src->contains("alt_abs") ? (*src)["alt_abs"].get<int32_t>() : 0;
-        loc.alt_rel = src->contains("alt_rel") ? (*src)["alt_rel"].get<int32_t>() : loc.alt_abs;
-    }
-    loc.acc_mm   = src->contains("acc_mm") ? (*src)["acc_mm"].get<uint32_t>() : 0;
-    // heading is in degrees (0 = north); the 9102 "y" field is cdeg.
-    loc.yaw_cdeg = src->contains("heading")
-                        ? static_cast<uint16_t>((*src)["heading"].get<double>() * 100.0)
-                        : 0;
-
-    loc.valid = true;
-    return true;
-}
 
 
 void de::comm::CUavosModulesManager::onReceive (const char * message, int len, struct sockaddr_in * sock)
@@ -2542,14 +2485,20 @@ void de::comm::CUavosModulesManager::updateUnitLocationFromModule (const Json_de
  */
 void de::comm::CUavosModulesManager::updateStaticLocation ()
 {
-    STATIC_LOCATION loc;
-    if (!readStaticLocationConfig(loc))
-    {
-        return ;
-    }
+    de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
+    const StaticLocationCfg loc = svParseStaticLocation(cConfigFile.GetConfigJSON());
 
     const uint64_t now = get_time_usec_monotonic();
-    if ((now - m_last_module_location_time.load()) < STATIC_LOCATION_TIMEOUT_US)
+
+    StaticLocationInputs in;
+    in.cfg                  = loc;
+    in.now_us               = now;
+    in.last_module_fix_us   = m_last_module_location_time.load();
+    in.fcb_alive            = hasAliveModuleOfClass(MODULE_CLASS_FCB);
+    in.timeout_us           = STATIC_LOCATION_TIMEOUT_US;
+
+    const StaticLocationDecision decision = svStaticLocationDecide(in);
+    if (!decision.publish_static)
     {
         // a module (e.g. de_mavlink) reported a position recently; it wins.
         return ;
@@ -2611,9 +2560,17 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
     bool want = false;
     if (geo_projector.isConfigured())
     {
-        STATIC_LOCATION loc;
-        if (readStaticLocationConfig(loc)
-            && !hasAliveModuleOfClass(MODULE_CLASS_FCB))
+        de::CConfigFile& cConfigFile = de::CConfigFile::getInstance();
+        const StaticLocationCfg loc = svParseStaticLocation(cConfigFile.GetConfigJSON());
+
+        StaticLocationInputs in;
+        in.cfg                  = loc;
+        in.now_us               = get_time_usec_monotonic();
+        in.fcb_alive            = hasAliveModuleOfClass(MODULE_CLASS_FCB);
+        in.projector_configured = geo_projector.isConfigured();
+        in.timeout_us           = STATIC_LOCATION_TIMEOUT_US;
+
+        if (svStaticLocationDecide(in).projector_on)
         {
             want = true;
             // fixed pose: configured location lat/lng + heading

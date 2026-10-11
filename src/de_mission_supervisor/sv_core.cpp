@@ -12,6 +12,19 @@ static bool svIsHoldKind (const std::string& kind);
 static bool svIsContingencyKind (const std::string& kind);
 static bool svIsNavKind (const std::string& kind);
 
+/// VG-04: the effective approval spec for an action row - the row's own
+/// `approval` when present; for a `payload.*` action the documented
+/// schema default is "operator", so a package that carries none still
+/// fails safe instead of auto-dispatching. Anything else defaults to
+/// null (auto, ungated)
+static Json_de svEffectiveActionApproval (const SvRow& row)
+{
+    if (row.hasExtra("approval")) return row.extra["approval"];
+    if (row.extraString("do").rfind("payload.", 0) == 0)
+        return Json_de("operator");
+    return Json_de(nullptr);
+}
+
 /// P4B-05: the template carries an `allocate` spec (stored verbatim by
 /// the package model; an empty object still counts as allocated)
 static bool svTemplateIsAllocated (const SvTemplate& t)
@@ -879,8 +892,18 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
             // The validator (TS + C++) already requires a hold anchor;
             // a hand-built package fails safe: the request is refused,
             // the action never dispatched
-            const Json_de spec = row->hasExtra("approval")
-                               ? row->extra["approval"] : Json_de(nullptr);
+            const Json_de spec = svEffectiveActionApproval(*row);
+            // VG-04: journal the applied default once, so the journal
+            // explains why a package with no approval still gated
+            if (!row->hasExtra("approval") &&
+                row->extraString("do").rfind("payload.", 0) == 0)
+            {
+                cmds.push_back(SvCommand::journal(
+                    "APPROVAL_DEFAULT operator for " +
+                    row->extraString("do") +
+                    " (row " + std::to_string(index) +
+                    ") - package carried no approval"));
+            }
             const bool gated = !(spec.is_null() ||
                                  (spec.is_string() &&
                                   spec.get<std::string>() == "auto"));

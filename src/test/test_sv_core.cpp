@@ -5182,6 +5182,151 @@ bool test_p4b09_template_approval ()
 }
 
 
+// ------------------------------------------------------------------ VG-04
+
+// VG-04: a bare payload.* action row (no approval field) fails safe -
+// the vehicle applies the documented schema default "operator" and the
+// ordinary gated path runs: an approval request on a hold anchor, an
+// APPROVAL_REFUSED otherwise. Non-payload rows and explicit "auto" are
+// unchanged
+bool test_vg04_approval_default ()
+{
+    std::cout << "Testing: VG-04 bare payload.* approval defaults to operator..." << std::endl;
+
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"dropper","party":"u1","alt_layer":0})");
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+
+    // (a) bare payload.drop anchored on the nav.loiter hold (seq 3) ->
+    // an approval request is raised, nothing dispatches, and the journal
+    // shows the applied default
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["manifest"][3].erase("approval");     // bare payload.drop
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);   // armed + flying
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+
+        cmds = sv.onFcCurrent(3, 2000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        ASSERT_EQ(req->payload.value("action", ""), "payload.drop");
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "awaits approval"));
+    }
+
+    // (b) bare payload.drop anchored on a nav.wp (seq 2, not a hold) ->
+    // APPROVAL_REFUSED, no dispatch, no request
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["manifest"][3].erase("approval");
+        j["manifest"][3]["at_seq"] = 2;         // nav.wp - not a hold
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(2, 2000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_REFUSED"));
+    }
+
+    // (c) bare camera.capture (non-payload) on the same hold ->
+    // dispatched, unchanged
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["manifest"][3].erase("approval");
+        j["manifest"][3]["do"] = "camera.capture";
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(3, 2000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_FALSE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+    }
+
+    // (d) payload.drop with an explicit "auto" -> dispatched, unchanged
+    {
+        CSupervisorCore sv;
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["manifest"][3]["approval"] = "auto";
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        cmds = sv.onFcCurrent(3, 2000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::APPROVAL_REQ), 0);
+        ASSERT_FALSE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+    }
+
+    // (e) a template each_point action with a bare payload.release ->
+    // the instantiated rows are gated: refused on the wp entry anchor,
+    // an approval request on the gen.loiter anchor
+    {
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.setAllowAutoLaunch(true);
+        Json j = Json::parse(TEST_PACKAGE_P4B09);
+        j["templates"]["drop_deliver"]["each_point"]["actions"] =
+            Json::array({Json::object({{"on", "reached"},
+                                       {"do", "payload.release"}})});
+        sv.onPackageLoaded(svPackageFromJson(j));
+        sv.onFcMode("auto", true, true, 100);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("ev.drop", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        cmds = sv.onActivationApproved("drop_deliver",
+                                       req->payload["ctx"],
+                                       "activate", 3000);
+        ASSERT_EQ(sv.activeMissionId(), "drop_deliver|e1");
+        ASSERT_EQ(sv.dynamicSegments().size(), 1u);
+        const int gs = sv.dynamicSegments()[0].seg_start;
+        sv.onNavResult(sv.pendingNavId(), true, "", 3500);
+
+        // the gen.wp entry anchor is not a hold -> refused, no dispatch
+        cmds = sv.onFcReached(gs, 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_REFUSED"));
+
+        // the gen.loiter orbit anchor is a hold -> approval request
+        cmds = sv.onFcReached(gs + 1, 4100);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(findCmd(cmds, SvCmdKind::APPROVAL_REQ) != nullptr);
+        ASSERT_TRUE(hasJournalContaining(cmds, "APPROVAL_DEFAULT"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "awaits approval"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // ------------------------------------------------------------------ P4F-05
 
 // P4F-05 package: the P4B-09 layout plus a "launch" block whose envelope
@@ -5694,6 +5839,8 @@ int main ()
     if (!test_p4b09_launch_gate())                return 1;
     if (!test_p4b09_action_gate())                return 1;
     if (!test_p4b09_template_approval())          return 1;
+
+    if (!test_vg04_approval_default())            return 1;
 
     if (!test_p4f05_launch_refusal_status())      return 1;
 

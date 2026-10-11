@@ -43,6 +43,7 @@
 #include "./de_general_mission_planner/mission_file.hpp"
 #include "./de_general_mission_planner/mission_manager_base.hpp"
 #include "./de_mission_supervisor/sv_supervisor.hpp"
+#include "./de_broker/de_static_location_policy.hpp"
 #include <plog/Log.h> 
 #include "plog/Initializers/RollingFileInitializer.h"
 
@@ -416,9 +417,17 @@ void initModuleManager()
 void initBaseLocation()
 {
     const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
+
+    // TASK-SU-06: the configured "location" seeds the unit position only
+    // for a declared static unit; a flyable unit never boots showing the
+    // configured site as its own position
+    const de::comm::StaticLocationCfg static_location =
+        de::comm::svParseStaticLocation(jsonConfig);
+    if (!(static_location.valid && static_location.declared_static)) return;
+
     de::CAndruavUnitMe& m_andruavMe = de::CAndruavUnitMe::getInstance();
     de::ANDRUAV_UNIT_LOCATION& location_info = m_andruavMe.getUnitLocationInfo();
-    
+
     // Check if location is configured
     if (jsonConfig.contains("location") && jsonConfig["location"].is_object())
     {

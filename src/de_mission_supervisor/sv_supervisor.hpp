@@ -196,6 +196,11 @@ class CSupervisor
         /// widen their stale/lost thresholds before the longer gap
         void onCongestionLevel (const int level);
 
+        /// TASK-SU-06: unit-level journal lines written from outside the
+        /// engine (position source transitions, static-location config
+        /// warnings). Same sink and locking as journalAppend.
+        void journalUnit (const std::string& line);
+
     private:
         /// {e:"fc_mission_changed"} - another GCS (Mission Planner) replaced
         /// the FC mission: FAULT a live v2 run, unload an idle package, drop

@@ -235,6 +235,21 @@ namespace comm
             void updateStaticLocation ();
 
             /**
+             * @brief an fcb module has registered at some point since boot
+             * (latch; rises once, never falls). Used by the static-location
+             * policy and by vehicleClassNow.
+             */
+            inline bool fcbEverSeen () const { return m_fcb_ever_seen.load(std::memory_order_relaxed); }
+
+            /**
+             * @brief age in seconds of the held last-known position while the
+             * unit's position source is stale and no declared static location
+             * covers it; -1 when the position source is OK. Published to the
+             * web client as roster field "pa".
+             */
+            inline int64_t positionAgeSeconds () const { return m_pos_age_s.load(std::memory_order_relaxed); }
+
+            /**
              * @brief TASK-SU-04: keep the static "detect" projector's
              * advert aligned with reality. Active only while
              * geo_projection.enabled (+mount_height_m), a "location" is
@@ -418,6 +433,29 @@ namespace comm
              * updateStaticLocation().
              */
             std::atomic<uint64_t> m_last_module_location_time {0};
+
+            /**
+             * @brief set when the first fcb module registers; never reset.
+             * Drives the static-location policy's source-lost path and the
+             * vehicleClassNow "static" gate.
+             */
+            std::atomic<bool> m_fcb_ever_seen {false};
+
+            /**
+             * @brief seconds since the last module-reported position while
+             * source is lost; -1 when position is fresh or nothing was ever
+             * had. Written by the scheduler, read by rosterSendLocked ("pa").
+             */
+            std::atomic<int64_t> m_pos_age_s {-1};
+
+            /**
+             * @brief scheduler-thread state for the POS_SOURCE_LOST/BACK
+             * transition journal and the one-shot undeclared-location warning.
+             */
+            bool m_pos_source_lost = false;
+            uint64_t m_pos_source_lost_since_us = 0;
+            uint64_t m_process_start_us = 0;
+            bool m_static_undeclared_warned = false;
 
 
             MODULE_CAMERA_LIST m_camera_list;

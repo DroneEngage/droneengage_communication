@@ -81,10 +81,10 @@ static bool test_parse_defaults ()
 static bool test_publish_after_timeout ()
 {
     StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
-        {"location", {{"lat", 1}, {"lng", 2}}}}));
+        {"location", {{"lat", 1}, {"lng", 2}, {"static", true}}}}));
     in.last_module_fix_us = 0;   // never had a module fix
 
-    // today's rule: configured location publishes after 3 s of silence
+    // declared static: publishes after 3 s of silence
     ASSERT_TRUE(svStaticLocationDecide(in).publish_static);
 
     in.last_module_fix_us = T0 - 1000000; // fresh module fix 1 s ago
@@ -95,7 +95,7 @@ static bool test_publish_after_timeout ()
 static bool test_module_fix_wins ()
 {
     StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
-        {"location", {{"lat", 1}, {"lng", 2}}}}));
+        {"location", {{"lat", 1}, {"lng", 2}, {"static", true}}}}));
     in.last_module_fix_us = T0 - 2999999;
     ASSERT_FALSE(svStaticLocationDecide(in).publish_static);
     in.last_module_fix_us = T0 - 3000001;
@@ -106,7 +106,7 @@ static bool test_module_fix_wins ()
 static bool test_projector_gate ()
 {
     StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
-        {"location", {{"lat", 1}, {"lng", 2}}}}));
+        {"location", {{"lat", 1}, {"lng", 2}, {"static", true}}}}));
     in.projector_configured = true;
     in.fcb_alive = false;
     ASSERT_TRUE(svStaticLocationDecide(in).projector_on);
@@ -117,15 +117,87 @@ static bool test_projector_gate ()
     return true;
 }
 
-static bool test_class_today ()
+static bool test_class_declared_and_seen ()
 {
-    // VT unknown + no alive fcb -> "static" (today's rule)
+    // VT unknown + no fcb ever seen -> "static"
     ASSERT_TRUE(svStaticClass(0, false, false, false, "") == "static");
     ASSERT_TRUE(svStaticClass(10001, false, false, false, "") == "static");
-    // fcb alive -> not static
-    ASSERT_TRUE(svStaticClass(0, false, false, true, "").empty());
+    // fcb seen (alive or not) -> not static
+    ASSERT_TRUE(svStaticClass(0, false, true, true, "").empty());
+    ASSERT_TRUE(svStaticClass(0, false, true, false, "").empty());
     // a real VT keeps its class
     ASSERT_TRUE(svStaticClass(2, false, false, false, "copter") == "copter");
+    return true;
+}
+
+// ---------------- target semantics (B7 owner decision: Option A) ----------------
+
+static bool test_flyable_fcb_lost_no_static_fallback ()
+{
+    // location configured but NOT declared, fcb seen, 5 s of silence:
+    // no publish, the last fix is held, age reported
+    StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
+        {"location", {{"lat", -353400000}, {"lng", 1491500000}}}}));
+    in.fcb_ever_seen = true;
+    in.last_module_fix_us = T0 - 5000000; // fix 5 s ago
+
+    const StaticLocationDecision d = svStaticLocationDecide(in);
+    ASSERT_FALSE(d.publish_static);
+    ASSERT_TRUE(d.source_lost);
+    ASSERT_TRUE(d.pos_age_s == 5);
+    return true;
+}
+
+static bool test_boot_undeclared_no_seed ()
+{
+    // no fcb yet, t = 0: an undeclared configured location is ignored
+    StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
+        {"location", {{"lat", -353400000}, {"lng", 1491500000}}}}));
+    in.now_us = 0;
+    in.last_module_fix_us = 0;
+
+    const StaticLocationDecision d = svStaticLocationDecide(in);
+    ASSERT_FALSE(d.publish_static);
+    ASSERT_FALSE(d.source_lost);  // nothing was ever had, nothing lost
+    return true;
+}
+
+static bool test_projector_needs_declaration ()
+{
+    // projector configured, no fcb, location present but not declared
+    StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
+        {"location", {{"lat", 1}, {"lng", 2}}}}));
+    in.projector_configured = true;
+    in.fcb_alive = false;
+
+    ASSERT_FALSE(svStaticLocationDecide(in).projector_on);
+    return true;
+}
+
+static bool test_class_never_flips_after_fcb_seen ()
+{
+    // VT CONTROL_UNIT, fcb seen then dead -> still not "static"
+    ASSERT_FALSE(svStaticClass(10001, false, true, false, "") == "static");
+    ASSERT_TRUE(svStaticClass(10001, false, true, false, "").empty());
+    // never-seen stays "static" (a de_comm-only control unit)
+    ASSERT_TRUE(svStaticClass(10001, false, false, false, "") == "static");
+    return true;
+}
+
+static bool test_declared_static_unchanged ()
+{
+    StaticLocationInputs in = makeInputs(svParseStaticLocation(Json_de{
+        {"location", {{"lat", 1}, {"lng", 2}, {"static", true}}}}));
+    in.last_module_fix_us = T0 - 4000000;
+
+    StaticLocationDecision d = svStaticLocationDecide(in);
+    ASSERT_TRUE(d.publish_static);            // 3 s fallback fires as today
+    ASSERT_FALSE(d.source_lost);              // not "lost" - publishing static
+    in.projector_configured = true;
+    in.fcb_alive = false;
+    ASSERT_TRUE(svStaticLocationDecide(in).projector_on);
+    ASSERT_TRUE(svStaticClass(0, true, false, false, "") == "static");
+    ASSERT_TRUE(svStaticClass(2, true, false, false, "copter") == "static"); // declared wins
     return true;
 }
 
@@ -138,7 +210,12 @@ int main ()
     failed += test_publish_after_timeout()? 0 : 1;
     failed += test_module_fix_wins()      ? 0 : 1;
     failed += test_projector_gate()       ? 0 : 1;
-    failed += test_class_today()          ? 0 : 1;
+    failed += test_class_declared_and_seen() ? 0 : 1;
+    failed += test_flyable_fcb_lost_no_static_fallback() ? 0 : 1;
+    failed += test_boot_undeclared_no_seed()             ? 0 : 1;
+    failed += test_projector_needs_declaration()         ? 0 : 1;
+    failed += test_class_never_flips_after_fcb_seen()    ? 0 : 1;
+    failed += test_declared_static_unchanged()           ? 0 : 1;
 
     if (failed == 0)
     {

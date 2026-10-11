@@ -841,8 +841,9 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         CAndruavUnitMe& andruav_unit_me = CAndruavUnitMe::getInstance();
         ANDRUAV_UNIT_INFO& andruav_unit_info = andruav_unit_me.getUnitInfo();
         andruav_unit_info.use_fcb = true;
-        m_status.is_fcb_module_connected (true); 
-    } 
+        m_status.is_fcb_module_connected (true);
+        m_fcb_ever_seen = true;   // TASK-SU-06 latch: only rises
+    }
     else if ((!m_status.is_p2p_module_connected()) && (module_class.find(MODULE_CLASS_P2P)==0))
     {
         std::cout  << _LOG_CONSOLE_BOLD_TEXT << "Module Found: " << _SUCCESS_CONSOLE_BOLD_TEXT_ << MODULE_CLASS_P2P << _INFO_CONSOLE_TEXT << "  id-" << module_id << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -1033,8 +1034,9 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         CAndruavUnitMe& andruav_unit_me = CAndruavUnitMe::getInstance();
         ANDRUAV_UNIT_INFO& andruav_unit_info = andruav_unit_me.getUnitInfo();
         andruav_unit_info.use_fcb = true;
-        m_status.is_fcb_module_connected (true); 
-    } 
+        m_status.is_fcb_module_connected (true);
+        m_fcb_ever_seen = true;   // TASK-SU-06 latch: only rises
+    }
     else if ((!m_status.is_p2p_module_connected()) && (module_class.find(MODULE_CLASS_P2P)==0))
     {
         std::cout  << _LOG_CONSOLE_BOLD_TEXT << "Module Found: " << _SUCCESS_CONSOLE_BOLD_TEXT_ << MODULE_CLASS_P2P << _INFO_CONSOLE_TEXT << "  id-" << module_id << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -2489,6 +2491,23 @@ void de::comm::CUavosModulesManager::updateStaticLocation ()
     const StaticLocationCfg loc = svParseStaticLocation(cConfigFile.GetConfigJSON());
 
     const uint64_t now = get_time_usec_monotonic();
+    if (m_process_start_us == 0) m_process_start_us = now;
+
+    // TASK-SU-06: a configured-but-undeclared "location" is a config smell
+    // (it used to silently stand in for the unit's position) - warn once,
+    // 30 s after boot, when no fcb module has ever registered either
+    if (loc.valid && !loc.declared_static && !m_fcb_ever_seen.load() &&
+        !m_static_undeclared_warned &&
+        (now - m_process_start_us >= 30000000ULL))
+    {
+        m_static_undeclared_warned = true;
+        std::cout << _LOG_CONSOLE_BOLD_TEXT << "WARNING: 'location' is configured"
+            << " but not declared static - it is NOT used as this unit's position."
+            << " Add \"static\": true to the location block for a static unit."
+            << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        mission_supervisor::CSupervisor::getInstance().journalUnit(
+            "POS_STATIC_UNDECLARED location configured but not declared static - not used");
+    }
 
     StaticLocationInputs in;
     in.cfg                  = loc;
@@ -2498,9 +2517,30 @@ void de::comm::CUavosModulesManager::updateStaticLocation ()
     in.timeout_us           = STATIC_LOCATION_TIMEOUT_US;
 
     const StaticLocationDecision decision = svStaticLocationDecide(in);
+
+    // TASK-SU-06: position-source transitions journal once per episode;
+    // "pa" (position age) rides the roster while the source is lost
+    m_pos_age_s.store(decision.pos_age_s);
+    if (decision.source_lost && !m_pos_source_lost)
+    {
+        m_pos_source_lost = true;
+        m_pos_source_lost_since_us = now;
+        mission_supervisor::CSupervisor::getInstance().journalUnit(
+            "POS_SOURCE_LOST age=" + std::to_string(decision.pos_age_s));
+    }
+    else if (!decision.source_lost && m_pos_source_lost)
+    {
+        m_pos_source_lost = false;
+        const uint64_t lost_us = now - m_pos_source_lost_since_us;
+        mission_supervisor::CSupervisor::getInstance().journalUnit(
+            "POS_SOURCE_BACK after=" + std::to_string(lost_us / 1000000ULL));
+    }
+
     if (!decision.publish_static)
     {
-        // a module (e.g. de_mavlink) reported a position recently; it wins.
+        // a module (e.g. de_mavlink) reported a position recently, or the
+        // configured location is not a declared static unit; in both cases
+        // the last module-reported position stands.
         return ;
     }
 

@@ -516,6 +516,12 @@ void CSupervisor::rosterSendLocked (const int64_t now,
                      loc.altitude_relative == INT32_MIN ? 0.0
                           : std::round(loc.altitude_relative * 0.01) / 10.0};
         if (loc.yaw != 65535) ms["hdg"] = (int) std::lround(loc.yaw * 0.01);
+        // TASK-SU-06: "pa" = position age in seconds while the unit's
+        // position source is stale (holding the last known fix); omitted
+        // while the source is fresh. GCS renders it as a stale marker.
+        const int64_t pos_age_s =
+            de::comm::CUavosModulesManager::getInstance().positionAgeSeconds();
+        if (pos_age_s >= 0) ms["pa"] = pos_age_s;
     }
     // cap: 16-hex of the sha256 over this unit's sorted namespaces
     {

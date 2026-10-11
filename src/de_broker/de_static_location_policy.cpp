@@ -60,28 +60,40 @@ de::comm::StaticLocationDecision de::comm::svStaticLocationDecide (const StaticL
     const uint64_t silence_us = in.now_us - in.last_module_fix_us;
 
     decision.publish_static =
-        in.cfg.valid && (silence_us >= in.timeout_us);
+        in.cfg.valid && in.cfg.declared_static && (silence_us >= in.timeout_us);
 
     decision.projector_on =
-        in.projector_configured && in.cfg.valid && !in.fcb_alive;
+        in.projector_configured && in.cfg.valid && in.cfg.declared_static && !in.fcb_alive;
 
-    decision.source_lost = false;
-    decision.pos_age_s = -1;
+    // a module position fix existed, went stale, and the unit is not
+    // covering with a declared static location: keep the last fix and
+    // report its age - the drone is where it last reported, maybe in an
+    // FC failsafe; it did not teleport to the configured site.
+    decision.source_lost =
+        (in.last_module_fix_us != 0) && (silence_us >= in.timeout_us) &&
+        !decision.publish_static;
+
+    decision.pos_age_s = decision.source_lost
+        ? static_cast<int64_t>(silence_us / 1000000ULL)
+        : -1;
 
     return decision;
 }
 
 
-std::string de::comm::svStaticClass (const int vehicle_type, const bool /*declared_static*/,
-                                     const bool /*fcb_ever_seen*/, const bool fcb_alive,
+std::string de::comm::svStaticClass (const int vehicle_type, const bool declared_static,
+                                     const bool fcb_ever_seen, const bool /*fcb_alive*/,
                                      const std::string& vt_class)
 {
-    // VT unknown/control-unit is "static" only while no fcb module is
-    // alive - on a real drone de_mavlink may simply not be up yet
+    if (declared_static) return "static";
+
+    // VT unknown/control-unit is "static" only while no fcb module has
+    // EVER registered - on a real drone de_mavlink may simply not be up
+    // yet, and a drone whose de_mavlink dies stays a drone
     if (vt_class.empty() &&
         (vehicle_type == de::ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN ||
          vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) &&
-        !fcb_alive)
+        !fcb_ever_seen)
     {
         return "static";
     }

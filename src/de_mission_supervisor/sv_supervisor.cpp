@@ -571,13 +571,21 @@ std::string CSupervisor::vehicleClassNow () const
 {
     const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
     const std::string cls = svVehicleClassName(vt);
-    // SU-02: UNKNOWN (or a de_comm-only "control_unit" before de_mavlink
-    // reports the real VT) maps to "static" only while no de_mavlink is
-    // registered - on a real drone it may simply not be up yet
+    // TASK-SU-06: "static" needs a declared static unit or the absence of
+    // any fcb ever - a drone whose de_mavlink dies stays its real class
     de::comm::CUavosModulesManager& modules_manager =
         de::comm::CUavosModulesManager::getInstance();
-    return de::comm::svStaticClass(vt, false, false,
+    const bool declared_static = de::comm::svParseStaticLocation(
+        de::CConfigFile::getInstance().GetConfigJSON()).declared_static;
+    return de::comm::svStaticClass(vt, declared_static,
+            modules_manager.fcbEverSeen(),
             modules_manager.hasAliveModuleOfClass(MODULE_CLASS_FCB), cls);
+}
+
+
+void CSupervisor::journalUnit (const std::string& line)
+{
+    journalAppend(line);
 }
 
 

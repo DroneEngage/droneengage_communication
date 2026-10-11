@@ -203,9 +203,13 @@ double wmDistM (double lat1, double lng1, double lat2, double lng2);
 /// names its own string "class" (e.g. detect.detected) that differs from
 /// the declared one: a "person" target never fuses a car (owner decision
 /// 2026-10-01). A payload without "class" (sdr.signal) counts as before.
+/// B4-02: `accepted` (non-null) replaces the equality test with a
+/// membership test against the declaration's label list - the target
+/// class itself does not auto-qualify unless listed.
 bool wmDetectionFromEvent (const Json_de& p, const std::string& id,
                            const std::string& src, double t,
-                           const std::string& cls, WmDetection& out);
+                           const std::string& cls, WmDetection& out,
+                           const std::vector<std::string>* accepted = nullptr);
 
 /// cluster + fuse + apply decisions/serves/policies; the table is
 /// sorted by tid.

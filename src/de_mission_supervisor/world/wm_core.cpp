@@ -101,12 +101,24 @@ double de::mission_supervisor::world::wmDistM (const double lat1, const double l
 
 bool de::mission_supervisor::world::wmDetectionFromEvent (
         const Json_de& p, const std::string& id, const std::string& src,
-        const double t, const std::string& cls, WmDetection& out)
+        const double t, const std::string& cls, WmDetection& out,
+        const std::vector<std::string>* accepted)
 {
     if (!p.is_object()) return false;
-    if (p.contains("class") && p["class"].is_string() &&
-        p["class"].get<std::string>() != cls)
-        return false;                       // another detector class
+    if (p.contains("class") && p["class"].is_string())
+    {
+        const std::string payload_cls = p["class"].get<std::string>();
+        // B4-02: an accepted-label list replaces the equality test - the
+        // target class itself does not auto-qualify unless listed
+        if (accepted != nullptr)
+        {
+            if (std::find(accepted->begin(), accepted->end(), payload_cls)
+                == accepted->end())
+                return false;
+        }
+        else if (payload_cls != cls)
+            return false;                   // another detector class
+    }
     const auto& pos = p.contains("pos") ? p["pos"] : Json_de{};
     if (!pos.is_array() || pos.size() < 2 ||
         !pos[0].is_number() || !pos[1].is_number()) return false;

@@ -517,10 +517,14 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // phases, event_ttl}) - the 1090 event envelope activates on it
     // P4B-01: 2.3 adds templates + dynamic-mission metadata (a 2.3
     // package carries fleet metadata only when the op uses 4A features)
+    // B4-02: 2.4 adds fleet.event_target_classes - a 2.4 package always
+    // carries fleet metadata (the schema exists for that key)
     if (schema != "de.package/2" && schema != "de.package/2.1" &&
-        schema != "de.package/2.2" && schema != "de.package/2.3")
+        schema != "de.package/2.2" && schema != "de.package/2.3" &&
+        schema != "de.package/2.4")
         fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
-             "'de.package/2.2' or 'de.package/2.3', got '" + schema + "'");
+             "'de.package/2.2', 'de.package/2.3' or 'de.package/2.4', got '"
+             + schema + "'");
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");
@@ -533,7 +537,8 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // roles/phases/event_ttl verbatim.
     const bool fleet_schema = (schema == "de.package/2.2") ||
         (schema == "de.package/2.3" &&
-         (j.contains("op_hash") || j.contains("fleet")));
+         (j.contains("op_hash") || j.contains("fleet"))) ||
+        (schema == "de.package/2.4");
     if (fleet_schema)
     {
         pkg.has_fleet = true;
@@ -645,19 +650,28 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // instantiator/allocator reads. `templates` is required on a 2.3
     // package (the schema exists for templates); the op metadata fields
     // stay verbatim JSON (ctx.op.{area,params}).
-    if (schema == "de.package/2.3")
+    // B4-02: 2.4 exists for fleet.event_target_classes - it reads the
+    // same op metadata, but `templates` stays optional on it (a
+    // classes-only op emits none), parsed only when the key is present.
+    if (schema == "de.package/2.3" || schema == "de.package/2.4")
     {
-        if (!j.contains("templates") || !j["templates"].is_object() ||
-            j["templates"].empty())
+        if (schema == "de.package/2.3" &&
+            (!j.contains("templates") || !j["templates"].is_object() ||
+             j["templates"].empty()))
             fail("$.templates", "a 2.3 package must carry templates");
-        for (auto it = j["templates"].begin(); it != j["templates"].end(); ++it)
+        if (j.contains("templates"))
         {
-            if (!it.value().is_object())
-                fail("templates." + it.key(), "template must be an object");
-            // a template id must not collide with a library mission
-            if (pkg.missions.count(it.key()) != 0)
-                fail("templates." + it.key(), "id collides with a mission");
-            pkg.templates[it.key()] = parseTemplate(it.value(), it.key());
+            if (!j["templates"].is_object() || j["templates"].empty())
+                fail("$.templates", "templates must be a non-empty object");
+            for (auto it = j["templates"].begin(); it != j["templates"].end(); ++it)
+            {
+                if (!it.value().is_object())
+                    fail("templates." + it.key(), "template must be an object");
+                // a template id must not collide with a library mission
+                if (pkg.missions.count(it.key()) != 0)
+                    fail("templates." + it.key(), "id collides with a mission");
+                pkg.templates[it.key()] = parseTemplate(it.value(), it.key());
+            }
         }
         if (j.contains("area"))        pkg.area = j["area"];
         if (j.contains("alt_layers"))  pkg.alt_layers = j["alt_layers"];

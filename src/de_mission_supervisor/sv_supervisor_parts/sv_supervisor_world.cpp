@@ -76,6 +76,37 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
         cls = decl["target"].get<std::string>();
     }
 
+    // B4-02: the accepted-label list rides fleet.event_target_classes
+    // (op-wide like event_targets). Present and well-formed => a string
+    // payload "class" must be a member; absent/malformed => the
+    // equality-to-target test above stands. Role-scoped pkg.events
+    // carries "classes" too, checked only when the fleet map has none.
+    std::vector<std::string> accepted;
+    const std::vector<std::string>* accepted_ptr = nullptr;
+    if (pkg.fleet.is_object() && pkg.fleet.contains("event_target_classes") &&
+        pkg.fleet["event_target_classes"].is_object())
+    {
+        const auto lc = pkg.fleet["event_target_classes"].find(e.n);
+        if (lc != pkg.fleet["event_target_classes"].end() && lc->is_array())
+        {
+            for (const Json_de& s : *lc)
+                if (s.is_string())
+                    accepted.push_back(s.get<std::string>());
+        }
+    }
+    if (accepted.empty())
+    {
+        const auto decl_it = pkg.events.find(e.n);
+        if (decl_it != pkg.events.end() && decl_it->is_object() &&
+            decl_it->contains("classes") && (*decl_it)["classes"].is_array())
+        {
+            for (const Json_de& s : (*decl_it)["classes"])
+                if (s.is_string())
+                    accepted.push_back(s.get<std::string>());
+        }
+    }
+    if (!accepted.empty()) accepted_ptr = &accepted;
+
     // config keys live with the rest of the fleet tuning
     world::WmConfig cfg;
     if (pkg.fleet.is_object())
@@ -87,7 +118,7 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
 
     world::WmDetection d;
     if (!world::wmDetectionFromEvent(e.p, e.id, e.src, (double) e.t,
-                                   cls, d))
+                                   cls, d, accepted_ptr))
         return;
     d.fact_sequence = e.fq;                 // P4F-03: replay metadata
     d.event_name    = e.n;

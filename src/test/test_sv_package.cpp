@@ -484,6 +484,60 @@ bool test_sensor_package_rejects ()
 }
 
 
+// B4-02: de.package/2.4 - fleet.event_target_classes. No templates (a
+// classes-only op emits none) - the schema exists for the label lists.
+static const char* TEST_PKG_CLASSES = R"json(
+{
+  "schema": "de.package/2.4", "op": "perimeter", "role": "watcher",
+  "op_hash": "oh_abc", "vehicle": {"type": "copter"}, "requires": ["camera"],
+  "fc_items": [{"c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30]}],
+  "missions": {"m": {"trigger": {"type": "op.start"}, "segment": {"start": 1, "end": 1}, "end_state": "hold"}},
+  "manifest": [{"seq": 1, "mission": "m", "step": "t", "kind": "nav.takeoff"}],
+  "events": {"detect.detected": {"target": "person"}},
+  "handlers": {},
+  "fleet": {
+    "event_targets": {"detect.detected": "person"},
+    "event_target_classes": {"detect.detected": ["human", "pedestrian"]}
+  }
+})json";
+
+
+bool test_classes_package ()
+{
+    std::cout << "Testing: de.package/2.4 accepted, 2.5 refused..." << std::endl;
+
+    SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_CLASSES));
+    ASSERT_TRUE(pkg.has_fleet);
+    ASSERT_EQ(pkg.operation_hash, "oh_abc");
+    ASSERT_TRUE(pkg.fleet.contains("event_target_classes"));
+    ASSERT_EQ(pkg.fleet["event_target_classes"]["detect.detected"][0],
+              "human");
+
+    // 2.5 is refused with a clear schema error
+    try
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j["schema"] = "de.package/2.5";
+        svPackageFromJson(j);
+        ASSERT_TRUE(false);            // did not throw
+    }
+    catch (const std::invalid_argument&) {}
+
+    // fleet metadata stays required on 2.4 (event_target_classes rides it)
+    try
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j.erase("op_hash");
+        svPackageFromJson(j);
+        ASSERT_TRUE(false);            // did not throw
+    }
+    catch (const std::invalid_argument&) {}
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_persisted_shape ()
 {
     std::cout << "Testing: persisted {pkg,hash} round-trips the loader..." << std::endl;
@@ -556,6 +610,7 @@ int main ()
     if (!test_server_blocked_types())   return 1;
     if (!test_sensor_package())     return 1;
     if (!test_sensor_package_rejects()) return 1;
+    if (!test_classes_package())    return 1;
     if (!test_persisted_shape())    return 1;
     if (!test_launch_envelope_fixture()) return 1;
 

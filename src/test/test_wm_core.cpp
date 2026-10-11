@@ -443,10 +443,22 @@ int main (int argc, char** argv)
             if (d.contains("p"))
             {
                 WmDetection det;
+                // B4-02: an optional "classes" entry is the declaration's
+                // accepted-label list - a string payload "class" must be
+                // a member; absent keeps the equality-to-target test
+                std::vector<std::string> accepted;
+                const std::vector<std::string>* ap = nullptr;
+                if (d.contains("classes") && d["classes"].is_array())
+                {
+                    for (const auto& s : d["classes"])
+                        if (s.is_string())
+                            accepted.push_back(s.get<std::string>());
+                    ap = &accepted;
+                }
                 if (wmDetectionFromEvent(d["p"], d.value("id", ""),
                                          d.value("src", ""),
                                          d.value("t", 0.0),
-                                         d.value("cls", ""), det))
+                                         d.value("cls", ""), det, ap))
                     dets.push_back(det);
             }
             else

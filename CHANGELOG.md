@@ -7,6 +7,17 @@ Major changes to the DroneEngage communication broker (`de_comm`), newest first.
 - `de_common` is now vendored as a git submodule (de_databus layout).
 - Added the `RemoteExecute_Result` message type (1084) so modules can report command results.
 - Added precision-landing message types and calibration/cancel/reason codes.
+- **Static location is now a declaration, not a fallback (TASK-SU-06 / MP-0177).**
+  `location` requires `"static": true` to take effect; without it the block is
+  ignored (one boot warning + a `POS_STATIC_UNDECLARED` journal line). A
+  flyable unit whose position source dies keeps its last known fix and is
+  marked stale in the roster (`ms.pa` = position age in seconds) instead of
+  jumping to the configured site; `POS_SOURCE_LOST`/`POS_SOURCE_BACK` are
+  journaled on the transitions. The shipped CMAC `location` block is
+  commented out — add `"static": true` to restore it on a static unit.
+  The static geo-projector and the `static` vehicle class also require the
+  declaration (a class only stays `static` while no fcb module has ever
+  registered).
 
 ## [4.5.x] - 2026-09-11
 

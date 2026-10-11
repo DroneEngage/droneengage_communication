@@ -214,6 +214,13 @@
                 "fieldName": "location",
                 "type": "object",
                 "fields": {
+                    "static": {
+                        "order": 0,
+                        "type": "checkbox",
+                        "optional": true,
+                        "defaultvalue": false,
+                        "desc": "REQUIRED to use this block: declare the unit a static object (fixed camera pole, control unit). Unchecked = the block is ignored and a flyable unit's position never falls back to it."
+                    },
                     "lng": {
                         "order": 1,
                         "type": "number",
@@ -256,7 +263,7 @@
                     }
                 },
                 "optional": false,
-                "desc": "static unit position (E7 lat/lng, mm altitudes). Seeds the unit location at startup; when no module reports a 9102 for 3 s, de_comm publishes it as the unit position to modules and the GCS once a second. A module-reported position always wins. Omit the whole object (edit the config file) if no static location is desired. 'baselocation' is still accepted as a legacy alias."
+                "desc": "static unit position (E7 lat/lng, mm altitudes) - for a declared static unit only, never a fallback for a flyable unit. Set 'static': true to activate; it then seeds the unit location at startup and is published to modules and the GCS once a second whenever no module has reported a 9102 for 3 s. A module-reported position always wins while fresh; an undeclared unit holds its last fix (marked stale by age) instead of jumping here. Omit the whole object (edit the config file) if no static location is desired. 'baselocation' is still accepted as a legacy alias."
             }
         }
     },

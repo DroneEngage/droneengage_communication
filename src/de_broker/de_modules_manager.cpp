@@ -1450,24 +1450,21 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
             [[fallthrough]];
 
-        case TYPE_AndruavMessage_AI_Recognition_ACTION:
         case TYPE_AndruavMessage_AI_Recognition_STATUS:
-        case TYPE_AndruavMessage_AI_Recognition_TargetLocation:
+        case TYPE_AndruavMessage_AI_OBSERVATIONS:
         {
             // TASK-SU-04: while the static projector owns "detect" (no fcb
-            // module), de_comm consumes the AI stream itself - class list
-            // (1077), selected classes (1076) and the best-object box
-            // (1078). Routing is unchanged: default still forwards to the
-            // subscribed modules (de_tracker, de_mavlink, ...).
+            // module), de_comm consumes the perception stream itself - the
+            // AI status (1077) and the observation frames (6546). Routing
+            // is unchanged: default still forwards to the subscribed
+            // modules (de_tracker, de_mavlink, ...).
             CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
             if (geo_projector.isActive())
             {
-                if (message_type == TYPE_AndruavMessage_AI_Recognition_TargetLocation)
-                    geo_projector.onAITargetLocation(ms);
-                else if (message_type == TYPE_AndruavMessage_AI_Recognition_STATUS)
-                    geo_projector.onAIStatus(ms);
+                if (message_type == TYPE_AndruavMessage_AI_OBSERVATIONS)
+                    geo_projector.onObservations(ms);
                 else
-                    geo_projector.onAIAction(ms);
+                    geo_projector.onAIStatus(ms);
             }
             [[fallthrough]];
         }
@@ -1861,24 +1858,21 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 mission_supervisor::CSupervisor::getInstance().onGeofenceHit();
             [[fallthrough]];
 
-        case TYPE_AndruavMessage_AI_Recognition_ACTION:
         case TYPE_AndruavMessage_AI_Recognition_STATUS:
-        case TYPE_AndruavMessage_AI_Recognition_TargetLocation:
+        case TYPE_AndruavMessage_AI_OBSERVATIONS:
         {
             // TASK-SU-04: while the static projector owns "detect" (no fcb
-            // module), de_comm consumes the AI stream itself - class list
-            // (1077), selected classes (1076) and the best-object box
-            // (1078). Routing is unchanged: default still forwards to the
-            // subscribed modules (de_tracker, de_mavlink, ...).
+            // module), de_comm consumes the perception stream itself - the
+            // AI status (1077) and the observation frames (6546). Routing
+            // is unchanged: default still forwards to the subscribed
+            // modules (de_tracker, de_mavlink, ...).
             CStaticGeoProjector& geo_projector = CStaticGeoProjector::getInstance();
             if (geo_projector.isActive())
             {
-                if (message_type == TYPE_AndruavMessage_AI_Recognition_TargetLocation)
-                    geo_projector.onAITargetLocation(ms);
-                else if (message_type == TYPE_AndruavMessage_AI_Recognition_STATUS)
-                    geo_projector.onAIStatus(ms);
+                if (message_type == TYPE_AndruavMessage_AI_OBSERVATIONS)
+                    geo_projector.onObservations(ms);
                 else
-                    geo_projector.onAIAction(ms);
+                    geo_projector.onAIStatus(ms);
             }
             [[fallthrough]];
         }

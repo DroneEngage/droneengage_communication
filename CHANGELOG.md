@@ -4,6 +4,7 @@ Major changes to the DroneEngage communication broker (`de_comm`), newest first.
 
 ## [Unreleased]
 
+- Fixed mission progress going blind after a mid-flight `de_mavlink` restart: the nav-adapter `hello` now carries `v2` (whether the module still owns the active package); on `v2:false` while a run is RUNNING/PAUSED the supervisor sends an FC mission `check` that re-arms the adapter's v2 reporting — the run completes instead of stalling. A check mismatch takes the standard "FC mission replaced" fault path. (MP-0212)
 - `de_common` is now vendored as a git submodule (de_databus layout).
 - Added the `RemoteExecute_Result` message type (1084) so modules can report command results.
 - Added precision-landing message types and calibration/cancel/reason codes.

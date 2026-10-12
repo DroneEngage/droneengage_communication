@@ -657,9 +657,10 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
     persistPackage(pkg_text, hash);
     {
         // P2-11: a new package replaces the run context - an armed boot
-        // re-sync is stale now
+        // re-sync is stale now (a pending restart re-check is too)
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         m_resync.active = false;
+        m_nav_recheck.active = false;
     }
 
     // P2-08: sv_force_paged skips the full-layout attempt entirely -
@@ -1031,6 +1032,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             deleteRunFile();          // P2-11: clear kills the run too
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             m_resync.active = false;
+            m_nav_recheck.active = false;
         }
     }
     else if (a == "end_mission")
@@ -1243,6 +1245,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
             approvalResetLocked();      // P4B-09 pending approvals die with it
                 opResetLocked();            // P4A-09: binding/sched too
                 m_resync.active = false;
+                m_nav_recheck.active = false;
                 unloaded = true;
             }
         }
@@ -1293,6 +1296,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                                       ? ms["spd"].get<double>() : 0.0);
         }
         resyncOnHello();   // P2-11: a waiting re-sync sends its check now
+        navRestartRecheck(ms);   // MP-0212: module restart re-check
         return;
     }
 
@@ -1377,6 +1381,34 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 nav_id == m_resync.check_nav_id)
             {
                 resyncOnCheckResult(ok, err);   // re-locks internally
+                return;
+            }
+        }
+
+        // MP-0212: the restart re-check owns its nav id too. A match
+        // re-armed the adapter's v2 reporting; a mismatch means the FC
+        // mission really was replaced and takes the standard path.
+        {
+            bool hit_recheck = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_lock);
+                if (m_nav_recheck.active &&
+                    nav_id == m_nav_recheck.nav_id)
+                {
+                    m_nav_recheck.active = false;
+                    hit_recheck = true;
+                }
+            }
+            if (hit_recheck)
+            {
+                if (ok)
+                    journalAppend("resync: FC mission verified - "
+                                  "v2 progress resumes");
+                else if (err.find("mismatch") != std::string::npos)
+                    onFcMissionChanged({{"src", "restart-check"}});
+                else
+                    journalAppend("resync: restart check failed (" + err +
+                                  ")");
                 return;
             }
         }
@@ -2075,6 +2107,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         approvalResetLocked();      // P4B-09 pending approvals die with it
         opResetLocked();            // P4A-09: binding/sched die with it
         m_resync.active = false;    // P2-11
+        m_nav_recheck.active = false;
     }
     deletePackageFile();
     deleteRunFile();
@@ -2184,6 +2217,15 @@ void CSupervisor::onTick ()
             }
             resync_saved = m_resync.saved;
             m_resync.active = false;
+        }
+
+        // MP-0212: a lost restart re-check result must not wedge the
+        // gate - clear it so a later adapter hello can retry
+        if (m_nav_recheck.active && now > m_nav_recheck.deadline_ms)
+        {
+            m_nav_recheck.active = false;
+            cmds.push_back(SvCommand::journal(
+                "resync: restart check result lost - gate reopened"));
         }
 
         // pre-start FC mission check never answered

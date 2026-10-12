@@ -560,6 +560,9 @@ class CSupervisor
         void resyncOnHello ();
         void resyncOnCheckResult (const bool ok, const std::string& err);
         void resyncMaybeDecide ();
+        /// MP-0212: a de_mavlink hello reporting v2:false while a run is
+        /// live re-checks the FC mission so the adapter re-arms v2
+        void navRestartRecheck (const Json_de& hello);
         int64_t nowMs () const;
         std::string makeRunId ();
 
@@ -677,6 +680,16 @@ class CSupervisor
             int             current_seq = -1;  // package seq
             int64_t         last_probe_ms = 0; // hello probe pacing
         } m_resync;
+
+        // MP-0212: the one-shot FC mission re-check a de_mavlink
+        // restart triggers (hello v2:false while a run is live). Not the
+        // boot re-sync - the run stays live in memory; the check only
+        // re-arms the adapter's v2 reporting or faults on a mismatch.
+        struct {
+            bool            active = false;
+            int             nav_id = 0;
+            int64_t         deadline_ms = 0;
+        } m_nav_recheck;
 
         // pre-start FC mission check: "start" reads the FC mission back and
         // compares it with the package first - another GCS (Mission Planner)

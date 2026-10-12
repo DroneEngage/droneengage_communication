@@ -84,6 +84,27 @@ inline const char* svMissionStateName (const SvMissionState s)
 }
 
 
+/// MP-0212: does a nav-adapter hello that reports `v2:false` need an FC
+///  mission re-check? A restarted de_mavlink loses its v2 arming (seq /
+///  reached / health reporting is gated on it); a successful {a:"check"}
+///  re-arms it. Only an explicit false triggers - a missing field (an
+///  older de_mavlink) or true changes nothing - and only while a live
+///  run depends on the nav lane (package loaded + RUNNING/PAUSED) with
+///  no boot re-sync or earlier re-check still in flight.
+inline bool svHelloNeedsRecheck (const Json_de& hello, const bool has_pkg,
+                                 const SvEngineState st,
+                                 const bool resync_active,
+                                 const bool recheck_active)
+{
+    if (!hello.contains("v2") || !hello["v2"].is_boolean() ||
+        hello["v2"].get<bool>()) return false;
+    if (!has_pkg) return false;
+    if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
+        return false;
+    return !resync_active && !recheck_active;
+}
+
+
 /// P4B-01: the once_per dedup scope on an event trigger ("target" |
 /// "event" | "run" in the package)
 enum class SvOncePer

@@ -199,6 +199,35 @@ void CSupervisor::resyncOnHello ()
 }
 
 
+void CSupervisor::navRestartRecheck (const Json_de& hello)
+{
+    // MP-0212: a restarted de_mavlink reports v2:false on its hello -
+    // seq/reached/health reporting is gated on the adapter's v2 arming,
+    // so a live run goes blind until an {a:"check"} re-arms it. Unlike
+    // the boot re-sync there is no saved run to restore: the run is
+    // live in memory; only the adapter forgot it.
+    Json_de items;
+    int nav_id = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!svHelloNeedsRecheck(hello, m_core.hasPackage(),
+                                 m_core.engineState(),
+                                 m_resync.active, m_nav_recheck.active))
+            return;
+        m_nav_recheck.active = true;
+        nav_id = m_nav_recheck.nav_id = ++m_io_nav_counter;
+        m_nav_recheck.deadline_ms = nowMs() + SV_RESYNC_CHECK_MS;
+        const SvPackage& pkg = m_core.package();
+        items = (m_paged && m_loaded_segment.valid)
+              ? fcItemsJson(pkg, m_loaded_segment.start,
+                            m_loaded_segment.end)
+              : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+    }
+    sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
+    journalAppend("resync: de_mavlink restarted - checking FC mission");
+}
+
+
 void CSupervisor::resyncOnCheckResult (const bool ok, const std::string& err)
 {
     std::vector<SvCommand> cmds;

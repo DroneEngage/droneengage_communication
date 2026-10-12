@@ -281,7 +281,8 @@ bool test_intermodule_only_types ()
                         TYPE_AndruavMessage_MODULE_CAPABILITIES,
                         TYPE_AndruavMessage_CAPABILITY_INVOKE,
                         TYPE_AndruavMessage_CAPABILITY_RESULT,
-                        TYPE_AndruavMessage_MODULE_STATE})
+                        TYPE_AndruavMessage_MODULE_STATE,
+                        6546 /* obs */})
         ASSERT_TRUE(svIsIntermoduleOnlyMessageType(t));
 
     // 1089 stays unblocked: it is the read-only GCS request (E7) and, like
@@ -316,7 +317,8 @@ bool test_server_blocked_types ()
                         TYPE_AndruavMessage_MODULE_CAPABILITIES,
                         TYPE_AndruavMessage_CAPABILITY_INVOKE,
                         TYPE_AndruavMessage_CAPABILITY_RESULT,
-                        TYPE_AndruavMessage_MODULE_STATE})
+                        TYPE_AndruavMessage_MODULE_STATE,
+                        6546 /* obs */})
         ASSERT_TRUE(svIsServerBlockedMessageType(t));
 
     // normal server traffic still passes: legacy GPIO + RemoteExecute and

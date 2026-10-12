@@ -25,6 +25,11 @@
 #include "sv_action_bridge.hpp"
 #include "../de_common/de_databus/messages.hpp"
 
+// obs (6546) is defined in de_common 83adad8+; the vendored copy predates it
+#ifndef TYPE_AndruavMessage_AI_OBSERVATIONS
+#define TYPE_AndruavMessage_AI_OBSERVATIONS                  6546
+#endif
+
 using namespace de::mission_supervisor;
 
 // mirrors js_andruavMessages.js CONST_GPIO_ACTION_PORT_WRITE /
@@ -235,7 +240,8 @@ SvActionDispatch de::mission_supervisor::svBuildActionCommand (const SvRow& row)
 
 bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_type)
 {
-    // nav-adapter pair (Phase 2) + the capability block (Phase 3, E7).
+    // nav-adapter pair (Phase 2) + the capability block (Phase 3, E7)
+    // + obs (6546): a GCS must not inject observations into de_tracker.
     // UNIT_CAPABILITIES (1089) is deliberately NOT here: it is the only
     // Phase-3 message a GCS may send (a read-only request).
     return message_type == TYPE_AndruavMessage_NAV_ADAPTER_ACTION
@@ -243,7 +249,8 @@ bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_t
         || message_type == TYPE_AndruavMessage_MODULE_CAPABILITIES
         || message_type == TYPE_AndruavMessage_CAPABILITY_INVOKE
         || message_type == TYPE_AndruavMessage_CAPABILITY_RESULT
-        || message_type == TYPE_AndruavMessage_MODULE_STATE;
+        || message_type == TYPE_AndruavMessage_MODULE_STATE
+        || message_type == TYPE_AndruavMessage_AI_OBSERVATIONS;
 }
 
 

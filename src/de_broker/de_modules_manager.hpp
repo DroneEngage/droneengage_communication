@@ -105,6 +105,7 @@ typedef struct MODULE_CAMERA_ENTRY_TAG
     uint64_t camera_specification =0; 
     uint64_t module_last_access_time = 0;
     bool updates;
+    int order = 0; // position in the module's own "m" list - the GCS addresses tracks by this position, so it must survive aggregation.
 
 } MODULE_CAMERA_ENTRY;
 

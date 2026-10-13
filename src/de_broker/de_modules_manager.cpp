@@ -2,6 +2,8 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <algorithm>
+#include <vector>
 
 #include <exception>
 #include <typeinfo>
@@ -498,8 +500,10 @@ void de::comm::CUavosModulesManager::updateCameraList(const std::string& module_
         const Json& camera_array = msg_cmd["m"];
 
         // iterate over camera devices in recieved json message.
+        int camera_order = 0;
         for (const auto& jcamera_entry : camera_array)
         {
+            const int entry_order = camera_order++;
             
             // camera device id
             const std::string& camera_entry_id = jcamera_entry["id"].get<std::string>();
@@ -520,6 +524,7 @@ void de::comm::CUavosModulesManager::updateCameraList(const std::string& module_
                 camera_entry->camera_type = jcamera_entry["p"].get<int>();
                 camera_entry->camera_specification = jcamera_entry["s"].get<int>();
                 camera_entry->actual_FPS = jcamera_entry.contains("a")?jcamera_entry["a"].get<int>():0;
+                camera_entry->order = entry_order;
                 
                 camera_entry->module_last_access_time = now_time;
                 camera_entry->updates = true;
@@ -542,6 +547,7 @@ void de::comm::CUavosModulesManager::updateCameraList(const std::string& module_
                 camera_entry->camera_type = jcamera_entry["p"].get<int>();
                 camera_entry->camera_specification = jcamera_entry["s"].get<int>();
                 camera_entry->actual_FPS = jcamera_entry.contains("a")?jcamera_entry["a"].get<int>():0;
+                camera_entry->order = entry_order;
                 
                 camera_entry->module_last_access_time = now_time;
                 camera_entry->updates = true;
@@ -565,11 +571,19 @@ Json de::comm::CUavosModulesManager::getCameraList() const
             continue; // Skip invalid entries
         }
 
-        // Iterate over each camera entry in the module
+        // Emit cameras in the order the module reported them, NOT in map-key
+        // order: the key is the camera's random per-boot GUID, so map order
+        // differs from the module's own CameraList and the GCS (which
+        // addresses tracks by position) ends up pointing at the wrong camera.
+        std::vector<const MODULE_CAMERA_ENTRY*> ordered_entries;
         for (const auto& [entry_id, camera_entry_ptr] : *camera_entry_list_ptr) {
-            if (!camera_entry_ptr) {
-                continue; // Skip invalid entries
-            }
+            if (camera_entry_ptr) ordered_entries.push_back(camera_entry_ptr.get());
+        }
+        std::stable_sort(ordered_entries.begin(), ordered_entries.end(),
+            [](const MODULE_CAMERA_ENTRY* a, const MODULE_CAMERA_ENTRY* b) { return a->order < b->order; });
+
+        // Iterate over each camera entry in the module
+        for (const MODULE_CAMERA_ENTRY* camera_entry_ptr : ordered_entries) {
 
             // Create a JSON object for the camera entry
             Json json_camera_entry = {

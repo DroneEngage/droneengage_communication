@@ -93,6 +93,9 @@ class CCapabilityRegistry
         /// module sent a `ch` (owns an entry or a fetch is pending) - a
         /// Phase-3 module; legacy modules report false (P3-03 requires check)
         bool                     moduleAdvertised (const std::string& module_id) const;
+        /// cam_id -> module ids claiming it (camera-module channel actions
+        /// carry a "cam_id" machine field, CA-0030)
+        std::map<std::string, std::set<std::string>> cameraIdOwners () const;
 
         // --------------------------------------------------------------
         // outbound plumbing - wired by CUavosModulesManager, replaced by tests
@@ -133,6 +136,11 @@ class CCapabilityRegistry
         /// namespaces refused per module because another module owned them.
         /// When an owner dies only these modules are re-fetched.
         std::map<std::string, std::set<std::string>> m_clash_refused;   // by module_id
+        /// cam_id -> module_id -> first "ns.channel" resource claiming it
+        /// (CA-0030). A claim by a second module - or by several resources
+        /// inside one module's advert set - warns the GCS; unlike the
+        /// namespace clash nothing is refused, the entries still land.
+        std::map<std::string, std::map<std::string, std::string>> m_cam_claimants;
 
         Json_de  m_caps_delta  = Json_de::object();  // ns -> entry | null (removed)
         Json_de  m_state_delta = Json_de::object();  // ns -> changed keys

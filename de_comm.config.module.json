@@ -197,6 +197,8 @@
     // live state (ns "gimbal", pitch_deg/yaw_deg) overrides it.
     "geo_projection": {
         "enabled": false
+        // ,"camera_registry": "camera_registry.json"  // per-unit cam_id table; when set it is
+        //                                            // authoritative - unknown cam_id obs are dropped
         // ,"mount_height_m": 10
         // ,"hfov_deg": 62.2
         // ,"vfov_deg": 48.8

@@ -5,8 +5,10 @@
  * Spec scenario: a mast at a known point, 10 m high, mount pitch -30 deg,
  * heading 90 deg, box centre -> pos ~17.3 m east of the mast (+-0.5 m).
  * Plus: gimbal override, horizon guard, conf/rate/moved throttle, invoke
- * idempotency and class name resolution - all through the injected
- * callbacks, no bus.
+ * idempotency, class from obs.cls and per-track throttle - all through the
+ * injected callbacks, no bus. Input is the obs (6546) frame; the projection,
+ * throttle and advert logic is the shared core (de_common
+ * helpers/geo_projector_core.hpp, covered by its own test too).
  */
 #include <cmath>
 #include <iostream>
@@ -53,22 +55,24 @@ struct Harness
     }
 };
 
+/// one observation frame; the pose is fixed so the frame time does not matter
+static Json_de frame (const std::vector<Json_de>& obs)
+{
+    return Json_de{{"cam_id", "DE-CAM1"}, {"tm_capture", 1000000}, {"obs", obs}};
+}
+
+static Json_de ob (const double x, const double y, const double w, const double h,
+                   const double conf, const std::string& cls = "person", const int trk = -1)
+{
+    Json_de o = {{"cls", cls}, {"conf", conf}, {"box", {x, y, w, h}}};
+    if (trk >= 0) o["trk"] = trk;
+    return o;
+}
+
 static Json_de box (const double x, const double y, const double w,
                     const double h, const double conf)
 {
-    return Json_de{{"b", {{"x", x}, {"y", y}, {"w", w}, {"h", h},
-                          {"conf", conf}}}};
-}
-
-/// TASK-B4-01 box: geometry + the detector's own class metadata
-static Json_de classedBox (const double x, const double y, const double w,
-                           const double h, const double conf,
-                           const int class_id, const std::string& class_name)
-{
-    return Json_de{{"b", {{"x", x}, {"y", y}, {"w", w}, {"h", h},
-                          {"conf", conf},
-                          {"class_id", class_id},
-                          {"class_name", class_name}}}};
+    return frame({ob(x, y, w, h, conf)});
 }
 
 static CStaticGeoProjector& freshProjector (Harness& h,
@@ -114,7 +118,7 @@ bool test_mast_scenario ()
     p.onAdvertised(true);
 
     // centred box: corner (0.45,0.45) size (0.1,0.1) -> centre (0.5,0.5)
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
 
     ASSERT_TRUE(h.events.size() == 1);
     const Json_de& ev = h.events[0];
@@ -132,7 +136,8 @@ bool test_mast_scenario ()
     ASSERT_NEAR(lat, LAT, 2e-5);         // ~no north/south drift
     ASSERT_TRUE(ed["unc_m"].get<double>() > 0.0);
     ASSERT_TRUE(ed["src"].get<std::string>() == "ai");
-    ASSERT_TRUE(ed["class"].is_null());
+    ASSERT_TRUE(ed["class"].get<std::string>() == "person");
+    ASSERT_TRUE(ed["cam_id"].get<std::string>() == "DE-CAM1");
     ASSERT_NEAR(ed["conf"].get<double>(), 0.9, 1e-9);
 
     std::cout << "  range=" << ed["range_m"].get<double>()
@@ -153,7 +158,7 @@ bool test_gimbal_overrides_mount ()
 
     // gimbal pitched to -60: 10/tan(60) = 5.77 m ahead (north)
     h.gimbal_state = Json_de{{"pitch_deg", -60.0}};
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
     const Json_de& ed = h.events[0]["ed"];
     ASSERT_NEAR(ed["range_m"].get<double>(), 10.0 / std::tan(geoDeg2Rad(60.0)), 0.3);
@@ -165,7 +170,7 @@ bool test_gimbal_overrides_mount ()
     h.events.clear();
     h.now_us += 1500000;
     h.gimbal_state = Json_de{{"pitch_deg", -60.0}, {"yaw_deg", 90.0}};
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
     ASSERT_TRUE(h.events[0]["ed"]["pos"][1].get<double>() > LNG);  // east
     ASSERT_NEAR(h.events[0]["ed"]["pos"][0].get<double>(), LAT, 2e-5);
@@ -184,7 +189,7 @@ bool test_horizon_guard ()
     p.setPose(LAT, LNG, 0.0);
     p.onAdvertised(true);
 
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.empty());
 
     std::cout << "passed" << std::endl;
@@ -201,31 +206,31 @@ bool test_conf_and_throttle ()
     p.onAdvertised(true);
 
     // conf below min_conf -> nothing
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.3));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.3));
     ASSERT_TRUE(h.events.empty());
 
     // first good box -> event
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
 
     // same spot within rate period -> throttled
     h.now_us += 200000;   // +0.2 s (< 1 s rate_hz)
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
 
     // past the rate period but unmoved < 5 s -> still throttled
     h.now_us += 1500000;  // +1.5 s
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
 
     // past the rate period, a box moved beyond the previous
     // uncertainty re-emits (1.7 s > 1 s period)
-    p.onAITargetLocation(box(0.0, 0.0, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.0, 0.0, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 2);
 
     // steady for > 5 s re-reports
     h.now_us += 6000000;
-    p.onAITargetLocation(box(0.0, 0.0, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.0, 0.0, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 3);
 
     std::cout << "passed" << std::endl;
@@ -241,7 +246,7 @@ bool test_inactive_means_no_events ()
     p.setPose(LAT, LNG, 90.0);
     // no onAdvertised(true): fcb is present / not activated
 
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.empty());
 
     // missing mount_height_m -> not configured -> the manager never activates
@@ -269,7 +274,7 @@ bool test_invoke_enable_disable_idempotent ()
     ASSERT_TRUE(h.states[0]["s"]["enabled"].get<bool>() == false);
 
     // disabled -> no events
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.empty());
 
     // same id replays the cached result, handler does not run again
@@ -282,7 +287,7 @@ bool test_invoke_enable_disable_idempotent ()
     const Json_de enable = p.onLocalInvoke(
         Json_de{{"id", "inv-2"}, {"ns", "detect"}, {"act", "enable"}});
     ASSERT_TRUE(enable["ok"].get<bool>());
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
+    p.onObservations(box(0.45, 0.45, 0.1, 0.1, 0.9));
     ASSERT_TRUE(h.events.size() == 1);
 
     // unknown ns / action -> ok=false
@@ -297,159 +302,80 @@ bool test_invoke_enable_disable_idempotent ()
     return true;
 }
 
-bool test_class_name_and_advert ()
+bool test_advert_shape ()
 {
-    std::cout << "Testing: class name from 1076/1077 + advert shape" << std::endl;
+    std::cout << "Testing: advert shape (ns detect, trk + cam_id in the event)" << std::endl;
 
     Harness h;
     CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
-    p.setPose(LAT, LNG, 90.0);
-    p.onAdvertised(true);
 
-    // advert: ns detect, enable/disable actions, detected event
     const Json_de advert = p.buildAdvert();
     ASSERT_TRUE(advert["ns"].get<std::string>() == "detect");
     ASSERT_TRUE(advert["schema"].get<std::string>() == "de.cap/1");
+    ASSERT_TRUE(advert["module"].get<std::string>() == "droneengage_communication");
     ASSERT_TRUE(advert["actions"].contains("enable"));
     ASSERT_TRUE(advert["actions"].contains("disable"));
     ASSERT_TRUE(advert["events"].contains("detected"));
-
-    // class list then a single selected class -> "class" resolves
-    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "car"}}});
-    p.onAIAction(Json_de{{"a", 1}, {"i", {1}}});
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
-
-    // two selected classes -> class is null again
-    h.events.clear();
-    p.onAIAction(Json_de{{"a", 1}, {"i", {0, 1}}});
-    p.onAITargetLocation(box(0.45, 0.45, 0.1, 0.1, 0.9));
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].is_null());
+    ASSERT_TRUE(advert["events"]["detected"]["payload"].contains("trk"));
+    ASSERT_TRUE(advert["events"]["detected"]["payload"].contains("cam_id"));
 
     std::cout << "passed" << std::endl;
     return true;
 }
 
 /**
- * TASK-B4-01: the box's own class beats the 1076-selected class, a
- * classed box honours min_conf, a legacy class-less box keeps the
- * selected-class behaviour, and the throttle is keyed per detected class.
+ * The class is exactly the observation's: a 1076 selection or a 1077 class
+ * list changes nothing (the class-from-selection fallback is gone).
  */
-bool test_box_class_wins ()
+bool test_class_comes_from_obs ()
 {
-    std::cout << "Testing: B4-01 box class overrides the selected class" << std::endl;
+    std::cout << "Testing: class from obs.cls, 1076/1077 do not influence it" << std::endl;
 
     Harness h;
     CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
     p.setPose(LAT, LNG, 90.0);
     p.onAdvertised(true);
 
-    // class list + a single selected class: "person"
     p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
-    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});
 
-    // (a) the detector says "car" while the selected class is "person"
-    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    p.onObservations(frame({ob(0.45, 0.45, 0.1, 0.1, 0.9, "car")}));
     ASSERT_TRUE(h.events.size() == 1);
     ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
     ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 0.9, 1e-9);
 
-    std::cout << "passed" << std::endl;
-    return true;
-}
-
-bool test_box_confidence_gates ()
-{
-    std::cout << "Testing: B4-01 box confidence gates min_conf" << std::endl;
-
-    Harness h;
-    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
-    p.setPose(LAT, LNG, 90.0);
-    p.onAdvertised(true);
-
-    // (b) a classed box below min_conf is dropped
-    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.3, 2, "car"));
-    ASSERT_TRUE(h.events.empty());
-
-    // the generic producer's "confidence" alias is gated the same way
-    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
-        {"w", 0.1}, {"h", 0.1}, {"confidence", 0.3},
-        {"class_id", 2}, {"class_name", "car"}}}});
-    ASSERT_TRUE(h.events.empty());
-
-    // over min_conf -> event with the detector's confidence + class
-    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
-        {"w", 0.1}, {"h", 0.1}, {"confidence", 0.95},
-        {"class_id", 2}, {"class_name", "car"}}}});
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 0.95, 1e-9);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
-
-    std::cout << "passed" << std::endl;
-    return true;
-}
-
-bool test_legacy_box_fallback ()
-{
-    std::cout << "Testing: B4-01 legacy box keeps selected-class behaviour" << std::endl;
-
-    Harness h;
-    CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
-    p.setPose(LAT, LNG, 90.0);
-    p.onAdvertised(true);
-
-    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
-    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});
-
-    // (c) a geometry-only box still reports the selected class and the
-    // legacy 1.0 confidence
-    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
-                                        {"w", 0.1}, {"h", 0.1}}}});
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "person");
-    ASSERT_NEAR(h.events[0]["ed"]["conf"].get<double>(), 1.0, 1e-9);
-
-    // a class_id without a name resolves through the 1077 class list
+    // a frame in the removed 1078 shape is not an observation frame
     h.events.clear();
-    h.now_us += 6000000;   // clear the same-class throttle
-    p.onAITargetLocation(Json_de{{"b", {{"x", 0.45}, {"y", 0.45},
-        {"w", 0.1}, {"h", 0.1}, {"conf", 0.9}, {"class_id", 2}}}});
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "car");
+    p.onObservations(Json_de{{"b", {{"x", 0.45}, {"y", 0.45}, {"w", 0.1}, {"h", 0.1}, {"conf", 0.9}}}});
+    ASSERT_TRUE(h.events.empty());
 
     std::cout << "passed" << std::endl;
     return true;
 }
 
-bool test_throttle_is_per_detected_class ()
+bool test_two_tracks_in_one_frame ()
 {
-    std::cout << "Testing: B4-01 throttle keyed by detected class" << std::endl;
+    std::cout << "Testing: two persons (trk 1, trk 2) in one frame -> two events, throttled per track" << std::endl;
 
     Harness h;
     CStaticGeoProjector& p = freshProjector(h, mastConfig(-30.0));
     p.setPose(LAT, LNG, 90.0);
     p.onAdvertised(true);
 
-    p.onAIStatus(Json_de{{"a", 4}, {"c", {"person", "bicycle", "car"}}});
-    p.onAIAction(Json_de{{"a", 1}, {"i", {0}}});    // selected: person
-
-    // (d) a "person" box then a "car" box in the same spot and rate
-    // window: the detected class differs, so nothing is throttled away
-    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 0, "person"));
-    ASSERT_TRUE(h.events.size() == 1);
-    ASSERT_TRUE(h.events[0]["ed"]["class"].get<std::string>() == "person");
-
-    h.now_us += 200000;   // +0.2 s, inside the 1 s rate window, unmoved
-    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    p.onObservations(frame({ob(0.45, 0.45, 0.1, 0.1, 0.9, "person", 1),
+                            ob(0.20, 0.45, 0.1, 0.1, 0.9, "person", 2)}));
     ASSERT_TRUE(h.events.size() == 2);
-    ASSERT_TRUE(h.events[1]["ed"]["class"].get<std::string>() == "car");
+    ASSERT_TRUE(h.events[0]["ed"]["trk"].get<int>() == 1);
+    ASSERT_TRUE(h.events[1]["ed"]["trk"].get<int>() == 2);
 
-    // a second unmoved "car" in the same window IS throttled
-    h.now_us += 200000;
-    p.onAITargetLocation(classedBox(0.45, 0.45, 0.1, 0.1, 0.9, 2, "car"));
+    // same tracks, same spots, inside the 5 s steady window: throttled
+    h.now_us += 1500000;
+    p.onObservations(frame({ob(0.45, 0.45, 0.1, 0.1, 0.9, "person", 1),
+                            ob(0.20, 0.45, 0.1, 0.1, 0.9, "person", 2)}));
     ASSERT_TRUE(h.events.size() == 2);
+
+    // a new track of the same class is not suppressed by the others
+    p.onObservations(frame({ob(0.45, 0.45, 0.1, 0.1, 0.9, "person", 3)}));
+    ASSERT_TRUE(h.events.size() == 3);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -464,11 +390,9 @@ int main ()
     if (!test_conf_and_throttle())                failed++;
     if (!test_inactive_means_no_events())         failed++;
     if (!test_invoke_enable_disable_idempotent()) failed++;
-    if (!test_class_name_and_advert())            failed++;
-    if (!test_box_class_wins())                   failed++;
-    if (!test_box_confidence_gates())             failed++;
-    if (!test_legacy_box_fallback())              failed++;
-    if (!test_throttle_is_per_detected_class())   failed++;
+    if (!test_advert_shape())                     failed++;
+    if (!test_class_comes_from_obs())             failed++;
+    if (!test_two_tracks_in_one_frame())          failed++;
 
     if (failed == 0) {
         std::cout << "All static geo-projection tests PASSED!" << std::endl;

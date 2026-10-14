@@ -560,6 +560,52 @@ bool test_camera_cam_id_map ()
 }
 
 
+bool test_camera_overlay_route ()
+{
+    std::cout << "Testing: overlay t routes to the sole cam_id owner, else fan-out..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    // two camera modules owning cam0 / cam1: a module-sourced overlay
+    // targets the owning module only
+    const std::string adv_cam  = cameraAdvert("camera",  "mod1", {"cam0"});
+    const std::string adv_cam2 = cameraAdvert("camera2", "mod2", {"cam1", ""});
+    reg.onModuleCaps("mod1", Json{{"caps", {adv_cam}},
+                     {"ch", de::comm::capAdvertHash({adv_cam})}}, 0);
+    reg.onModuleCaps("mod2", Json{{"caps", {adv_cam2}},
+                     {"ch", de::comm::capAdvertHash({adv_cam2})}}, 0);
+
+    ASSERT_EQ(reg.cameraOverlayRouteModule("cam0", true), "mod1");
+    ASSERT_EQ(reg.cameraOverlayRouteModule("cam1", true), "mod2");
+
+    // fallbacks that keep fan-out: empty t, unknown t (e.g. advert not
+    // arrived yet, or a device-name target), GCS-originated overlays
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("", true).empty());
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("cam9", true).empty());
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("DE-TRK", true).empty());
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("cam0", false).empty());
+
+    // a cam_id claimed by two modules is ambiguous - no arbitrary pick
+    const std::string adv_dup = cameraAdvert("camera3", "mod3", {"cam0"});
+    reg.onModuleCaps("mod3", Json{{"caps", {adv_dup}},
+                     {"ch", de::comm::capAdvertHash({adv_dup})}}, 0);
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("cam0", true).empty());
+    ASSERT_EQ(reg.cameraOverlayRouteModule("cam1", true), "mod2");
+
+    // routing follows the map: once the duplicate claim drops the
+    // remaining owner wins, and a dead owner releases the route
+    const std::string adv_none = cameraAdvert("camera3", "mod3", {""});
+    reg.onModuleCaps("mod3", Json{{"caps", {adv_none}},
+                     {"ch", de::comm::capAdvertHash({adv_none})}}, 1000);
+    ASSERT_EQ(reg.cameraOverlayRouteModule("cam0", true), "mod1");
+    reg.onModuleRemoved("mod1");
+    ASSERT_TRUE(reg.cameraOverlayRouteModule("cam0", true).empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Capability registry tests (P3-02) ===" << std::endl;
@@ -577,6 +623,7 @@ int main ()
     if (!test_perceive_advert())            return 1;
     if (!test_event_pattern_adverts())      return 1;
     if (!test_camera_cam_id_map())          return 1;
+    if (!test_camera_overlay_route())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

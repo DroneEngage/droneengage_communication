@@ -2006,6 +2006,56 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
         }
     }
 
+    // CA-0031: a module-sourced CAMERA_OVERLAY_ACTION whose ms.t is a
+    // cam_id owned by exactly one camera module is forwarded to that
+    // module only. Empty t, an unknown/ambiguous t, and GCS-originated
+    // overlays (no sender module key) keep the legacy subscription
+    // fan-out - de_camera still filters by t (CA-0021), so this is an
+    // optimisation and a single place to see misrouting, never a
+    // correctness dependency.
+    std::string overlay_owner_module;
+    if ((message_type == TYPE_AndruavMessage_CAMERA_OVERLAY_ACTION)
+        && !sender_module_key.empty())
+    {
+        try
+        {
+            Json_de overlay_ms = Json_de::parse(message)[ANDRUAV_PROTOCOL_MESSAGE_CMD];
+            if (overlay_ms.is_string())
+            {
+                overlay_ms = Json_de::parse(overlay_ms.get<std::string>(), nullptr, false);
+            }
+            if (overlay_ms.is_object() && overlay_ms.contains("t")
+                && overlay_ms["t"].is_string())
+            {
+                const std::string overlay_target = overlay_ms["t"].get<std::string>();
+                if (!overlay_target.empty())
+                {
+                    overlay_owner_module =
+                        CCapabilityRegistry::getInstance().cameraOverlayRouteModule(
+                            overlay_target, true);
+                    if (overlay_owner_module.empty())
+                    {
+                        // target is not a uniquely owned cam_id - fan-out
+                        // fallback; rate-limited debug so a misroute stays
+                        // visible without spamming at overlay rates
+                        static std::map<std::string, uint64_t> unrouted_target_count;
+                        const uint64_t seen = ++unrouted_target_count[overlay_target];
+                        if ((seen % 60) == 1)
+                        {
+                            PLOG(plog::debug) << "CAMERA_OVERLAY_ACTION t='"
+                                << overlay_target << "' has no single cam_id owner"
+                                << " (seen " << seen << "x) - fan-out";
+                        }
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+            // malformed message keeps fan-out
+        }
+    }
+
     std::vector<std::string> &v = m_module_messages[message_type];
     for(std::vector<std::string>::iterator it = v.begin(); it != v.end(); ++it) 
     {
@@ -2015,6 +2065,12 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
         #endif
         #endif
         
+        // overlay routed to a single cam_id owner (CA-0031)
+        if (!overlay_owner_module.empty() && (*it != overlay_owner_module))
+        {
+            continue;
+        }
+
         auto uavos_module = m_modules_list.find(*it);
         if (uavos_module == m_modules_list.end()) 
         {

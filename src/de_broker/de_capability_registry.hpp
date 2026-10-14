@@ -96,6 +96,14 @@ class CCapabilityRegistry
         /// cam_id -> module ids claiming it (camera-module channel actions
         /// carry a "cam_id" machine field, CA-0030)
         std::map<std::string, std::set<std::string>> cameraIdOwners () const;
+        /// sole camera module a CAMERA_OVERLAY_ACTION should be forwarded
+        /// to (CA-0031). "" = keep subscription fan-out: the overlay target
+        /// `t` is empty, unknown, claimed by more than one module (a
+        /// duplicate claim is a misconfig already warned at ingest - fan-out
+        /// is safer than picking an arbitrary owner), or the sender is not
+        /// a module (GCS-originated overlays are not cam_id-addressed).
+        std::string cameraOverlayRouteModule (const std::string& overlay_target,
+                                              bool module_sourced) const;
 
         // --------------------------------------------------------------
         // outbound plumbing - wired by CUavosModulesManager, replaced by tests

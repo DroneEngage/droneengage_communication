@@ -526,6 +526,20 @@ de::comm::CCapabilityRegistry::cameraIdOwners () const
 }
 
 
+std::string de::comm::CCapabilityRegistry::cameraOverlayRouteModule (
+    const std::string& overlay_target, bool module_sourced) const
+{
+    if (!module_sourced || overlay_target.empty()) return std::string();
+    const std::lock_guard<std::mutex> lock(m_lock);
+    const auto it = m_cam_claimants.find(overlay_target);
+    if (it == m_cam_claimants.end() || it->second.size() != 1)
+    {
+        return std::string();
+    }
+    return it->second.begin()->first;
+}
+
+
 bool de::comm::CCapabilityRegistry::moduleAdvertised (const std::string& module_id) const
 {
     const std::lock_guard<std::mutex> lock(m_lock);

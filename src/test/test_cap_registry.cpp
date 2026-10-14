@@ -385,6 +385,57 @@ bool test_has_action_deprecated_alias ()
 }
 
 
+bool test_perceive_advert ()
+{
+    std::cout << "Testing: perceive advert (de_perceive/de_ir_camera record) registers + state..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    // same shape de_perceive and de_ir_camera advertise:
+    // the {backend, classes[], cam_id, fps, hfov} record as declared state defaults
+    const std::string adv = Json{{"schema","de.cap/1"},{"ns","perceive"},{"module","de_perceive"},{"ver","1.0"},
+        {"state", {
+            {"cam_id",  {{"type","string"},{"default","DE-TRK"},{"desc","obs cam_id"}}},
+            {"backend", {{"type","string"},{"default","onnx"}}},
+            {"classes", {{"type","array"},{"items",{{"type","string"}}},{"default",{"car","person"}}}},
+            {"fps",     {{"type","number"},{"min",0.0},{"default",15.0}}},
+            {"hfov",    {{"type","number"},{"min",0.0},{"default",62.2}}}
+        }}}.dump();
+    reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+
+    ASSERT_EQ(reg.ownerModule("perceive"), "mod1");
+    const Json a = reg.advertOf("perceive");
+    ASSERT_TRUE(a["state"]["classes"]["default"].is_array());
+    ASSERT_EQ(a["state"]["classes"]["default"].size(), 2u);
+    ASSERT_TRUE(a["state"]["cam_id"]["default"] == "DE-TRK");
+
+    // a second perceiver (thermal cam) may not steal the namespace
+    const std::string adv2 = Json{{"schema","de.cap/1"},{"ns","perceive"},{"module","de_ir_camera"},{"ver","0.9"},
+        {"state", {
+            {"cam_id",  {{"type","string"},{"default","DE-THERMAL"}}},
+            {"classes", {{"type","array"},{"items",{{"type","string"}}},{"default",{"hotspot"}}}}
+        }}}.dump();
+    g_warnings.clear();
+    reg.onModuleCaps("mod2", Json{{"caps", {adv2}}, {"ch", de::comm::capAdvertHash({adv2})}}, 0);
+    ASSERT_EQ(reg.ownerModule("perceive"), "mod1");
+
+    // the published record lands as live state under the owner
+    reg.onModuleState("mod1", Json{{"ns","perceive"},{"s",{
+        {"cam_id","DE-TRK"},{"backend","onnx"},{"classes",{"car","person"}},{"fps",15.0},{"hfov",62.2}}}});
+    const Json s = reg.stateOf("perceive");
+    ASSERT_TRUE(s["cam_id"] == "DE-TRK");
+    ASSERT_EQ(s["classes"].size(), 2u);
+    ASSERT_TRUE(s["classes"][1] == "person");
+
+    // and non-owners cannot write perceive state
+    reg.onModuleState("mod2", Json{{"ns","perceive"},{"s",{{"cam_id","X"}}}});
+    ASSERT_TRUE(reg.stateOf("perceive")["cam_id"] == "DE-TRK");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_event_pattern_adverts ()
 {
     std::cout << "Testing: PF-02 adverts (resources + event_patterns) register..." << std::endl;
@@ -442,6 +493,7 @@ int main ()
     if (!test_refused_advert_not_refetched()) return 1;
     if (!test_has_action_deprecated_alias())  return 1;
     if (!test_owner_death_refetches_only_clashed()) return 1;
+    if (!test_perceive_advert())            return 1;
     if (!test_event_pattern_adverts())      return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;

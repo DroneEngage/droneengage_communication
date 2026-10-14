@@ -39,6 +39,7 @@ void de::comm::CCapabilityRegistry::reset ()
     m_pending.clear();
     m_seen_ch.clear();
     m_clash_refused.clear();
+    m_cam_claimants.clear();
     m_caps_delta  = Json_de::object();
     m_state_delta = Json_de::object();
     m_last_state_send_ms = 0;
@@ -128,6 +129,9 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
     // the module's other adverts still land (README E4)
     std::vector<CapabilityEntry> accepted;
     std::set<std::string> clash_refused;
+    // camera identity claims (CA-0030): cam_id -> "ns.channel" resources
+    // claiming it inside this module's advert set
+    std::map<std::string, std::set<std::string>> module_cam_claims;
     for (const Json_de& s : ms["caps"])
     {
         if (!s.is_string()) continue;
@@ -168,6 +172,22 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
         e.advert        = advert;
         e.t_received_ms = now_ms;
         accepted.push_back(e);
+
+        // a channel action carrying a string "cam_id" claims that
+        // module-layer camera id for this module (CA-0030)
+        if (advert.contains("actions") && advert["actions"].is_object())
+        {
+            for (auto it = advert["actions"].begin(); it != advert["actions"].end(); ++it)
+            {
+                const Json_de& act = it.value();
+                if (!act.is_object()
+                    || !act.contains("cam_id") || !act["cam_id"].is_string())
+                    continue;
+                const std::string cam_id = act["cam_id"].get<std::string>();
+                if (cam_id.empty()) continue;
+                module_cam_claims[cam_id].insert(ns + "." + it.key());
+            }
+        }
     }
 
     // replace this module's entries wholesale: namespaces it no longer
@@ -197,6 +217,41 @@ void de::comm::CCapabilityRegistry::onModuleCaps (const std::string& module_id,
 
         m_entries[e.ns] = e;
         m_caps_delta[e.ns] = capsEntryReport(e);
+    }
+
+    // cam_id claims replace wholesale with the module's entries: drop its
+    // old slice, then warn when an id lands on several resources inside
+    // this module, or is already claimed by another module (CA-0030)
+    for (auto it = m_cam_claimants.begin(); it != m_cam_claimants.end(); )
+    {
+        it->second.erase(module_id);
+        if (it->second.empty()) it = m_cam_claimants.erase(it);
+        else ++it;
+    }
+    for (const auto& claim : module_cam_claims)
+    {
+        const std::string&          cam_id    = claim.first;
+        const std::set<std::string>& resources = claim.second;
+        if (resources.size() > 1 && fn_warnGcs)
+        {
+            std::string list;
+            for (const std::string& res : resources)
+            {
+                if (!list.empty()) list += ", ";
+                list += res;
+            }
+            fn_warnGcs("cam_id '" + cam_id + "' claimed by module "
+                       + module_id + " on multiple resources (" + list + ")");
+        }
+        std::map<std::string, std::string>& claimants = m_cam_claimants[cam_id];
+        if (!claimants.empty() && fn_warnGcs)
+        {
+            const auto& other = *claimants.begin();
+            fn_warnGcs("cam_id '" + cam_id + "' claimed by both modules "
+                       + other.first + " (" + other.second + ") and "
+                       + module_id + " (" + *resources.begin() + ")");
+        }
+        claimants[module_id] = *resources.begin();
     }
 
     m_pending.erase(module_id);
@@ -267,6 +322,12 @@ void de::comm::CCapabilityRegistry::onModuleRemoved (const std::string& module_i
     }
     m_seen_ch.erase(module_id);
     m_clash_refused.erase(module_id);
+    for (auto it = m_cam_claimants.begin(); it != m_cam_claimants.end(); )
+    {
+        it->second.erase(module_id);
+        if (it->second.empty()) it = m_cam_claimants.erase(it);
+        else ++it;
+    }
     if (changed)
     {
         // its namespaces are free now: only modules that were refused one
@@ -449,6 +510,19 @@ std::string de::comm::CCapabilityRegistry::ownerModule (const std::string& ns) c
     auto it = m_entries.find(ns);
     if (it == m_entries.end()) return std::string();
     return it->second.module_id;
+}
+
+
+std::map<std::string, std::set<std::string>>
+de::comm::CCapabilityRegistry::cameraIdOwners () const
+{
+    const std::lock_guard<std::mutex> lock(m_lock);
+    std::map<std::string, std::set<std::string>> out;
+    for (const auto& kv : m_cam_claimants)
+    {
+        for (const auto& claimant : kv.second) out[kv.first].insert(claimant.first);
+    }
+    return out;
 }
 
 

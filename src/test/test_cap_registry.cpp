@@ -72,6 +72,27 @@ static Json idMsg (const std::string& ch)
 }
 
 
+/**
+ * @brief camera-module advert shape (CA-0030): one <channel> action per
+ * camera carrying the configured camera_list "cam_id" machine field; an
+ * empty string entry produces a channel with no cam_id field.
+ */
+static std::string cameraAdvert (const std::string& ns, const std::string& module,
+                                 std::initializer_list<std::string> cam_ids)
+{
+    Json actions = Json::object();
+    int i = 0;
+    for (const std::string& cam_id : cam_ids)
+    {
+        Json channel = {{"params", {{"record", {{"type", "bool"}}}}}};
+        if (!cam_id.empty()) channel["cam_id"] = cam_id;
+        actions["cam_" + std::to_string(i++)] = channel;
+    }
+    return Json{{"schema", "de.cap/1"}, {"ns", ns}, {"module", module},
+                {"ver", "1.0"}, {"actions", actions}}.dump();
+}
+
+
 bool test_fetch_on_registration ()
 {
     std::cout << "Testing: registration ch triggers a fetch..." << std::endl;
@@ -479,6 +500,66 @@ bool test_event_pattern_adverts ()
 }
 
 
+bool test_camera_cam_id_map ()
+{
+    std::cout << "Testing: per-unit cam_id map - distinct ids silent, duplicates warned..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+    wire(reg);
+
+    // two camera modules with distinct cam_ids: map has both, no warning
+    const std::string adv_cam  = cameraAdvert("camera",  "mod1", {"cam0"});
+    const std::string adv_cam2 = cameraAdvert("camera2", "mod2", {"cam1", ""});
+    reg.onModuleCaps("mod1", Json{{"caps", {adv_cam}},
+                     {"ch", de::comm::capAdvertHash({adv_cam})}}, 0);
+    reg.onModuleCaps("mod2", Json{{"caps", {adv_cam2}},
+                     {"ch", de::comm::capAdvertHash({adv_cam2})}}, 0);
+
+    std::map<std::string, std::set<std::string>> owners = reg.cameraIdOwners();
+    ASSERT_EQ(owners.size(), 2u);
+    ASSERT_TRUE(owners["cam0"].count("mod1") == 1u);
+    ASSERT_TRUE(owners["cam1"].count("mod2") == 1u);
+    ASSERT_TRUE(g_warnings.empty());
+
+    // same cam_id in camera and camera2: one warning naming both modules,
+    // the advert still lands (unlike the namespace clash nothing refused)
+    wire(reg);
+    reg.onModuleCaps("mod1", Json{{"caps", {adv_cam}},
+                     {"ch", de::comm::capAdvertHash({adv_cam})}}, 0);
+    const std::string adv_dup = cameraAdvert("camera2", "mod2", {"cam0"});
+    reg.onModuleCaps("mod2", Json{{"caps", {adv_dup}},
+                     {"ch", de::comm::capAdvertHash({adv_dup})}}, 0);
+    ASSERT_EQ(g_warnings.size(), 1u);
+    ASSERT_TRUE(g_warnings[0].find("cam0") != std::string::npos);
+    ASSERT_TRUE(g_warnings[0].find("mod1") != std::string::npos);
+    ASSERT_TRUE(g_warnings[0].find("mod2") != std::string::npos);
+    ASSERT_EQ(reg.ownerModule("camera2"), "mod2");   // the advert still landed
+    owners = reg.cameraIdOwners();
+    ASSERT_EQ(owners["cam0"].size(), 2u);
+
+    // a cam_id claimed twice inside one module's advert set warns too
+    g_warnings.clear();
+    const std::string adv_self = cameraAdvert("camera3", "mod3", {"cam9", "cam9"});
+    reg.onModuleCaps("mod3", Json{{"caps", {adv_self}},
+                     {"ch", de::comm::capAdvertHash({adv_self})}}, 0);
+    ASSERT_EQ(g_warnings.size(), 1u);
+    ASSERT_TRUE(g_warnings[0].find("cam9") != std::string::npos);
+    ASSERT_TRUE(g_warnings[0].find("mod3") != std::string::npos);
+    ASSERT_EQ(reg.cameraIdOwners()["cam9"].size(), 1u);
+
+    // a re-advertised set drops cam_ids the module no longer claims;
+    // a dead module frees its claims
+    const std::string adv_none = cameraAdvert("camera2", "mod2", {""});
+    reg.onModuleCaps("mod2", Json{{"caps", {adv_none}},
+                     {"ch", de::comm::capAdvertHash({adv_none})}}, 1000);
+    ASSERT_EQ(reg.cameraIdOwners()["cam0"].size(), 1u);
+    reg.onModuleRemoved("mod1");
+    ASSERT_TRUE(reg.cameraIdOwners().count("cam0") == 0u);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Capability registry tests (P3-02) ===" << std::endl;
@@ -495,6 +576,7 @@ int main ()
     if (!test_owner_death_refetches_only_clashed()) return 1;
     if (!test_perceive_advert())            return 1;
     if (!test_event_pattern_adverts())      return 1;
+    if (!test_camera_cam_id_map())          return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

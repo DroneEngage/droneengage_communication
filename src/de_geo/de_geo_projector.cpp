@@ -15,6 +15,10 @@ CStaticGeoProjector::CStaticGeoProjector ()
     m_core.fn_now_us       = [this]() { return fn_now_us ? fn_now_us() : get_time_usec_monotonic(); };
     m_core.fn_publish_state = [this](const Json_de& s) { publishState("detect", s); };
     m_core.fn_fire_event   = [this](const Json_de& p) { if (fn_fire_event) fn_fire_event("detect.detected", p); };
+    m_core.fn_log_error    = [](const std::string& line)
+    {
+        std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << line << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    };
 }
 
 void CStaticGeoProjector::init (const Json_de& config)

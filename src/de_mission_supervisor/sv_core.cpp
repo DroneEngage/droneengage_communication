@@ -440,6 +440,28 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
 std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
 {
     std::vector<SvCommand> cmds;
+    if (m_engine == SvEngineState::PAUSED)
+    {
+        // an operator plan-pause may still be upgraded to a vehicle
+        // hold - the bare pause never commanded the FC, so this is the
+        // first mode request, not a takeover. Other pause reasons mean
+        // the pilot/FC/handler owns the vehicle - never answer those
+        // with a mode command
+        if (hold && m_pause_reason == "operator")
+        {
+            SvCommand c;
+            c.kind = SvCmdKind::NAV_MODE;
+            c.nav_id = nextNavId();
+            c.name = "loiter";
+            cmds.push_back(c);
+            m_mode_nav_id = c.nav_id;
+            cmds.push_back(SvCommand::journal("pause hold: NavMode loiter sent"));
+            return finish(std::move(cmds));
+        }
+        cmds.push_back(SvCommand::error("pause rejected: engine is " +
+                                        std::string(svEngineStateName(m_engine))));
+        return finish(std::move(cmds));
+    }
     if (m_engine != SvEngineState::RUNNING)
     {
         cmds.push_back(SvCommand::error("pause rejected: engine is " +

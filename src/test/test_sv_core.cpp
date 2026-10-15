@@ -2796,6 +2796,82 @@ static bool test_p210_pause_hold_mode ()
 }
 
 
+// a bare operator pause can still be upgraded to a vehicle hold while
+// PAUSED (pause{hold:true} -> NavMode loiter, run stays PAUSED on
+// "operator"); pilot/fc/handler pauses never get an FC command, and a
+// repeated bare pause is refused
+static bool test_p210_paused_hold_upgrade ()
+{
+    std::cout << "test: PAUSED + pause{hold:true} -> NavMode loiter ... " << std::flush;
+
+    // operator pause -> hold upgrade
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        std::vector<SvCommand> cmds = sv.onPause(false);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+        // a repeated bare pause is still refused
+        cmds = sv.onPause(false);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+
+        cmds = sv.onPause(true);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "operator");
+        const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(mc != nullptr);
+        ASSERT_EQ(mc->name, "loiter");
+        ASSERT_TRUE(mc->nav_id > 0);
+
+        cmds = sv.onNavResult(mc->nav_id, true, "", 300);
+        ASSERT_TRUE(hasJournalContaining(cmds, "NavMode confirmed"));
+    }
+
+    // pilot-override pause -> refused (the pilot owns the vehicle)
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onFcMode("loiter", true, true, 60);   // uncommanded -> pilot:loiter
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "pilot:loiter");
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        ASSERT_EQ(sv.pauseReason(), "pilot:loiter");
+    }
+
+    // handler pause -> refused (the handler already commanded the FC)
+    {
+        CSupervisorCore sv;
+        SvPackage pkg = loadP210Package(Json_de{{"battery_low", "rtl"}});
+        sv.onPackageLoaded(pkg);
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.setBatteryLowPct(25);
+        sv.onHealth(10, 3, 1000);
+        cmds = sv.onHealth(10, 3, 6100);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "handler:battery_low");
+
+        cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(sv.pauseReason(), "handler:battery_low");
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // battery_low handler: <= sv_battery_low_pct for 5 s fires once per run;
 // "continue" is journal-only; "rtl" sends NavMode rtl + PAUSED
 static bool test_p210_battery_low ()
@@ -5802,6 +5878,7 @@ int main ()
     if (!test_p210_pilot_override())              return 1;
     if (!test_p210_fc_failsafe())                 return 1;
     if (!test_p210_pause_hold_mode())             return 1;
+    if (!test_p210_paused_hold_upgrade())         return 1;
     if (!test_p210_battery_low())                 return 1;
     if (!test_p210_comm_lost())                   return 1;
     if (!test_p210_geofence())                    return 1;

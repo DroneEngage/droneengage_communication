@@ -248,7 +248,10 @@ class CSupervisorCore
 
         /// P2-10: PAUSED with reason "operator"; no FC command unless the
         /// operator asked to hold (NavMode loiter). LOITER/HOLD is never
-        /// an implicit fault response.
+        /// an implicit fault response. While already PAUSED a bare pause
+        /// is still refused, but pause{hold:true} upgrades an
+        /// "operator"-reason pause into a vehicle hold (other reasons
+        /// mean the pilot/FC/handler owns the vehicle - still refused).
         std::vector<SvCommand> onPause (const bool hold = false);
         /// P2-10: PAUSED -> RUNNING. Refused while the vehicle is not
         /// armed+flying or is still in an RTL/LAND-class mode; otherwise

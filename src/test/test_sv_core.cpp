@@ -2782,6 +2782,7 @@ static bool test_p210_pause_hold_mode ()
 
     cmds = sv.onPause(true);
     ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    ASSERT_TRUE(sv.pauseHoldSent());
     const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
     ASSERT_TRUE(mc != nullptr);
     ASSERT_EQ(mc->name, "loiter");
@@ -2790,6 +2791,13 @@ static bool test_p210_pause_hold_mode ()
     // the adapter reports the mode applied -> result journal, no pause
     cmds = sv.onNavResult(mc->nav_id, true, "", 300);
     ASSERT_TRUE(hasJournalContaining(cmds, "NavMode confirmed"));
+    // the hold report is hold-class - the flag stays (the GCS Hold
+    // stays pressed)
+    sv.onFcMode("guided", true, true, 310);
+    ASSERT_TRUE(sv.pauseHoldSent());
+    // a mode leaving the hold class breaks it
+    sv.onFcMode("stabilize", true, true, 320);
+    ASSERT_TRUE(!sv.pauseHoldSent());
 
     std::cout << "passed" << std::endl;
     return true;
@@ -2823,6 +2831,7 @@ static bool test_p210_paused_hold_upgrade ()
         cmds = sv.onPause(true);
         ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
         ASSERT_EQ(sv.pauseReason(), "operator");
+        ASSERT_TRUE(sv.pauseHoldSent());
         const SvCommand* mc = findCmd(cmds, SvCmdKind::NAV_MODE);
         ASSERT_TRUE(mc != nullptr);
         ASSERT_EQ(mc->name, "loiter");
@@ -2830,6 +2839,15 @@ static bool test_p210_paused_hold_upgrade ()
 
         cmds = sv.onNavResult(mc->nav_id, true, "", 300);
         ASSERT_TRUE(hasJournalContaining(cmds, "NavMode confirmed"));
+
+        // the hold-class report keeps the flag; a repeat is then
+        // idempotent - no second NavMode, no error
+        sv.onFcMode("guided", true, true, 310);
+        ASSERT_TRUE(sv.pauseHoldSent());
+        cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "already holding"));
     }
 
     // pilot-override pause -> refused (the pilot owns the vehicle)

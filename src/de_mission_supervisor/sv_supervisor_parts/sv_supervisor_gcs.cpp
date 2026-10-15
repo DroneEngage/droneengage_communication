@@ -120,6 +120,9 @@ void CSupervisor::sendStatus ()
             j["pause"] = pause;
             j["reason"] = pause;
         }
+        // MP-0265: the pause's vehicle hold is believed in force - the
+        // GCS keeps its Hold pressed while set; absent otherwise
+        if (m_core.pauseHoldSent()) j["hold"] = true;
         if (m_resync.active && pause.empty())
             j["reason"] = "resync";      // P2-11: restored run not decided yet
         const std::string& fcm = m_core.fcMode();

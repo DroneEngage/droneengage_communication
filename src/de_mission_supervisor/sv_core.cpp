@@ -162,6 +162,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_pause_reason.clear();
     m_pause_fc_mode.clear();
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -239,6 +240,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_pause_reason.clear();
     m_pause_fc_mode.clear();
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -327,6 +329,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_pause_reason.clear();
     m_pause_fc_mode.clear();
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -436,6 +439,7 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_pause_reason.clear();
     m_pause_fc_mode.clear();
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
 
@@ -457,6 +461,13 @@ std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
         // with a mode command
         if (hold && m_pause_reason == "operator")
         {
+            // the hold we sent is still believed in force - a repeat is
+            // idempotent, no second NavMode
+            if (m_pause_hold_sent)
+            {
+                cmds.push_back(SvCommand::journal("pause hold: already holding"));
+                return finish(std::move(cmds));
+            }
             // review (MP-0265): "operator" is stale the moment the pause
             // lands - while PAUSED onFcMode only records, so a pilot
             // takeover, an FC failsafe or a disarm since the pause all
@@ -496,6 +507,7 @@ std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
             c.name = "loiter";
             cmds.push_back(c);
             m_mode_nav_id = c.nav_id;
+            m_pause_hold_sent = true;
             cmds.push_back(SvCommand::journal("pause hold: NavMode loiter sent"));
             return finish(std::move(cmds));
         }
@@ -522,6 +534,7 @@ std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
         c.name = "loiter";
         cmds.push_back(c);
         m_mode_nav_id = c.nav_id;
+        m_pause_hold_sent = true;
         cmds.push_back(SvCommand::journal("pause hold: NavMode loiter sent"));
     }
     return finish(std::move(cmds));
@@ -539,6 +552,7 @@ void CSupervisorCore::pauseRun (const std::string& reason,
     // after the pause must not be answered with a NavMode
     m_pause_fc_mode = m_fc_mode;
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     // while PAUSED the Supervisor commands nothing - the expected-mode
     // table re-arms on resume
     m_expected_modes.clear();
@@ -584,6 +598,7 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
     m_pause_reason.clear();
     m_pause_fc_mode.clear();
     m_pause_fc_mode_dirty = false;
+    m_pause_hold_sent = false;
     m_pause_seq = -1;
     cmds.push_back(SvCommand::journal("resumed (was " + reason + ")"));
     engineTransition(SvEngineState::RUNNING, cmds);
@@ -1312,7 +1327,15 @@ std::vector<SvCommand> CSupervisorCore::onFcMode (const std::string& mode,
         // upgrade - even when the vehicle comes back to the pause-time
         // mode, someone else commanded the FC in between
         if (m_engine == SvEngineState::PAUSED)
+        {
             m_pause_fc_mode_dirty = true;
+            // a commanded hold only survives reports that are themselves
+            // hold-class (the adapter's loiter maps to them); anything
+            // else means the hold is broken - the GCS Hold unpins
+            if (mode != "guided" && mode != "loiter" &&
+                mode != "hold" && mode != "brake")
+                m_pause_hold_sent = false;
+        }
         // PAUSED/other: just record - a failsafe class is still worth a
         // journal line for post-mortems
         if (svModeIsFailsafe(mode))
@@ -4439,6 +4462,10 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                   : SvMissionState::ACTIVE;
                 pauseRun(d.reason, cmds);   // journals + PAUSED + pause_seq
                 if (guided_resume >= 1) m_pause_seq = guided_resume;
+                // a saved operator hold survives a restart - the FC keeps
+                // its pinned target while we were down (P4B-11)
+                if (d.reason == "operator" && saved.value("hold", false))
+                    m_pause_hold_sent = true;
                 cmds.push_back(SvCommand::journal("run " + m_run_id +
                             " restored as PAUSED (" + d.reason + ")"));
                 break;
@@ -4617,6 +4644,7 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
         j["seen"] = seen;
     }
     if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;
+    if (m_pause_hold_sent)       j["hold"] = true;
     if (m_pause_seq >= 0)        j["pause_seq"] = m_pause_seq;
     if (!m_fc_mode.empty())      j["fcmode"] = m_fc_mode;
     j["emit_counter"] = m_emit_counter;

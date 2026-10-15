@@ -465,6 +465,9 @@ class CSupervisorCore
         /// P2-10: why the engine is PAUSED ("operator"|"pilot:<m>"|
         /// "fc:<m>"|"handler:<h>"), empty otherwise
         inline const std::string& pauseReason() const { return m_pause_reason; }
+        /// a hold NavMode was commanded for this pause and no PAUSED mode
+        /// report has contradicted it (the GCS keeps its Hold pressed)
+        inline bool pauseHoldSent() const { return m_pause_hold_sent; }
         /// DE-Pilot active on the vehicle (6541 mode "dp"): DE-Pilot is the
         /// higher-level owner - resume is refused until it is disabled
         inline void setDePilotActive(const bool active) { m_depilot_active = active; }
@@ -928,6 +931,9 @@ class CSupervisorCore
         std::string     m_pause_reason;
         std::string     m_pause_fc_mode;
         bool            m_pause_fc_mode_dirty = false;
+        /// the pause's hold NavMode is believed in force - cleared when a
+        /// PAUSED mode report leaves the hold modes (someone else owns it)
+        bool            m_pause_hold_sent = false;
         int             m_pause_seq = -1;
         int             m_mode_nav_id = -1;    // in-flight NavMode result id
 

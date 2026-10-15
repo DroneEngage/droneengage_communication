@@ -408,13 +408,14 @@ bool test_has_action_deprecated_alias ()
 
 bool test_perceive_advert ()
 {
-    std::cout << "Testing: perceive advert (de_perceive/de_ir_camera record) registers + state..." << std::endl;
+    std::cout << "Testing: perceive adverts (de_perceive/de_ir_camera records) register per cam_id + state..." << std::endl;
     CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
     wire(reg);
 
-    // same shape de_perceive and de_ir_camera advertise:
-    // the {backend, classes[], cam_id, fps, hfov} record as declared state defaults
-    const std::string adv = Json{{"schema","de.cap/1"},{"ns","perceive"},{"module","de_perceive"},{"ver","1.0"},
+    // same shape de_perceive and de_ir_camera advertise: one namespace per
+    // cam_id (perceive_<cam_id>) carrying the {backend, classes[], cam_id,
+    // fps, hfov} record as declared state defaults
+    const std::string adv = Json{{"schema","de.cap/1"},{"ns","perceive_de_trk"},{"module","de_perceive"},{"ver","1.0"},
         {"state", {
             {"cam_id",  {{"type","string"},{"default","DE-TRK"},{"desc","obs cam_id"}}},
             {"backend", {{"type","string"},{"default","onnx"}}},
@@ -424,33 +425,55 @@ bool test_perceive_advert ()
         }}}.dump();
     reg.onModuleCaps("mod1", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
 
-    ASSERT_EQ(reg.ownerModule("perceive"), "mod1");
-    const Json a = reg.advertOf("perceive");
+    ASSERT_EQ(reg.ownerModule("perceive_de_trk"), "mod1");
+    const Json a = reg.advertOf("perceive_de_trk");
     ASSERT_TRUE(a["state"]["classes"]["default"].is_array());
     ASSERT_EQ(a["state"]["classes"]["default"].size(), 2u);
     ASSERT_TRUE(a["state"]["cam_id"]["default"] == "DE-TRK");
 
-    // a second perceiver (thermal cam) may not steal the namespace
-    const std::string adv2 = Json{{"schema","de.cap/1"},{"ns","perceive"},{"module","de_ir_camera"},{"ver","0.9"},
+    // a second perceiver on another cam_id (thermal) owns its own namespace
+    // alongside — both stay visible to the validator and the AI list
+    const std::string adv2 = Json{{"schema","de.cap/1"},{"ns","perceive_de_thermal"},{"module","de_ir_camera"},{"ver","0.9"},
         {"state", {
             {"cam_id",  {{"type","string"},{"default","DE-THERMAL"}}},
             {"classes", {{"type","array"},{"items",{{"type","string"}}},{"default",{"hotspot"}}}}
         }}}.dump();
     g_warnings.clear();
     reg.onModuleCaps("mod2", Json{{"caps", {adv2}}, {"ch", de::comm::capAdvertHash({adv2})}}, 0);
-    ASSERT_EQ(reg.ownerModule("perceive"), "mod1");
+    ASSERT_TRUE(g_warnings.empty());
+    ASSERT_EQ(reg.ownerModule("perceive_de_trk"), "mod1");
+    ASSERT_EQ(reg.ownerModule("perceive_de_thermal"), "mod2");
+    ASSERT_TRUE(reg.advertOf("perceive_de_thermal")["state"]["classes"]["default"][0] == "hotspot");
 
-    // the published record lands as live state under the owner
-    reg.onModuleState("mod1", Json{{"ns","perceive"},{"s",{
+    // a second perceiver on the SAME cam_id may not steal that namespace
+    const std::string adv3 = Json{{"schema","de.cap/1"},{"ns","perceive_de_trk"},{"module","de_perceive"},{"ver","1.1"},
+        {"state", {
+            {"cam_id",  {{"type","string"},{"default","DE-TRK"}}},
+            {"classes", {{"type","array"},{"items",{{"type","string"}}},{"default",{"boat"}}}}
+        }}}.dump();
+    g_warnings.clear();
+    reg.onModuleCaps("mod3", Json{{"caps", {adv3}}, {"ch", de::comm::capAdvertHash({adv3})}}, 0);
+    ASSERT_FALSE(g_warnings.empty());
+    ASSERT_EQ(reg.ownerModule("perceive_de_trk"), "mod1");
+    ASSERT_EQ(reg.advertOf("perceive_de_trk")["state"]["classes"]["default"].size(), 2u);
+
+    // each published record lands as live state under its own owner
+    reg.onModuleState("mod1", Json{{"ns","perceive_de_trk"},{"s",{
         {"cam_id","DE-TRK"},{"backend","onnx"},{"classes",{"car","person"}},{"fps",15.0},{"hfov",62.2}}}});
-    const Json s = reg.stateOf("perceive");
+    reg.onModuleState("mod2", Json{{"ns","perceive_de_thermal"},{"s",{
+        {"cam_id","DE-THERMAL"},{"backend","thermal"},{"classes",{"hotspot"}},{"fps",9.0},{"hfov",0.0}}}});
+    const Json s = reg.stateOf("perceive_de_trk");
     ASSERT_TRUE(s["cam_id"] == "DE-TRK");
     ASSERT_EQ(s["classes"].size(), 2u);
     ASSERT_TRUE(s["classes"][1] == "person");
+    ASSERT_TRUE(reg.stateOf("perceive_de_thermal")["classes"][0] == "hotspot");
 
-    // and non-owners cannot write perceive state
-    reg.onModuleState("mod2", Json{{"ns","perceive"},{"s",{{"cam_id","X"}}}});
-    ASSERT_TRUE(reg.stateOf("perceive")["cam_id"] == "DE-TRK");
+    // and non-owners cannot write another perceiver's state
+    reg.onModuleState("mod2", Json{{"ns","perceive_de_trk"},{"s",{{"cam_id","X"}}}});
+    reg.onModuleState("mod3", Json{{"ns","perceive_de_trk"},{"s",{{"cam_id","Y"}}}});
+    ASSERT_TRUE(reg.stateOf("perceive_de_trk")["cam_id"] == "DE-TRK");
+    reg.onModuleState("mod1", Json{{"ns","perceive_de_thermal"},{"s",{{"cam_id","Z"}}}});
+    ASSERT_TRUE(reg.stateOf("perceive_de_thermal")["cam_id"] == "DE-THERMAL");
 
     std::cout << "passed" << std::endl;
     return true;

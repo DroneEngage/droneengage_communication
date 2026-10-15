@@ -78,6 +78,13 @@ static WmDetection parseDet (const Json& j)
     d.uncertainty_m = j.value("unc_m", WM_DEFAULT_UNC_M);
     d.confidence    = j.value("conf", WM_DEFAULT_CONF);
     d.source_party  = j.value("src", "");
+    // MP-0216: trk accepts a string or an integer, normalised to string
+    if (j.contains("trk"))
+    {
+        if (j["trk"].is_string()) d.trk = j["trk"].get<std::string>();
+        else if (j["trk"].is_number_integer())
+            d.trk = std::to_string(j["trk"].get<int64_t>());
+    }
     d.origin_ms     = j.value("origin", (int64_t) 0);
     return d;
 }
@@ -160,9 +167,10 @@ static std::vector<T> shuffled (const std::vector<T>& in, unsigned seed)
 static WmDetection mkDet (const std::string& id, const double t,
                           const double lat, const double lng,
                           const double unc = 10, const std::string& cls = "fire",
-                          const std::string& src = "u1")
+                          const std::string& src = "u1",
+                          const std::string& trk = "")
 {
-    return WmDetection{id, cls, t, lat, lng, unc, 0.5, src};
+    return WmDetection{id, cls, t, lat, lng, unc, 0.5, src, trk};
 }
 
 // the all-pairs reference the grid must reproduce exactly
@@ -178,6 +186,15 @@ static std::vector<std::vector<std::string>> bruteClusters (
         for (size_t j = i + 1; j < n; ++j)
         {
             if (dets[i].target_class != dets[j].target_class) continue;
+            // MP-0216: same (src, trk) unions regardless of distance;
+            // a distance edge between two different keys is refused
+            if (!dets[i].trk.empty() && !dets[j].trk.empty())
+            {
+                if (dets[i].trk == dets[j].trk &&
+                    dets[i].source_party == dets[j].source_party)
+                    par[find(i)] = find(j);
+                continue;
+            }
             const double reach = std::max(cfg.merge_min_m,
                                           dets[i].uncertainty_m +
                                           dets[j].uncertainty_m);
@@ -270,9 +287,14 @@ static int runReviewCases (const WmConfig& cfg)
             {
                 const double r = rnd();
                 const double unc = r < 0.05 ? 400 : (r < 0.3 ? 50 : 3 + rnd() * 20);
+                // MP-0216: some detections carry a track id - same-key
+                // unions jump the distance test, different keys refuse it
+                const std::string trk =
+                    rnd() < 0.4 ? "t" + std::to_string(i % 9) : "";
                 dets.push_back(mkDet("d" + std::to_string(i), 1 + i,
                                      lat0 + rnd() * 0.02, 35 + rnd() * 0.02,
-                                     unc, rnd() < 0.5 ? "fire" : "person"));
+                                     unc, rnd() < 0.5 ? "fire" : "person",
+                                     "u1", trk));
             }
             const auto t = wmCompute(dets, {}, cfg);
             std::vector<std::vector<std::string>> got;

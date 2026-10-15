@@ -132,6 +132,8 @@ Json_de CWorldModel::detectionJson (const WmDetection& d)
                  {"t", d.fleet_ms},
                  {"pos", {d.lat, d.lng}}, {"u", d.uncertainty_m},
                  {"c", d.confidence}, {"s", d.source_party}};
+    // MP-0216: the (src, trk) cluster key survives a reboot
+    if (!d.trk.empty()) j["tk"] = d.trk;
     // P4F-03: replay metadata (absent on pre-P4F run files / tombstones
     // written by older builds)
     if (d.fact_sequence > 0) j["fq"] = d.fact_sequence;
@@ -158,6 +160,16 @@ bool CWorldModel::detectionFromJson (const Json_de& jd, WmDetection& d)
     d.uncertainty_m = jd.value("u", WM_DEFAULT_UNC_M);
     d.confidence    = jd.value("c", WM_DEFAULT_CONF);
     d.source_party  = jd.value("s", "");
+    d.trk           = jd.value("tk", "");
+    // records written before "tk" still carry trk inside the payload
+    // copy; a detection built without a payload only has "tk"
+    if (d.trk.empty() && jd.contains("p") && jd["p"].is_object() &&
+        jd["p"].contains("trk"))
+    {
+        const Json_de& pk = jd["p"]["trk"];
+        if (pk.is_string()) d.trk = pk.get<std::string>();
+        else if (pk.is_number_integer()) d.trk = std::to_string(pk.get<int64_t>());
+    }
     d.fact_sequence = jd.value("fq", (int64_t) 0);
     d.event_name    = jd.value("n", "");
     d.payload = (jd.contains("p") && jd["p"].is_object()) ? jd["p"]

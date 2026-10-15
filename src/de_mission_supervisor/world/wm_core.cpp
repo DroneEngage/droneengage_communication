@@ -142,6 +142,16 @@ bool de::mission_supervisor::world::wmDetectionFromEvent (
     out.lat = lat; out.lng = lng;
     out.uncertainty_m = unc; out.confidence = conf;
     out.source_party = src;
+    // MP-0216: detect.detected carries the detector's track id - a
+    // string or an integer, normalised to the string form (the TS twin
+    // does String(trk), so both agree on the key)
+    if (p.contains("trk"))
+    {
+        if (p["trk"].is_string())
+            out.trk = p["trk"].get<std::string>();
+        else if (p["trk"].is_number_integer())
+            out.trk = std::to_string(p["trk"].get<int64_t>());
+    }
     out.payload = p;                // P4F-03: the replay payload copy
     return true;
 }
@@ -222,6 +232,19 @@ static void linkClass (const std::vector<WmDetection>& dets,
 {
     const size_t n = dets.size();
     if (n < 2) return;
+
+    // MP-0216: one (src, trk) is one track - its detections fuse however
+    // far it moved between frames ('\x1f' can never appear in a party id
+    // or a track id)
+    std::unordered_map<std::string, size_t> trackOf;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (dets[i].trk.empty()) continue;
+        const std::string key = dets[i].source_party + '\x1f' + dets[i].trk;
+        const auto it = trackOf.emplace(key, i);
+        if (!it.second) u.join(it.first->second, i);
+    }
+
     double lat_ref = 0;
     for (const auto& d : dets) lat_ref = std::max(lat_ref, std::fabs(d.lat));
     const double cos_ref = std::cos(deg2rad(std::min(lat_ref, 89.9)));
@@ -246,6 +269,12 @@ static void linkClass (const std::vector<WmDetection>& dets,
         // each pair from its larger-unc side (ties: both sides look)
         if (dets[j].uncertainty_m > dets[i].uncertainty_m) return;
         if (u.find(i) == u.find(j)) return;
+        // MP-0216: two different tracks stay apart however close - once
+        // (src, trk) keys a detection, distance alone no longer merges it
+        // with another key (an untracked member still joins by reach)
+        if (!dets[i].trk.empty() && !dets[j].trk.empty() &&
+            (dets[i].trk != dets[j].trk ||
+             dets[i].source_party != dets[j].source_party)) return;
         if (wmDistM(dets[i].lat, dets[i].lng, dets[j].lat, dets[j].lng) <=
             wmReach(dets[i], dets[j], cfg))
             u.join(i, j);

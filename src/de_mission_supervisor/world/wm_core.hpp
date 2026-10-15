@@ -77,6 +77,12 @@ struct WmDetection
     double      uncertainty_m = WM_DEFAULT_UNC_M;
     double      confidence = WM_DEFAULT_CONF;
     std::string source_party; // envelope src (detecting unit's party id)
+    // MP-0216: the detector's own track id (detect.detected payload
+    // "trk"; "" = untracked detection). Detections sharing (src, trk)
+    // are one track: they cluster together however far the track moved,
+    // and a tracked detection never distance-merges with a different
+    // (src, trk). Unkeyed detections keep the distance-only behaviour.
+    std::string trk;
     // P4B-08: receiver-local origin instant, monotonic ms - rx_mono
     // minus the envelope's age ("when this detection happened" on the
     // local clock). Node-local - never shared, never digested; the

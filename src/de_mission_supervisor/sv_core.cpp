@@ -4103,6 +4103,30 @@ Json_de CSupervisorCore::waitStatus (const int64_t now_ms) const
 }
 
 
+Json_de CSupervisorCore::missionNavProgress () const
+{
+    // MP-0266: [current,count] of the active mission's nav rows - null
+    // without a package/active mission, while a "guided:" behaviour owns
+    // the FC, or for a segment-less mission (nothing to count)
+    if (!m_package_loaded || m_active_mission.empty() ||
+        m_active_mission.rfind("guided:", 0) == 0)
+        return Json_de(nullptr);
+    const auto it = m_package.missions.find(m_active_mission);
+    if (it == m_package.missions.end() || !it->second.hasSegment())
+        return Json_de(nullptr);
+    const SvMission& m = it->second;
+    int count = 0, current = 0;
+    for (const SvRow& row : m_package.rows)
+    {
+        if (row.seq < m.seg_start || row.seq > m.seg_end) continue;
+        if (!svIsNavKind(row.kind)) continue;
+        ++count;
+        if (row.seq <= m_current_seq) current = count;
+    }
+    return Json_de::array({current, count});
+}
+
+
 // ------------------------------------------------------------- P2-11
 // run persistence + boot re-sync
 

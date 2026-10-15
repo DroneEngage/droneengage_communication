@@ -525,6 +525,18 @@ class CSupervisorCore
         /// null otherwise (status 1087 "wait" field)
         Json_de waitStatus (const int64_t now_ms) const;
 
+        /// MP-0266: mission-relative nav progress for the 1087 "mwp"
+        /// field - [current,count]: count of the svIsNavKind rows in the
+        /// active mission's [seg_start..seg_end], current the 1-based
+        /// index of the last nav row at/before m_current_seq (0 before
+        /// the first). Null without a package, without an active
+        /// mission, while a "guided:" behaviour owns the FC, or for a
+        /// segment-less (sensor/upload-on-activate) mission.
+        /// m_current_seq is a PACKAGE seq - the IO layer rebases FC
+        /// reports through svFcSeqToPkgSeq (P2-08) - so the helper is
+        /// paged-transparent.
+        Json_de missionNavProgress () const;
+
         /// SG-05: the exact cause of the last gate/branch release this
         /// lane ran (status 1087 "rel" field; cleared on run start)
         inline const SvReleaseCause& lastRelease () const

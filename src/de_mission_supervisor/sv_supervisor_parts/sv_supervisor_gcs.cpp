@@ -93,6 +93,11 @@ void CSupervisor::sendStatus ()
             j["ph_div"] = {{"maj", m_phase_diverge_majority}};
         j["step"] = m_core.currentStep();
         j["seq"] = m_core.currentSeq();
+        // MP-0266: mission-relative nav progress [current,count] for the
+        // WP tile - absent without a package/active mission or while a
+        // guided behaviour owns the FC (old clients ignore the field)
+        const Json_de mwp = m_core.missionNavProgress();
+        if (mwp.is_array()) j["mwp"] = mwp;
         // SU-02: sensor-lane slots for the GCS - absent on a flight-only
         // package so old clients see an unchanged payload
         if (m_core.hasPackage() && pkg.hasSensorMissions())

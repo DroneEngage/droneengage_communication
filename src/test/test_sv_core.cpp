@@ -5918,6 +5918,89 @@ bool test_p4b11_hold_end_while_paused_no_fault ()
 }
 
 
+// MP-0266: the 1087 "mwp" helper - [current,count] over the active
+// mission's nav rows (svIsNavKind: nav.* / gen.* / *.approach). DO,
+// hold and end rows don't count; a DO row between navs keeps the
+// previous nav index and 0 is reported before the first nav row
+bool test_mp0266_nav_progress ()
+{
+    std::cout << "Testing: MP-0266 mission nav progress (mwp)..." << std::endl;
+
+    // main's segment [1,10] nav rows: takeoff 1, wp 2, gate.approach 3,
+    // wp 7 -> count 4
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+
+    // ACTIVATING, no FC report yet: 0/4 (before the first nav row)
+    Json_de mwp = sv.missionNavProgress();
+    ASSERT_TRUE(mwp.is_array());
+    ASSERT_EQ(mwp.size(), 2u);
+    ASSERT_EQ(mwp[0], 0);
+    ASSERT_EQ(mwp[1], 4);
+
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);                        // takeoff
+    ASSERT_EQ(sv.missionNavProgress()[0], 1);
+    sv.onFcCurrent(2, 200);                        // wp
+    ASSERT_EQ(sv.missionNavProgress()[0], 2);
+    sv.onFcCurrent(3, 300);                        // gate.approach
+    ASSERT_EQ(sv.missionNavProgress()[0], 3);
+    sv.onFcCurrent(4, 400);                        // set.speed DO - keeps 3
+    ASSERT_EQ(sv.missionNavProgress()[0], 3);
+    sv.onFcCurrent(5, 500);                        // gate.hold - keeps 3
+    ASSERT_EQ(sv.missionNavProgress()[0], 3);
+    ASSERT_EQ(sv.missionNavProgress()[1], 4);
+
+    sv.onEvent("drop.ready", Json::object(), "", 600);   // gate release -> wp 7
+    sv.onFcCurrent(7, 700);
+    ASSERT_EQ(sv.missionNavProgress()[0], 4);
+
+    // end.hold completes the mission -> no active mission -> null
+    sv.onFcCurrent(8, 800);
+    ASSERT_TRUE(sv.missionNavProgress().is_null());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0266: mwp is absent without a package, without an active mission,
+// and while a "guided:" behaviour owns the FC
+bool test_mp0266_nav_progress_absent ()
+{
+    std::cout << "Testing: MP-0266 mwp absent (no package/mission, guided)..." << std::endl;
+
+    // no package
+    {
+        CSupervisorCore sv;
+        ASSERT_TRUE(sv.missionNavProgress().is_null());
+    }
+
+    // package loaded but the run not started -> no active mission
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+        ASSERT_TRUE(sv.missionNavProgress().is_null());
+    }
+
+    // a guided behaviour swaps mis to "guided:<k>" -> absent
+    {
+        CSupervisorCore sv;
+        startP207RunAtSeq(sv, 2);
+        ASSERT_TRUE(sv.missionNavProgress().is_array());
+        std::vector<SvCommand> cmds = sv.onGuidedRequest(
+            Json::parse(R"({"k":"goto","lat":30.0,"lng":31.0,"alt":50,
+                            "max_s":60})"), "operator", 300);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GUIDED), 1);
+        ASSERT_EQ(sv.activeMissionId(), "guided:goto");
+        ASSERT_TRUE(sv.missionNavProgress().is_null());
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -6035,6 +6118,9 @@ int main ()
     if (!test_p4b11_hold_end_depilot_pauses())      return 1;
     if (!test_p4b11_hold_end_mode_cmd_journal_only()) return 1;
     if (!test_p4b11_hold_end_while_paused_no_fault()) return 1;
+
+    if (!test_mp0266_nav_progress())              return 1;
+    if (!test_mp0266_nav_progress_absent())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

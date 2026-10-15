@@ -921,8 +921,13 @@ class CSupervisorCore
         bool            m_fc_state_known = false;
 
         // P2-10: pause bookkeeping - why we paused + the last FC current
-        // seq at that moment (resume goes to svResumeTarget(pause_seq))
+        // seq at that moment (resume goes to svResumeTarget(pause_seq));
+        // the FC mode at pause + whether it changed since gate a later
+        // operator hold upgrade (a round trip auto->guided->auto must
+        // still read as "someone else commanded the FC")
         std::string     m_pause_reason;
+        std::string     m_pause_fc_mode;
+        bool            m_pause_fc_mode_dirty = false;
         int             m_pause_seq = -1;
         int             m_mode_nav_id = -1;    // in-flight NavMode result id
 

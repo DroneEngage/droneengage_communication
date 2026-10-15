@@ -2867,6 +2867,92 @@ static bool test_p210_paused_hold_upgrade ()
         ASSERT_EQ(sv.pauseReason(), "handler:battery_low");
     }
 
+    // MP-0265 review: "operator" is stale while PAUSED - a hold must not
+    // pull the vehicle out of an FC failsafe it entered after the pause
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        sv.onPause(false);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        // while PAUSED the mode is only recorded - the reason stays
+        // "operator" even across a failsafe
+        sv.onFcMode("rtl", true, true, 60);
+        ASSERT_EQ(sv.pauseReason(), "operator");
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+    }
+
+    // ...nor seize the vehicle from the pilot (mode changed since pause)
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        sv.onPause(false);
+        sv.onFcMode("loiter", true, true, 60);   // pilot took over
+        ASSERT_EQ(sv.pauseReason(), "operator");
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    }
+
+    // ...even when the mode came back to the pause-time one - a round
+    // trip auto->guided->auto still means someone commanded the FC
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        sv.onPause(false);
+        sv.onFcMode("guided", true, true, 60);
+        sv.onFcMode("auto", true, true, 70);     // back at "auto"
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    }
+
+    // ...nor command a vehicle that landed/disarmed since the pause
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        sv.onPause(false);
+        sv.onFcMode("auto", false, false, 60);   // disarmed, on ground
+        ASSERT_EQ(sv.pauseReason(), "operator");
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    }
+
+    // ...nor override DE-Pilot flying the drone
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+
+        sv.onPause(false);
+        sv.setDePilotActive(true);
+
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        sv.setDePilotActive(false);
+    }
+
     std::cout << "passed" << std::endl;
     return true;
 }

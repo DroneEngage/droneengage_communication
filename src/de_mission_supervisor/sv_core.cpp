@@ -160,6 +160,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_expected_modes.clear();
     m_transition_from.clear();
     m_pause_reason.clear();
+    m_pause_fc_mode.clear();
+    m_pause_fc_mode_dirty = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -235,6 +237,8 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_expected_modes.clear();
     m_transition_from.clear();
     m_pause_reason.clear();
+    m_pause_fc_mode.clear();
+    m_pause_fc_mode_dirty = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -321,6 +325,8 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_expected_modes.clear();
     m_transition_from.clear();
     m_pause_reason.clear();
+    m_pause_fc_mode.clear();
+    m_pause_fc_mode_dirty = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
     m_handlers_fired.clear();
@@ -428,6 +434,8 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_expected_modes.clear();
     m_transition_from.clear();
     m_pause_reason.clear();
+    m_pause_fc_mode.clear();
+    m_pause_fc_mode_dirty = false;
     m_pause_seq = -1;
     m_mode_nav_id = -1;
 
@@ -449,6 +457,39 @@ std::vector<SvCommand> CSupervisorCore::onPause (const bool hold)
         // with a mode command
         if (hold && m_pause_reason == "operator")
         {
+            // review (MP-0265): "operator" is stale the moment the pause
+            // lands - while PAUSED onFcMode only records, so a pilot
+            // takeover, an FC failsafe or a disarm since the pause all
+            // leave the reason untouched. The hold upgrade is allowed
+            // only while the vehicle is still exactly what the operator
+            // paused: same mode, not failsafe-class, armed+flying, and
+            // not under DE-Pilot - a NavMode would otherwise pull the
+            // vehicle out of an FC backstop or seize it from the pilot
+            if (!m_fc_armed || !m_fc_flying)
+            {
+                cmds.push_back(SvCommand::error(
+                    "pause hold refused: vehicle not armed and flying"));
+                return finish(std::move(cmds));
+            }
+            if (svModeIsFailsafe(m_fc_mode))
+            {
+                cmds.push_back(SvCommand::error(
+                    "pause hold refused: vehicle is in " + m_fc_mode));
+                return finish(std::move(cmds));
+            }
+            if (m_pause_fc_mode_dirty || m_fc_mode != m_pause_fc_mode)
+            {
+                cmds.push_back(SvCommand::error(
+                    "pause hold refused: fc mode changed since pause (" +
+                    m_pause_fc_mode + " -> " + m_fc_mode + ")"));
+                return finish(std::move(cmds));
+            }
+            if (m_depilot_active)
+            {
+                cmds.push_back(SvCommand::error(
+                    "pause hold refused: DE-Pilot is active - disable DE-Pilot first"));
+                return finish(std::move(cmds));
+            }
             SvCommand c;
             c.kind = SvCmdKind::NAV_MODE;
             c.nav_id = nextNavId();
@@ -493,6 +534,11 @@ void CSupervisorCore::pauseRun (const std::string& reason,
     // the FC position at pause is what `resume` re-navigates to
     m_pause_seq = m_current_seq;
     m_pause_reason = reason;
+    // the mode at pause is what a later hold upgrade is gated on -
+    // while PAUSED mode reports are only recorded, so a pilot/FC change
+    // after the pause must not be answered with a NavMode
+    m_pause_fc_mode = m_fc_mode;
+    m_pause_fc_mode_dirty = false;
     // while PAUSED the Supervisor commands nothing - the expected-mode
     // table re-arms on resume
     m_expected_modes.clear();
@@ -536,6 +582,8 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
     const int pause_seq = m_pause_seq;
     const std::string reason = m_pause_reason;
     m_pause_reason.clear();
+    m_pause_fc_mode.clear();
+    m_pause_fc_mode_dirty = false;
     m_pause_seq = -1;
     cmds.push_back(SvCommand::journal("resumed (was " + reason + ")"));
     engineTransition(SvEngineState::RUNNING, cmds);
@@ -1260,6 +1308,11 @@ std::vector<SvCommand> CSupervisorCore::onFcMode (const std::string& mode,
 
     if (m_engine != SvEngineState::RUNNING)
     {
+        // a mode change seen while PAUSED bars a later operator hold
+        // upgrade - even when the vehicle comes back to the pause-time
+        // mode, someone else commanded the FC in between
+        if (m_engine == SvEngineState::PAUSED)
+            m_pause_fc_mode_dirty = true;
         // PAUSED/other: just record - a failsafe class is still worth a
         // journal line for post-mortems
         if (svModeIsFailsafe(mode))

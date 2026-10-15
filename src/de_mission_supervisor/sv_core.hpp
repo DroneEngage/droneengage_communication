@@ -21,6 +21,7 @@
  */
 
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <set>
 #include <string>
@@ -468,6 +469,21 @@ class CSupervisorCore
         /// a hold NavMode was commanded for this pause and no PAUSED mode
         /// report has contradicted it (the GCS keeps its Hold pressed)
         inline bool pauseHoldSent() const { return m_pause_hold_sent; }
+        /// MP-0268: the last refused supervisor action - the shell
+        /// records it here (this is the testable seam), sendStatus
+        /// publishes it as the 1087 "aerr" block. Cleared by every
+        /// engineTransition and by the shell before each new mutating
+        /// action (a fresh refusal re-sets it).
+        inline const SvActionError& actionError () const
+        { return m_last_action_error; }
+        inline bool hasActionError () const { return m_last_action_error.valid; }
+        inline void noteActionError (const std::string& a,
+                                     const std::string& text,
+                                     const std::string& by)
+        {
+            m_last_action_error = {a, text, by, (int64_t) std::time(nullptr), true};
+        }
+        inline void clearActionError () { m_last_action_error = {}; }
         /// DE-Pilot active on the vehicle (6541 mode "dp"): DE-Pilot is the
         /// higher-level owner - resume is refused until it is disabled
         inline void setDePilotActive(const bool active) { m_depilot_active = active; }
@@ -946,6 +962,10 @@ class CSupervisorCore
         /// the pause's hold NavMode is believed in force - cleared when a
         /// PAUSED mode report leaves the hold modes (someone else owns it)
         bool            m_pause_hold_sent = false;
+        // MP-0268: the last refused supervisor action (1087 "aerr") -
+        // engineTransition clears it so it never outlives the state it
+        // described; the shell re-records per refusal
+        SvActionError   m_last_action_error;
         int             m_pause_seq = -1;
         int             m_mode_nav_id = -1;    // in-flight NavMode result id
 

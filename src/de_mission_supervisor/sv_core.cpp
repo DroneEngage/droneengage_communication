@@ -64,6 +64,10 @@ int CSupervisorCore::nextNavId ()
 void CSupervisorCore::engineTransition (const SvEngineState to, std::vector<SvCommand>& cmds)
 {
     m_engine = to;
+    // MP-0268: an engine state change retires any recorded action
+    // refusal - "pause rejected: engine is PAUSED" must not outlive the
+    // state it described
+    m_last_action_error = {};
     cmds.push_back(SvCommand::status());
 }
 

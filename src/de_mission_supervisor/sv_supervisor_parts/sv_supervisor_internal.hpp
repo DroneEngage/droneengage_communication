@@ -179,6 +179,10 @@ inline const char* svJournalKind (const std::string& l)
     if (pre("LAUNCH_"))                                   return "LAUNCH";
     if (pre("STANDBY_"))                                  return "STANDBY";
     if (pre("OPERATOR"))                                  return "OPERATOR";
+    // MP-0268: an action refusal - the replay rebuilds the panel's aerr
+    // line from it, so it needs its own kind (the text alone may carry
+    // no "rejected"/"failed" keyword)
+    if (pre("REFUSED"))                                   return "REFUSED";
     if (pre("launch") || has(" launch "))                 return "LAUNCH";
     // P4A-12: package fence erase/install
     if (pre("FENCES"))                                    return "FENCES";

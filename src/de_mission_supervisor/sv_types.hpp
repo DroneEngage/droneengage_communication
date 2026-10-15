@@ -465,6 +465,23 @@ inline Json_de svReleaseStatusJson (const SvReleaseCause& r)
 }
 
 
+// ------------------------------------------------------------------ MP-0268
+
+/// MP-0268: the last refused supervisor action, mirrored into the 1087
+/// "aerr" block {a,text,by,t} so the GCS panel shows a refusal where the
+/// action was taken - not only in the global message log. Journaled as
+/// "REFUSED <a>: <text> by <sender>". Cleared on any engine transition
+/// and before each new mutating action (a fresh refusal re-sets it).
+struct SvActionError
+{
+    std::string action;          // the refused action verb   (1087 "a")
+    std::string text;            // the refusal text          (1087 "text")
+    std::string by;              // requesting station        (1087 "by")
+    int64_t     unix_s = 0;      // wall-clock of the refusal (1087 "t")
+    bool        valid  = false;
+};
+
+
 // ------------------------------------------------------------------ P4A-11
 
 /// one operation phase (fleet.phases[i]): entered when an event equal to

@@ -6001,6 +6001,47 @@ bool test_mp0266_nav_progress_absent ()
 }
 
 
+
+// MP-0268: the recorded action refusal ({a,text,by,t}) survives refused
+// actions and is retired by the next engine transition - the shell
+// wires the recording; the core owns the set/clear rule
+bool test_mp0268_action_error ()
+{
+    std::cout << "Testing: MP-0268 aerr set + cleared on transition..." << std::endl;
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+
+    sv.noteActionError("start", "arm the vehicle first", "gcs-1");
+    ASSERT_TRUE(sv.hasActionError());
+    ASSERT_EQ(sv.actionError().action, "start");
+    ASSERT_EQ(sv.actionError().text, "arm the vehicle first");
+    ASSERT_EQ(sv.actionError().by, "gcs-1");
+    ASSERT_TRUE(sv.actionError().unix_s > 0);
+
+    // a refused action (ERROR_CMD, no transition) leaves the record -
+    // the shell re-records it with the new refusal text
+    std::vector<SvCommand> cmds = sv.onPause(false);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.hasActionError());
+    sv.noteActionError("pause", "pause rejected: engine is READY", "gcs-2");
+    ASSERT_EQ(sv.actionError().action, "pause");
+    ASSERT_EQ(sv.actionError().by, "gcs-2");
+
+    // package unload transitions -> retired
+    cmds = sv.onPackageUnloaded();
+    ASSERT_TRUE(!sv.hasActionError());
+
+    // a run start clears it too
+    sv.noteActionError("pause", "pause rejected: engine is PAUSED", "gcs-1");
+    ASSERT_TRUE(sv.hasActionError());
+    startP207RunAndGetNavId(sv);          // READY -> RUNNING transition
+    ASSERT_TRUE(!sv.hasActionError());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -6121,6 +6162,8 @@ int main ()
 
     if (!test_mp0266_nav_progress())              return 1;
     if (!test_mp0266_nav_progress_absent())       return 1;
+
+    if (!test_mp0268_action_error())              return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

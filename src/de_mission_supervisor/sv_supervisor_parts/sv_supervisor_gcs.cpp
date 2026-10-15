@@ -118,6 +118,16 @@ void CSupervisor::sendStatus ()
         const Json_de launch = launchStatusBlock(nowMs());
         if (launch.is_object()) j["launch"] = launch;
         j["err"] = m_core.lastError();
+        // MP-0268: the last refused operator action {a,text,by,t} - the
+        // panel shows it where the action was taken; absent while none
+        // is pending (cleared on the next accepted action and on any
+        // engine transition)
+        if (m_core.hasActionError())
+        {
+            const SvActionError& ae = m_core.actionError();
+            j["aerr"] = {{"a", ae.action}, {"text", ae.text},
+                         {"by", ae.by}, {"t", ae.unix_s}};
+        }
         // P2-10/P2-12: pause reason, last FC mode report, generic reason
         const std::string& pause = m_core.pauseReason();
         if (!pause.empty())
@@ -164,7 +174,7 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_core.hasPackage())
         {
-            errorToGcs("plan: no v2 package loaded");
+            refuseAction("plan", "no v2 package loaded", target);
             return;
         }
         const SvPackage& pkg = m_core.package();
@@ -187,7 +197,7 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
         const auto mit = pkg.missions.find(id);
         if (mit == pkg.missions.end())
         {
-            errorToGcs("plan: package has no missions");
+            refuseAction("plan", "package has no missions", target);
             return;
         }
         const SvMission& m = mit->second;

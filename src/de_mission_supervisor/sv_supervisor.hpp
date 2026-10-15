@@ -534,6 +534,16 @@ class CSupervisor
         void journalFileRotate ();
         void errorToGcs (const std::string& text,
                          const int notification_type = 3 /*NOTIFICATION_TYPE_ERROR*/);
+        /// MP-0268: record a supervisor-action refusal for the 1087
+        /// "aerr" block + journal "REFUSED <a>: <text> by <sender>" (the
+        /// replay-parseable line); the error broadcast itself is the
+        /// caller's/execCommands' job
+        void recordActionRefusal (const std::string& a, const std::string& text,
+                                  const std::string& sender);
+        /// MP-0268: a shell refusal - recordActionRefusal + the 1008
+        /// broadcast (for early returns that never reach execCommands)
+        void refuseAction (const std::string& a, const std::string& text,
+                           const std::string& sender);
         /// requires-capabilities -> missing namespaces
         std::vector<std::string> missingCapabilities (const SvPackage& pkg) const;
         /// P2-08: wire {"items":[]} for pkg fc_items[first_seq..last_seq]

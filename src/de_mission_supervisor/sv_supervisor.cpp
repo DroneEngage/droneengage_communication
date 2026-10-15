@@ -759,6 +759,26 @@ Json_de CSupervisor::fcItemsJson (const SvPackage& pkg, const int first_seq,
 }
 
 
+void CSupervisor::recordActionRefusal (const std::string& a,
+                                       const std::string& text,
+                                       const std::string& sender)
+{
+    journalAppend("REFUSED " + a + ": " + text + " by " +
+                  (sender.empty() ? std::string("local") : sender));
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    m_core.noteActionError(a, text, sender.empty() ? "local" : sender);
+    m_status_dirty = true;
+}
+
+
+void CSupervisor::refuseAction (const std::string& a, const std::string& text,
+                                const std::string& sender)
+{
+    recordActionRefusal(a, text, sender);
+    errorToGcs(text);
+}
+
+
 void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& cmd)
 {
     const std::string a = cmd.value("a", "");
@@ -771,6 +791,17 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!sender.empty() && m_gcs_seen.insert(sender).second)
             m_status_dirty = true;
+    }
+
+    // MP-0268: a new mutating action retires the previous refusal - a
+    // fresh refusal re-records it below; pure queries neither set nor
+    // clear
+    if (a == "start" || a == "stop" || a == "pause" || a == "resume" ||
+        a == "activate" || a == "fire" || a == "guided" ||
+        a == "guided_end" || a == "clear" || a == "end_mission")
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        m_core.clearActionError();
     }
 
     // P6-07 (U5): every mutating operator input is audited here, before
@@ -787,7 +818,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     {
         if (!isV2())
         {
-            errorToGcs("no v2 package loaded");
+            refuseAction(a, "no v2 package loaded", sender);
             return;
         }
         // P4A-09: a fleet (de.package/2.2) package binds and starts only
@@ -797,7 +828,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             if (m_core.hasPackage() && m_core.package().has_fleet)
             {
-                errorToGcs("fleet package: start via DE_OP_CONTROL (1094)");
+                refuseAction(a, "fleet package: start via DE_OP_CONTROL (1094)", sender);
                 return;
             }
         }
@@ -816,7 +847,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             if (m_core.package().missions.count(first_mission) == 0)
             {
-                errorToGcs("start rejected: unknown mission '" + first_mission + "'");
+                refuseAction(a, "start rejected: unknown mission '" + first_mission + "'", sender);
                 return;
             }
         }
@@ -827,20 +858,20 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                 st != SvEngineState::COMPLETED &&
                 st != SvEngineState::STOPPED)
             {
-                errorToGcs("start rejected: engine is " +
-                           std::string(svEngineStateName(st)));
+                refuseAction(a, "start rejected: engine is " +
+                           std::string(svEngineStateName(st)), sender);
                 return;
             }
             if (m_load_pending.active)
             {
-                errorToGcs("a v2 package load is in progress");
+                refuseAction(a, "a v2 package load is in progress", sender);
                 return;
             }
             // P2-11: a boot re-sync owns the restored run until it decides;
             // a fresh start now would fork a second run over it
             if (m_resync.active)
             {
-                errorToGcs("start rejected: run re-sync in progress");
+                refuseAction(a, "start rejected: run re-sync in progress", sender);
                 return;
             }
         }
@@ -852,7 +883,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             }
             if (!missing.empty())
             {
-                errorToGcs("missing capability: " + missing.front());
+                refuseAction(a, "missing capability: " + missing.front(), sender);
                 return;
             }
         }
@@ -881,13 +912,13 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                 if (!(m_cfg_allow_auto_launch &&
                       pkg.role_start == "ground" && pkg.auto_launch))
                 {
-                    errorToGcs("arm the vehicle first");
+                    refuseAction("start", "arm the vehicle first", sender);
                     return;
                 }
             }
             if (m_start_check.active)
             {
-                errorToGcs("start already in progress (checking the FC mission)");
+                refuseAction(a, "start already in progress (checking the FC mission)", sender);
                 return;
             }
         }
@@ -948,14 +979,14 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     {
         if (!cmd.contains("mission") || !cmd["mission"].is_string())
         {
-            errorToGcs("activate needs 'mission'");
+            refuseAction(a, "activate needs 'mission'", sender);
             return;
         }
         const std::string act_mid = cmd["mission"].get<std::string>();
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (m_resync.active)
         {
-            errorToGcs("activate rejected: run re-sync in progress");
+            refuseAction(a, "activate rejected: run re-sync in progress", sender);
             return;
         }
         // SU-02: a sensor activate bypasses the nav engine gate - the
@@ -981,7 +1012,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     {
         if (!cmd.contains("event") || !cmd["event"].is_string())
         {
-            errorToGcs("fire needs 'event'");
+            refuseAction(a, "fire needs 'event'", sender);
             return;
         }
         const Json_de payload = (cmd.contains("payload") && cmd["payload"].is_object())
@@ -1052,7 +1083,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
                           (sender.empty() ? std::string("local") : sender));
             if (mid.empty())
             {
-                errorToGcs("end_mission needs 'mission' for lane 'sensor'");
+                refuseAction(a, "end_mission needs 'mission' for lane 'sensor'", sender);
                 return;
             }
             std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -1122,8 +1153,24 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     }
     else
     {
-        errorToGcs("unknown supervisor action '" + a + "'");
+        refuseAction(a, "unknown supervisor action", sender);
         return;
+    }
+
+    // MP-0268: a refused action returns ERROR_CMD without an engine
+    // transition (a FAULT's ERROR_CMD rides a STATUS cmd and is a fault,
+    // not a refusal) - record it for the 1087 "aerr"; execCommands
+    // journals + broadcasts the error text itself
+    {
+        const SvCommand* err = nullptr;
+        bool transitioned = false;
+        for (const SvCommand& c : cmds)
+        {
+            if (c.kind == SvCmdKind::ERROR_CMD && err == nullptr) err = &c;
+            if (c.kind == SvCmdKind::STATUS) transitioned = true;
+        }
+        if (err != nullptr && !transitioned)
+            recordActionRefusal(a, err->text, sender);
     }
 
     execCommands(cmds);
@@ -1133,7 +1180,6 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
 void CSupervisor::startRunNow (const std::string& sender, const std::string& mission,
                                const std::string& run_id)
 {
-    (void) sender;
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -1143,7 +1189,8 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
             (st != SvEngineState::READY && st != SvEngineState::COMPLETED &&
              st != SvEngineState::STOPPED))
         {
-            errorToGcs("start rejected: engine is " + std::string(svEngineStateName(st)));
+            refuseAction("start", "start rejected: engine is " +
+                         std::string(svEngineStateName(st)), sender);
             return;
         }
         if (m_core.package().hasFlightMissions() && !m_last_armed)
@@ -1155,7 +1202,7 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
             if (!(m_cfg_allow_auto_launch &&
                   pkg.role_start == "ground" && pkg.auto_launch))
             {
-                errorToGcs("arm the vehicle first");
+                refuseAction("start", "arm the vehicle first", sender);
                 return;
             }
         }
@@ -1165,8 +1212,8 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
         if (!bus::evStartRunIdOk(m_core.package().has_fleet, run_id,
                                  m_core.runId()))
         {
-            errorToGcs("start rejected: run id " + run_id +
-                       " was already used - start a new run");
+            refuseAction("start", "start rejected: run id " + run_id +
+                         " was already used - start a new run", sender);
             return;
         }
         cmds = m_core.onStart(run_id.empty() ? makeRunId() : run_id,
@@ -1355,8 +1402,8 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 else if (err.find("mismatch") != std::string::npos)
                 {
                     // the FC holds another mission (Mission Planner, ...)
-                    errorToGcs("start refused: the FC mission is not the v2 package (" +
-                               err + ") - package unloaded");
+                    refuseAction("start", "start refused: the FC mission is not the v2 package (" +
+                               err + ") - package unloaded", who);
                     if (op_reply)
                         opReply(who, svOpReplyFail(run_id,
                             "FC mission is not the package"));
@@ -1364,7 +1411,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 }
                 else
                 {
-                    errorToGcs("start refused: FC mission check failed (" + err + ")");
+                    refuseAction("start", "start refused: FC mission check failed (" + err + ")", who);
                     if (op_reply)
                         opReply(who, svOpReplyFail(run_id,
                             "FC mission check failed: " + err));

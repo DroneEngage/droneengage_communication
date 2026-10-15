@@ -5,6 +5,7 @@
  *
  * Build & run:  make -C src/test sv-package   &&   ./src/test/test_sv_package
  */
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -102,6 +103,8 @@ bool test_capability_map ()
     ASSERT_EQ(svModuleClassesForCapability("sdr"),     (std::vector<std::string>{"sdr"}));
     ASSERT_EQ(svModuleClassesForCapability("sound"),   (std::vector<std::string>{"snd"}));
     ASSERT_EQ(svModuleClassesForCapability("visual_tracker"), (std::vector<std::string>{"trk"}));
+    // MP-0215: de_perceive (ai_rec) or an IR perceiver (ir) owns 'perceive'
+    ASSERT_EQ(svModuleClassesForCapability("perceive"), (std::vector<std::string>{"ai_rec", "ir"}));
     ASSERT_TRUE(svModuleClassesForCapability("unknown_ns").empty());
 
     std::cout << "passed" << std::endl;
@@ -506,7 +509,7 @@ static const char* TEST_PKG_CLASSES = R"json(
 
 bool test_classes_package ()
 {
-    std::cout << "Testing: de.package/2.4 accepted, 2.5 refused..." << std::endl;
+    std::cout << "Testing: de.package/2.4 accepted, 2.6 refused..." << std::endl;
 
     SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_CLASSES));
     ASSERT_TRUE(pkg.has_fleet);
@@ -515,11 +518,11 @@ bool test_classes_package ()
     ASSERT_EQ(pkg.fleet["event_target_classes"]["detect.detected"][0],
               "human");
 
-    // 2.5 is refused with a clear schema error
+    // 2.6 is refused with a clear schema error
     try
     {
         Json j = Json::parse(TEST_PKG_CLASSES);
-        j["schema"] = "de.package/2.5";
+        j["schema"] = "de.package/2.6";
         svPackageFromJson(j);
         ASSERT_TRUE(false);            // did not throw
     }
@@ -599,6 +602,82 @@ bool test_launch_envelope_fixture ()
 }
 
 
+// MP-0215: de.package/2.5 - a sensor mission carrying a 'perceive' step
+// (step-scoped detector configuration: classes + min_conf + optional cam)
+static const char* TEST_PKG_PERCEIVE = R"json(
+{
+  "schema": "de.package/2.5", "op": "sar_perceive", "role": "scout",
+  "op_hash": "oh_pc", "vehicle": {"type": "copter"}, "requires": ["perceive"],
+  "fc_items": [],
+  "missions": {
+    "watch": {
+      "trigger": {"type": "manual"}, "sensor": true,
+      "end_state": "hold", "claims": ["perceive"], "on_exit": [],
+      "steps": [
+        {"id": "p", "k": "perceive",
+         "classes": ["person"], "min_conf": 0.6, "cam": "front",
+         "timeout": 12, "on_error": "continue"},
+        {"id": "g", "k": "gate", "event": "detect.detected",
+         "timeout": 300, "on_timeout": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+bool test_perceive_package ()
+{
+    std::cout << "Testing: de.package/2.5 perceive step parses..." << std::endl;
+
+    SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_PERCEIVE));
+    ASSERT_TRUE(pkg.has_fleet);            // op_hash present -> fleet meta
+    ASSERT_TRUE(pkg.hasSensorMissions());
+    const SvMission& w = pkg.missions.at("watch");
+    ASSERT_EQ(w.steps.size(), 2u);
+    const SvSensorStep& p = w.steps[0];
+    ASSERT_TRUE(p.kind == SvSensorStepKind::PERCEIVE);
+    ASSERT_EQ(p.action, "perceive.configure");
+    ASSERT_EQ(p.with["classes"][0], "person");
+    ASSERT_EQ(p.with["min_conf"], 0.6);
+    ASSERT_EQ(p.with["cam"], "front");
+    ASSERT_EQ(p.timeout_s, 12);
+    ASSERT_EQ(p.on_error, "continue");
+    ASSERT_EQ(w.claims[0], "perceive");
+    // sensor claims joined the package requirements
+    ASSERT_TRUE(std::find(pkg.required_caps.begin(), pkg.required_caps.end(),
+                          "perceive") != pkg.required_caps.end());
+
+    // a 2.5 package without fleet keys still parses (single-role op)
+    Json bare = Json::parse(TEST_PKG_PERCEIVE);
+    bare.erase("op_hash");
+    bare.erase("fleet");
+    SvPackage bp = svPackageFromJson(bare);
+    ASSERT_FALSE(bp.has_fleet);
+
+    // a missing/empty classes array is a load error
+    for (const char* mut : {"empty_classes", "bad_min_conf"})
+    {
+        try
+        {
+            Json j = Json::parse(TEST_PKG_PERCEIVE);
+            if (std::string(mut) == "empty_classes")
+                j["missions"]["watch"]["steps"][0]["classes"] =
+                    Json::array();
+            else
+                j["missions"]["watch"]["steps"][0]["min_conf"] = 1.5;
+            svPackageFromJson(j);
+            ASSERT_TRUE(false);          // did not throw
+        }
+        catch (const std::invalid_argument&) {}
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor package IO + bridge tests (P2-03/P2-05) ===" << std::endl;
@@ -613,6 +692,7 @@ int main ()
     if (!test_sensor_package())     return 1;
     if (!test_sensor_package_rejects()) return 1;
     if (!test_classes_package())    return 1;
+    if (!test_perceive_package())   return 1;
     if (!test_persisted_shape())    return 1;
     if (!test_launch_envelope_fixture()) return 1;
 

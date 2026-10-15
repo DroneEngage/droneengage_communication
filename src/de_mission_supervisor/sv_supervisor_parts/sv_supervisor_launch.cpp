@@ -245,7 +245,9 @@ void CSupervisor::persistLaunchGrant (const int64_t now)
         !m_core.runId().empty() ? m_core.runId() : m_op_run_id);
     m_grant_persist_ms = now;
     if (!svAtomicWriteFile(path, j.dump()))
+    {
         PLOG(plog::error) << "CSupervisor: cannot write " << path;
+    }
 }
 
 

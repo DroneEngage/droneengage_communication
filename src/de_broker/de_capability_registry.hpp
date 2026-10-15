@@ -90,6 +90,13 @@ class CCapabilityRegistry
         Json_de                  stateOf     (const std::string& ns) const;   // state object; null when absent
         std::vector<std::string> namespaces  () const;
         std::string              ownerModule (const std::string& ns) const;   // "" when absent
+        /// MP-0215: resolve a possibly cam-scoped namespace family
+        /// (`base_ns` or `base_ns_<cam_id>`) to the concrete namespace -
+        /// a non-empty `cam` picks the member whose live/advertised
+        /// cam_id matches; an empty `cam` picks `base_ns` itself when
+        /// registered, else the family's sole member. "" = none/ambiguous.
+        std::string              resolveCamNamespace (const std::string& base_ns,
+                                                      const std::string& cam) const;
         /// module sent a `ch` (owns an entry or a fetch is pending) - a
         /// Phase-3 module; legacy modules report false (P3-03 requires check)
         bool                     moduleAdvertised (const std::string& module_id) const;

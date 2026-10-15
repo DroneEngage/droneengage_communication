@@ -513,6 +513,54 @@ std::string de::comm::CCapabilityRegistry::ownerModule (const std::string& ns) c
 }
 
 
+std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
+        const std::string& base_ns, const std::string& cam) const
+{
+    const std::lock_guard<std::mutex> lock(m_lock);
+
+    const std::string family_prefix = base_ns + '_';
+    std::vector<std::string> family;
+    for (const auto& kv : m_entries)
+    {
+        if (kv.first == base_ns ||
+            kv.first.compare(0, family_prefix.size(), family_prefix) == 0)
+            family.push_back(kv.first);
+    }
+    if (family.empty()) return std::string();
+
+    if (!cam.empty())
+    {
+        // the member whose cam_id matches the pin - live state wins,
+        // the advert's declared cam_id is the fallback
+        for (const std::string& n : family)
+        {
+            const auto sit = m_state.find(n);
+            if (sit != m_state.end() && sit->second.is_object())
+            {
+                const Json_de live = sit->second.value("cam_id", Json_de());
+                if (live.is_string() && live.get<std::string>() == cam) return n;
+            }
+            const auto eit = m_entries.find(n);
+            if (eit == m_entries.end()) continue;
+            const Json_de state = eit->second.advert.is_object()
+                                ? eit->second.advert.value("state", Json_de())
+                                : Json_de();
+            const std::string cam_id =
+                (state.is_object() && state.contains("cam_id") &&
+                 state["cam_id"].is_object())
+                    ? state["cam_id"].value("default", "") : "";
+            if (cam_id == cam) return n;
+        }
+        return std::string();
+    }
+
+    // no cam pin: the bare namespace wins; a sole member is unambiguous
+    if (m_entries.find(base_ns) != m_entries.end()) return base_ns;
+    if (family.size() == 1) return family[0];
+    return std::string();
+}
+
+
 std::map<std::string, std::set<std::string>>
 de::comm::CCapabilityRegistry::cameraIdOwners () const
 {

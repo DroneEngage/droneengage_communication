@@ -358,16 +358,21 @@ namespace comm
              * @param sender_module_id firing module's id ("" for an
              *        operator fire or an unknown sender)
              * @param message the wire bytes the owner receives
+             * @param cam payload `ed.cam` when present - resolves a
+             *        cam-scoped namespace family (perceive_<cam_id>,
+             *        MP-0215) to the matching member
              */
             void forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
-                                               const char * message, const std::size_t datalength);
+                                               const char * message, const std::size_t datalength,
+                                               const std::string& cam = "");
 
             /**
              * @brief the namespace owner of @p d when it may receive the
              * event ("" = none) - GE-06 gate over the capability registry,
              * the Sync_EventFire subscription list and the module table.
              */
-            std::string eventForwardTarget (const std::string& d, const std::string& sender_module_id);
+            std::string eventForwardTarget (const std::string& d, const std::string& sender_module_id,
+                                            const std::string& cam = "");
 
             /**
              * @brief send the event bytes to ONE module by id - the

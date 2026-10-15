@@ -55,7 +55,29 @@ std::set<std::string> de::mission_supervisor::svClaimKeys (
             acts.insert(canonical);
         };
         for (const SvSensorStep& st : m.steps)
+        {
             if (st.kind == SvSensorStepKind::DO) collect(st.action);
+            // MP-0215: a perceive step claims perceive.configure (and its
+            // exit restore) - both ride the 'perceive' namespace; the
+            // resolved perceive_<cam_id> member (MP-0214 per-camera
+            // adverts) is claimed too so two differently-pinned steps
+            // collide on the real namespace
+            else if (st.kind == SvSensorStepKind::PERCEIVE)
+            {
+                collect("perceive.configure");
+                collect("perceive.restore");
+                if (reg != nullptr)
+                {
+                    const std::string cam =
+                        (st.with.contains("cam") && st.with["cam"].is_string())
+                            ? st.with["cam"].get<std::string>() : "";
+                    const std::string resolved =
+                        reg->resolveCamNamespace("perceive", cam);
+                    if (!resolved.empty() && resolved != "perceive")
+                        keys.insert(resolved);
+                }
+            }
+        }
         for (const SvExitAction& x : m.on_exit) collect(x.action);
 
         if (ns_wide || acts.empty())
@@ -653,6 +675,12 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
                     s.released[kv.key()] = kv.value();
             s.pending_action_id = sj.value("pending_action_id", "");
             s.exit_done = sj.value("exit_done", false);
+            // MP-0215: an installed perceive scope survives a reboot -
+            // the exit must still restore the unit default, on the same
+            // cam-scoped namespace the configure resolved to
+            s.perceive_scope = sj.value("perceive_scope", false);
+            s.perceive_step = sj.value("perceive_step", "");
+            s.perceive_cam = sj.value("perceive_cam", "");
             s.pass_started_ms = now_ms;
 
             if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
@@ -697,7 +725,8 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
                     continue;
                 }
                 if (s.cursor < (int) m->steps.size() &&
-                    m->steps[s.cursor].kind == SvSensorStepKind::DO)
+                    (m->steps[s.cursor].kind == SvSensorStepKind::DO ||
+                     m->steps[s.cursor].kind == SvSensorStepKind::PERCEIVE))
                 {
                     SvSensorSlot& rs = m_slots[si];
                     if (rs.pending_action_id.empty())
@@ -710,6 +739,18 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
                            ? m->steps[rs.cursor].with : Json_de::object();
                     c.action_id = rs.pending_action_id;
                     cmds.push_back(c);
+                    if (m->steps[rs.cursor].kind == SvSensorStepKind::PERCEIVE)
+                    {
+                        // MP-0215: this re-dispatch installs the scope
+                        // even when the run file predates it
+                        rs.perceive_scope = true;
+                        rs.perceive_step = m->steps[rs.cursor].id;
+                        rs.perceive_cam =
+                            (m->steps[rs.cursor].with.contains("cam") &&
+                             m->steps[rs.cursor].with["cam"].is_string())
+                                ? m->steps[rs.cursor].with["cam"].get<std::string>()
+                                : "";
+                    }
                     cmds.push_back(SvCommand::journal("S: " + m->id +
                             " re-dispatch " + c.action + " id=" + c.action_id +
                             " (restored)"));
@@ -759,7 +800,12 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
         switch (st.kind)
         {
             case SvSensorStepKind::DO:
+            case SvSensorStepKind::PERCEIVE:
             {
+                // MP-0215: a PERCEIVE step dispatches perceive.configure
+                // exactly like a DO (6543 invoke, result/timeout driven);
+                // it additionally marks the slot's override scope so the
+                // pass exit restores the unit default once
                 if (s.pending_action_id.empty())
                     s.pending_action_id = makeActionId(s, s.cursor);
                 s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
@@ -770,8 +816,22 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                 c.with = st.with.is_object() ? st.with : Json_de::object();
                 c.action_id = s.pending_action_id;
                 cmds.push_back(c);
-                cmds.push_back(SvCommand::journal("S: " + m->id + " do " +
-                        st.action + " id=" + c.action_id));
+                if (st.kind == SvSensorStepKind::PERCEIVE)
+                {
+                    s.perceive_scope = true;
+                    s.perceive_step = st.id;
+                    s.perceive_cam =
+                        (st.with.contains("cam") && st.with["cam"].is_string())
+                            ? st.with["cam"].get<std::string>() : "";
+                    cmds.push_back(SvCommand::journal("S: " + m->id +
+                            " perceive " + st.id + " configure id=" +
+                            c.action_id));
+                }
+                else
+                {
+                    cmds.push_back(SvCommand::journal("S: " + m->id + " do " +
+                            st.action + " id=" + c.action_id));
+                }
                 return;
             }
 
@@ -1074,6 +1134,30 @@ void CSensorLane::dispatchOnExit (const SvSensorSlot& s,
         cmds.push_back(SvCommand::journal("S: " + s.mission->id +
                 " on_exit " + xa.action + " id=" + c.action_id));
     }
+    // MP-0215: a perceive scope installed this pass restores the unit
+    // default on exit. Coupled to exit_done, so the single guard covers
+    // pass end, suspension, op_end, operator end and run stop - and a
+    // repeat pass (on_exit skipped) keeps the override, same as its
+    // claims. The journal names the step that installed it.
+    if (s.perceive_scope)
+    {
+        SvCommand c;
+        c.kind = SvCmdKind::DISPATCH_ACTION;
+        c.row_index = -1;
+        c.action = "perceive.restore";
+        // cam keeps the restore on the perceive_<cam_id> namespace the
+        // configure resolved to
+        c.with = s.perceive_cam.empty()
+               ? Json_de::object()
+               : Json_de::object({{"cam", s.perceive_cam}});
+        c.action_id = m_run_id + ":s:" + s.mission->id + ":" +
+                      std::to_string(s.activation_no) + ":xr";
+        cmds.push_back(c);
+        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
+                " perceive restore (scope " +
+                (s.perceive_step.empty() ? "?" : s.perceive_step) +
+                ") id=" + c.action_id));
+    }
 }
 
 
@@ -1124,11 +1208,14 @@ bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
     switch (st.kind)
     {
         case SvSensorStepKind::DO:
+        case SvSensorStepKind::PERCEIVE:
         {
             s.pending_action_id.clear();
             const std::string policy = (st.on_error == "continue")
                                      ? "continue" : "end";
-            cmds.push_back(SvCommand::journal("S: " + m->id + " do " + st.id +
+            cmds.push_back(SvCommand::journal("S: " + m->id +
+                    (st.kind == SvSensorStepKind::PERCEIVE
+                     ? " perceive " : " do ") + st.id +
                     " timed out -> " + policy));
             if (policy == "continue")
             {
@@ -1347,6 +1434,11 @@ Json_de CSensorLane::serializeState (const int64_t now_ms) const
         // a suspended slot already ran on_exit - a stop after restore
         // must not run it again
         sj["exit_done"] = s.exit_done;
+        // MP-0215: an installed perceive scope must survive a reboot so
+        // the pass exit still restores the unit default
+        sj["perceive_scope"] = s.perceive_scope;
+        sj["perceive_step"] = s.perceive_step;
+        sj["perceive_cam"] = s.perceive_cam;
         slots.push_back(sj);
     }
     j["slots"] = slots;

@@ -57,6 +57,14 @@ class FakeRegistry : public ISvCapRegistryView
             auto it = adverts.find(ns);
             return (it == adverts.end()) ? Json_de() : it->second;
         }
+        std::vector<std::string> namespaces () const override
+        {
+            std::vector<std::string> out;
+            for (const auto& kv : adverts) out.push_back(kv.first);
+            for (const auto& kv : owners)
+                if (adverts.find(kv.first) == adverts.end()) out.push_back(kv.first);
+            return out;
+        }
 };
 
 
@@ -311,6 +319,113 @@ static void test_tracker_result_paths ()
 }
 
 
+static void test_perceive_cam_namespace_resolution ()
+{
+    // MP-0215: perceive adverts are per-camera (perceive_<cam_id>,
+    // MP-0214). A bare "perceive.configure" resolves to the with.cam
+    // member or the sole family member.
+    const auto perceiveAdvert = [](const std::string& ns, const std::string& cam_id)
+    {
+        return Json_de {
+            {"ns", ns}, {"module", "AI1"},
+            {"state", {{"cam_id", {{"type", "string"}, {"default", cam_id}}}}},
+            {"actions", {{"configure", {{"params", Json_de::object()}}},
+                         {"restore",   {{"params", Json_de::object()}}}}}
+        };
+    };
+
+    // sole member: no cam pin still routes
+    {
+        FakeRegistry reg;
+        reg.adverts["perceive_front"] = perceiveAdvert("perceive_front", "front");
+        reg.owners["perceive_front"] = "AI1";
+
+        const SvRow row = actionRow("perceive.configure",
+            {{"classes", {"person"}}, {"min_conf", 0.6}});
+        const SvDispatchPlan p = svPlanActionDispatch(row, "r:1:0", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE, "cam-ns: sole member invoke");
+        CHECK(p.module_id == "AI1",                 "cam-ns: sole owner");
+        CHECK(p.invoke_ms.value("ns", "") == "perceive_front",
+                                                  "cam-ns: invoke carries resolved ns");
+        CHECK(p.invoke_ms["p"].value("min_conf", 0.0) == 0.6,
+                                                  "cam-ns: params verbatim");
+    }
+
+    // two members: the cam pin picks; no pin is ambiguous -> UNAVAILABLE
+    {
+        FakeRegistry reg;
+        reg.adverts["perceive_front"] = perceiveAdvert("perceive_front", "front");
+        reg.adverts["perceive_ir"]    = perceiveAdvert("perceive_ir", "ir");
+        reg.owners["perceive_front"] = "AI_RGB";
+        reg.owners["perceive_ir"]    = "AI_IR";
+
+        SvDispatchPlan p = svPlanActionDispatch(
+            actionRow("perceive.configure",
+                {{"classes", {"person"}}, {"min_conf", 0.6}, {"cam", "ir"}}),
+            "r:1:1", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE, "cam-ns: pin invokes");
+        CHECK(p.module_id == "AI_IR",               "cam-ns: pin picks ir owner");
+        CHECK(p.invoke_ms.value("ns", "") == "perceive_ir",
+                                                  "cam-ns: resolved ns");
+
+        p = svPlanActionDispatch(
+            actionRow("perceive.configure",
+                {{"classes", {"person"}}, {"min_conf", 0.6}}),
+            "r:1:2", reg);
+        CHECK(p.kind == SvDispatchPlanKind::UNAVAILABLE,
+                                                  "cam-ns: ambiguous without cam");
+
+        // an unknown cam resolves nowhere
+        p = svPlanActionDispatch(
+            actionRow("perceive.configure",
+                {{"classes", {"person"}}, {"min_conf", 0.6}, {"cam", "rear"}}),
+            "r:1:3", reg);
+        CHECK(p.kind == SvDispatchPlanKind::UNAVAILABLE,
+                                                  "cam-ns: unknown cam");
+
+        // an explicit perceive_<cam> name still resolves exactly
+        p = svPlanActionDispatch(
+            actionRow("perceive_front.configure", Json_de::object()),
+            "r:1:4", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE
+              && p.invoke_ms.value("ns", "") == "perceive_front",
+                                                  "cam-ns: explicit member exact");
+    }
+
+    // the bare namespace itself still wins when a module owns it
+    {
+        FakeRegistry reg;
+        reg.adverts["perceive"]       = perceiveAdvert("perceive", "");
+        reg.adverts["perceive_front"] = perceiveAdvert("perceive_front", "front");
+        reg.owners["perceive"]       = "AI0";
+        reg.owners["perceive_front"] = "AI1";
+
+        const SvDispatchPlan p = svPlanActionDispatch(
+            actionRow("perceive.configure", Json_de::object()), "r:1:5", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE
+              && p.invoke_ms.value("ns", "") == "perceive",
+                                                  "cam-ns: bare ns wins no-pin");
+
+        // capability check: a family member satisfies the bare claim
+        auto legacy_no = [](const std::string&) { return false; };
+        CHECK(svCapabilitySatisfied("perceive", reg, {}, legacy_no),
+                                                  "cam-ns: family satisfies claim");
+    }
+
+    // claim check: only a family member satisfies bare "perceive"
+    {
+        FakeRegistry reg;
+        reg.adverts["perceive_front"] = perceiveAdvert("perceive_front", "front");
+        reg.owners["perceive_front"] = "AI1";
+        auto legacy_no = [](const std::string&) { return false; };
+        CHECK(svCapabilitySatisfied("perceive", reg, {}, legacy_no),
+                                                  "cam-ns: member satisfies bare");
+        CHECK(!svCapabilitySatisfied("gpio", reg, {}, legacy_no),
+                                                  "cam-ns: unrelated ns missing");
+    }
+}
+
+
 int main ()
 {
     test_invoke_plan();
@@ -320,6 +435,7 @@ int main ()
     test_bridge_only_stub_namespaces();
     test_unavailable();
     test_capability_satisfied();
+    test_perceive_cam_namespace_resolution();
     test_tracker_resend_timeout();
     test_tracker_result_paths();
 

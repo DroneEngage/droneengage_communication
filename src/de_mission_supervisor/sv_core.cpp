@@ -5,6 +5,7 @@
 
 #include "sv_core.hpp"
 #include "sv_package_io.hpp"
+#include "inst/de_inst.hpp"
 
 using namespace de::mission_supervisor;
 
@@ -3105,7 +3106,7 @@ SvHoldDecision de::mission_supervisor::svDecideHold (const SvRow& row, const int
     {
         const int release = (int) row.extraInt("release", -1);
         if (release < 1) return d;
-        d.kind = SvHoldDecision::Kind::RELEASE;
+        d.kind = SvHoldDecision::Kind::RELEASE_HOLD;
         d.seq = release;
         return d;
     }
@@ -3482,7 +3483,7 @@ void CSupervisorCore::evaluateHolds (const int64_t now_ms, std::vector<SvCommand
     m_hold_since_ms = -1;            // no longer "waiting" for the event
     m_hold_release_mono_ms = -1;
 
-    if (d.kind == SvHoldDecision::Kind::RELEASE)
+    if (d.kind == SvHoldDecision::Kind::RELEASE_HOLD)
     {
         SvCommand go;
         go.kind = SvCmdKind::NAV_GOTO;

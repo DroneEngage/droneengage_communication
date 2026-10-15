@@ -31,7 +31,6 @@
 #include "sv_commands.hpp"
 #include "sv_evidence.hpp"
 #include "sv_cond.hpp"
-#include "inst/de_inst.hpp"
 #include "launch/sv_launch_decide.hpp"   // P4F-05: the launch envelope + route check
 
 namespace de
@@ -41,15 +40,15 @@ namespace mission_supervisor
 
 /**
  * @brief P2-06 pure hold decision: while MISSION_CURRENT == row.seq.
- *  NONE    - keep waiting (event not latched, or not at the hold)
- *  RELEASE - gate.hold -> NavGoto{seq} (the compiled release target)
- *  BRANCH  - branch.hold -> NavGoto{seq} + activate mission `mission`
+ *  NONE         - keep waiting (event not latched, or not at the hold)
+ *  RELEASE_HOLD - gate.hold -> NavGoto{seq} (the compiled release target)
+ *  BRANCH       - branch.hold -> NavGoto{seq} + activate mission `mission`
  *            (row.then_seq / row.then for the if_event path; the else
  *            path comes from the FC timeout transition, not decideHold)
  */
 struct SvHoldDecision
 {
-    enum class Kind { NONE, RELEASE, BRANCH } kind = Kind::NONE;
+    enum class Kind { NONE, RELEASE_HOLD, BRANCH } kind = Kind::NONE;
     int seq = -1;
     std::string mission;
 };

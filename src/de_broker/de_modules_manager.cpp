@@ -1273,7 +1273,10 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 const MODULE_ITEM_TYPE* sender_module = findModuleByAddress(ssock);
                 forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
                     sender_module != nullptr ? sender_module->module_id : std::string(),
-                    full_message, full_message_length);
+                    full_message, full_message_length,
+                    (cmd.contains("ed") && cmd["ed"].is_object() &&
+                     cmd["ed"].contains("cam") && cmd["ed"]["cam"].is_string())
+                        ? cmd["ed"]["cam"].get<std::string>() : std::string());
             }
         }
         break;
@@ -1681,7 +1684,10 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 const MODULE_ITEM_TYPE* sender_module = findModuleByAddress(ssock);
                 forwardEventToNamespaceOwner (cmd["d"].get<std::string>(),
                     sender_module != nullptr ? sender_module->module_id : std::string(),
-                    full_message, full_message_length);
+                    full_message, full_message_length,
+                    (cmd.contains("ed") && cmd["ed"].is_object() &&
+                     cmd["ed"].contains("cam") && cmd["ed"]["cam"].is_string())
+                        ? cmd["ed"]["cam"].get<std::string>() : std::string());
             }
         }
         break;
@@ -2425,14 +2431,23 @@ bool de::comm::CUavosModulesManager::sendIntermoduleToModule (const std::string&
  * not be the sender; a de_comm-owned namespace (the static "detect"
  * projector) is not a module and never matches.
  */
-std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::string& d, const std::string& sender_module_id)
+std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::string& d, const std::string& sender_module_id,
+                                                                const std::string& cam)
 {
     // caller holds g_i_mutex (or races a registration harmlessly)
     return mission_supervisor::bus::evLocalForwardTarget(
         d, sender_module_id,
-        [](const std::string& ns)
+        [cam](const std::string& ns)
         {
-            return CCapabilityRegistry::getInstance().ownerModule(ns);
+            CCapabilityRegistry& registry = CCapabilityRegistry::getInstance();
+            const std::string owner = registry.ownerModule(ns);
+            if (!owner.empty()) return owner;
+            // MP-0215: perceive adverts are per-camera (perceive_<cam_id>,
+            // MP-0214) - a bare perceive.* resolves to the cam-matched
+            // member, or to the sole member when no cam pins it
+            if (ns != "perceive") return std::string();
+            const std::string resolved = registry.resolveCamNamespace(ns, cam);
+            return resolved.empty() ? std::string() : registry.ownerModule(resolved);
         },
         [this](const std::string& module_id)
         {
@@ -2459,11 +2474,12 @@ std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::strin
  * fresh CMD_COMM_INDIVIDUAL envelope).
  */
 void de::comm::CUavosModulesManager::forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
-                                                                   const char * message, const std::size_t datalength)
+                                                                   const char * message, const std::size_t datalength,
+                                                                   const std::string& cam)
 {
     const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
 
-    const std::string target = eventForwardTarget(d, sender_module_id);
+    const std::string target = eventForwardTarget(d, sender_module_id, cam);
     if (target.empty()) return ;
 
     if (forwardEventToModule(target, message, datalength))
@@ -2507,7 +2523,9 @@ void de::comm::CUavosModulesManager::forwardOperatorEventToOwner (const std::str
         TYPE_AndruavMessage_Sync_EventFire, event_msg);
     const std::string text = json_msg.dump();
 
-    forwardEventToNamespaceOwner(d, std::string(), text.c_str(), text.length());
+    forwardEventToNamespaceOwner(d, std::string(), text.c_str(), text.length(),
+        (payload.contains("cam") && payload["cam"].is_string())
+            ? payload["cam"].get<std::string>() : std::string());
 }
 
 

@@ -54,6 +54,9 @@ std::vector<std::string> de::mission_supervisor::svModuleClassesForCapability (c
     if (capability == "sdr")            return {"sdr"};
     if (capability == "sound")          return {"snd"};
     if (capability == "visual_tracker") return {"trk"};
+    // MP-0215: the 'perceive' namespace - de_perceive (ai_rec) or an
+    // IR-camera module (ir) may own it
+    if (capability == "perceive")       return {"ai_rec", "ir"};
     return {};
 }
 

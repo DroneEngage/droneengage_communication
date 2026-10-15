@@ -393,7 +393,7 @@ bool test_p206_decide_hold ()
     ASSERT_TRUE(svDecideHold(gate, 3, false).kind == SvHoldDecision::Kind::NONE);
     // at the hold and latched -> RELEASE 5
     SvHoldDecision d = svDecideHold(gate, 3, true);
-    ASSERT_TRUE(d.kind == SvHoldDecision::Kind::RELEASE);
+    ASSERT_TRUE(d.kind == SvHoldDecision::Kind::RELEASE_HOLD);
     ASSERT_EQ(d.seq, 5);
 
     // missing release target -> NONE

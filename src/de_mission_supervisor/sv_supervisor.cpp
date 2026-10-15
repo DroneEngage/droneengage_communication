@@ -21,6 +21,8 @@ class SvCapRegistryView final : public ISvCapRegistryView
         { return de::comm::CCapabilityRegistry::getInstance().ownerModule(ns); }
         Json_de advertOf (const std::string& ns) const override
         { return de::comm::CCapabilityRegistry::getInstance().advertOf(ns); }
+        std::vector<std::string> namespaces () const override
+        { return de::comm::CCapabilityRegistry::getInstance().namespaces(); }
 };
 
 // TASK-PF-01: the view is stateless (a live read of the registry
@@ -1022,6 +1024,14 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         const Json_de payload = (cmd.contains("payload") && cmd["payload"].is_object())
                               ? cmd["payload"] : Json_de::object();
         const std::string event_name = cmd["event"].get<std::string>();
+        // MP-0215: journal operator perception overrides with provenance
+        // (the mission-side journal entries name the step; this names
+        // the operator)
+        if (event_name == "perceive.configure" || event_name == "perceive.restore"
+            || event_name.compare(0, 9, "perceive_") == 0)
+        {
+            journalAppend("OP " + event_name + " " + payload.dump());
+        }
         // GE-06: the module leg runs before the supervisor delivery and
         // with or without a v2 package - the namespace owner gets the
         // fire itself.

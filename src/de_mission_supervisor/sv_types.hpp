@@ -192,19 +192,27 @@ enum class SvSensorStepKind
     DO,         // {do:"ns.act", with, timeout, on_error} - capability invoke
     GATE,       // {event, timeout, on_timeout} - edge-triggered wait (S8)
     BRANCH,     // {event, timeout, then, else} - edge-triggered fork
-    EMIT        // {event, payload?, payload_from?} - report (S9)
+    EMIT,       // {event, payload?, payload_from?} - report (S9)
+    // MP-0215 (de.package/2.5): {k:"perceive", classes, min_conf, cam?,
+    // timeout, on_error} - dispatches perceive.configure like a DO and
+    // leaves a scope flag on the slot so the pass exit restores the
+    // unit default once (perceive.restore)
+    PERCEIVE
 };
 
-// one sensor-mission step (compiler writes "k":"do"|"gate"|"branch"|"emit")
+// one sensor-mission step (compiler writes
+// "k":"do"|"gate"|"branch"|"emit"|"perceive")
 struct SvSensorStep
 {
     std::string id;
     SvSensorStepKind kind = SvSensorStepKind::EMIT;   // wire "k"
 
-    std::string action;             // DO: "<ns>.<act>"
-    Json_de     with;               // DO params
-    double      timeout_s = 10;     // DO/GATE/BRANCH (S11: always bounded)
-    std::string on_error;           // DO: "continue" | "end" (default "end")
+    std::string action;             // DO: "<ns>.<act>" ; PERCEIVE:
+                                    // "perceive.configure" (parsed from the
+                                    // step's classes/min_conf/cam into `with`)
+    Json_de     with;               // DO/PERCEIVE params
+    double      timeout_s = 10;     // DO/PERCEIVE/GATE/BRANCH (S11: always bounded)
+    std::string on_error;           // DO/PERCEIVE: "continue" | "end" (default "end")
     std::string on_timeout;         // GATE: "continue" | "end" (default "continue")
     std::string event;              // GATE/BRANCH awaited event; EMIT event name
     std::string then_mission;       // BRANCH targets ("standby" = end pass)

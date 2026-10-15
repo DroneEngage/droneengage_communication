@@ -95,6 +95,14 @@ struct SvSensorSlot
     int64_t         pass_started_ms = -1;       // repeat pacing base (S10)
     int64_t         repeat_at_ms = -1;          // WAIT_REPEAT wake time
     bool            exit_done = false;          // on_exit already dispatched
+    // MP-0215: a perceive step dispatched perceive.configure this pass -
+    // the pass exit (on_exit time) sends perceive.restore once and the
+    // journal line names the step that installed the scope. perceive_cam
+    // keeps the step's cam pin so the restore routes to the same
+    // perceive_<cam_id> namespace the configure resolved to
+    bool            perceive_scope = false;
+    std::string     perceive_step;
+    std::string     perceive_cam;
     // P4A-10: a waiting cond gate's armed release deadline (the
     // supervisor's 20 ms wake target) + the cursor TIME_GATE_UNARMED
     // was already journaled for

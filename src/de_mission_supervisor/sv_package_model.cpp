@@ -302,6 +302,38 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
             s.payload = j["payload"];
         s.payload_from = optString(j, "payload_from", "");
     }
+    else if (k == "perceive")
+    {
+        // MP-0215 (de.package/2.5): the step-scoped detector override.
+        // The step dispatches perceive.configure with the compiled params
+        // and marks the slot's scope - the pass exit restores the unit
+        // default (perceive.restore) via dispatchOnExit.
+        s.kind = SvSensorStepKind::PERCEIVE;
+        s.action = "perceive.configure";
+        Json_de params = Json_de::object();
+        if (!j.contains("classes") || !j["classes"].is_array() ||
+            j["classes"].empty())
+            fail(path, "a perceive step needs a non-empty 'classes' array");
+        for (const Json_de& c : j["classes"])
+            if (!c.is_string() || c.get<std::string>().empty())
+                fail(path, "'classes' items must be non-empty strings");
+        params["classes"] = j["classes"];
+        if (!j.contains("min_conf") || !j["min_conf"].is_number())
+            fail(path, "a perceive step needs a number 'min_conf'");
+        const double min_conf = j["min_conf"].get<double>();
+        if (min_conf < 0.0 || min_conf > 1.0)
+            fail(path, "'min_conf' must be in [0, 1]");
+        params["min_conf"] = min_conf;
+        if (j.contains("cam") && j["cam"].is_string() &&
+            !j["cam"].get<std::string>().empty())
+            params["cam"] = j["cam"];
+        s.with = params;
+        s.timeout_s = optNumber(j, "timeout", 10);
+        if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
+        s.on_error = optString(j, "on_error", "end");
+        if (s.on_error != "continue" && s.on_error != "end")
+            fail(path, "unknown on_error '" + s.on_error + "'");
+    }
     else
         fail(path, "unknown step kind '" + k + "'");
     return s;
@@ -519,12 +551,15 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // package carries fleet metadata only when the op uses 4A features)
     // B4-02: 2.4 adds fleet.event_target_classes - a 2.4 package always
     // carries fleet metadata (the schema exists for that key)
+    // MP-0215: 2.5 adds sensor 'perceive' steps; like 2.3 it may or may
+    // not carry fleet metadata (op_hash is always emitted, fleet only
+    // when the op uses a fleet feature)
     if (schema != "de.package/2" && schema != "de.package/2.1" &&
         schema != "de.package/2.2" && schema != "de.package/2.3" &&
-        schema != "de.package/2.4")
+        schema != "de.package/2.4" && schema != "de.package/2.5")
         fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
-             "'de.package/2.2', 'de.package/2.3' or 'de.package/2.4', got '"
-             + schema + "'");
+             "'de.package/2.2', 'de.package/2.3', 'de.package/2.4' or "
+             "'de.package/2.5', got '" + schema + "'");
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");
@@ -538,7 +573,9 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     const bool fleet_schema = (schema == "de.package/2.2") ||
         (schema == "de.package/2.3" &&
          (j.contains("op_hash") || j.contains("fleet"))) ||
-        (schema == "de.package/2.4");
+        (schema == "de.package/2.4") ||
+        (schema == "de.package/2.5" &&
+         (j.contains("op_hash") || j.contains("fleet")));
     if (fleet_schema)
     {
         pkg.has_fleet = true;
@@ -653,7 +690,10 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // B4-02: 2.4 exists for fleet.event_target_classes - it reads the
     // same op metadata, but `templates` stays optional on it (a
     // classes-only op emits none), parsed only when the key is present.
-    if (schema == "de.package/2.3" || schema == "de.package/2.4")
+    // MP-0215: a 2.5 package can carry templates too (the schema bumps
+    // over 2.3/2.4 features) - the 2.3-required rule stays 2.3-only
+    if (schema == "de.package/2.3" || schema == "de.package/2.4" ||
+        schema == "de.package/2.5")
     {
         if (schema == "de.package/2.3" &&
             (!j.contains("templates") || !j["templates"].is_object() ||

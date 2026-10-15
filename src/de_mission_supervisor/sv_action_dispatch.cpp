@@ -15,6 +15,42 @@ using namespace de::mission_supervisor;
 static constexpr int64_t SV_INVOKE_GRACE_MS = 2000;
 
 
+std::string ISvCapRegistryView::resolveCamNamespace (const std::string& base_ns,
+                                                     const std::string& cam) const
+{
+    const std::string family_prefix = base_ns + '_';
+    std::vector<std::string> family;
+    for (const std::string& n : namespaces())
+    {
+        if (n == base_ns || n.compare(0, family_prefix.size(), family_prefix) == 0)
+            family.push_back(n);
+    }
+    if (family.empty()) return std::string();
+
+    if (!cam.empty())
+    {
+        // the member whose advertised cam_id matches the pin
+        for (const std::string& n : family)
+        {
+            const Json_de advert = advertOf(n);
+            const Json_de state = advert.is_object()
+                                ? advert.value("state", Json_de()) : Json_de();
+            const std::string cam_id =
+                (state.is_object() && state.contains("cam_id") &&
+                 state["cam_id"].is_object())
+                    ? state["cam_id"].value("default", "") : "";
+            if (cam_id == cam) return n;
+        }
+        return std::string();
+    }
+
+    // no cam pin: the bare namespace wins; a sole member is unambiguous
+    if (!ownerModule(base_ns).empty()) return base_ns;
+    if (family.size() == 1) return family[0];
+    return std::string();
+}
+
+
 static std::string svActionLabel (const SvRow& row)
 {
     return row.extraString("do");
@@ -36,15 +72,28 @@ SvDispatchPlan de::mission_supervisor::svPlanActionDispatch (
                          ? row.extra["with"] : Json_de::object();
 
     // 1. registry-backed invoke (a module advertised <ns>.<act>)
-    if (!ns.empty() && !act.empty() && registry.hasAction(ns, act))
+    const std::string cam =
+        (params.contains("cam") && params["cam"].is_string())
+            ? params["cam"].get<std::string>() : std::string();
+    const std::string resolved_ns = (!ns.empty() && !act.empty())
+        // MP-0215: cam-scoped families (perceive_<cam_id>) make the bare
+        // "perceive" a family name - resolve to the cam-pinned or sole
+        // member when the exact namespace is absent
+        ? registry.resolveCamNamespace(ns, cam)
+        : std::string();
+    const std::string invoke_ns =
+        (!resolved_ns.empty() && registry.hasAction(resolved_ns, act))
+            ? resolved_ns : ns;
+    if (!ns.empty() && !act.empty() && !resolved_ns.empty()
+        && registry.hasAction(resolved_ns, act))
     {
         plan.kind      = SvDispatchPlanKind::INVOKE;
-        plan.module_id = registry.ownerModule(ns);
+        plan.module_id = registry.ownerModule(resolved_ns);
 
         // advert timeout_s bounds the result wait; absent -> 10 s. Found by
         // name or deprecated_alias; rounded UP to whole seconds (a 0.5 s
         // timeout must not become a 0 s deadline)
-        const Json_de advert = registry.advertOf(ns);
+        const Json_de advert = registry.advertOf(resolved_ns);
         int timeout_s = 10;
         const Json_de* a = de::comm::capFindAction(advert, act);
         if (a != nullptr && a->is_object() && a->contains("timeout_s")
@@ -57,7 +106,7 @@ SvDispatchPlan de::mission_supervisor::svPlanActionDispatch (
 
         plan.invoke_ms = {
             {"id",  action_id},
-            {"ns",  ns},
+            {"ns",  invoke_ns},
             {"act", act},
             {"p",   params},
             {"dl",  (double) timeout_s}
@@ -89,8 +138,11 @@ bool de::mission_supervisor::svCapabilitySatisfied (
         const std::function<bool(const std::string& cls)>& legacy_class_present,
         const std::function<bool(const std::string& cls)>& any_class_present)
 {
-    // an advertised namespace satisfies the requirement directly
+    // an advertised namespace satisfies the requirement directly; a
+    // cam-scoped family member (perceive_<cam_id>, MP-0214) satisfies the
+    // bare family name (MP-0215)
     if (!registry.ownerModule(ns).empty()) return true;
+    if (!registry.resolveCamNamespace(ns, "").empty()) return true;
 
     // bridge-only: any live module of the class serves it, advertising or not
     if (svIsBridgeOnlyNamespace(ns) && any_class_present)

@@ -40,6 +40,20 @@ class ISvCapRegistryView
         virtual bool        hasAction   (const std::string& ns, const std::string& act) const = 0;
         virtual std::string ownerModule (const std::string& ns) const = 0;
         virtual Json_de     advertOf    (const std::string& ns) const = 0;
+        /// every registered namespace name (MP-0215: cam-scoped families
+        /// like perceive_<cam_id> resolve through enumeration)
+        virtual std::vector<std::string> namespaces () const = 0;
+
+        /**
+         * MP-0214/MP-0215: a cam-scoped namespace family advertises as
+         * `base_ns` or `base_ns_<cam_id>`. Resolve a bare `base_ns` to the
+         * concrete member: a non-empty `cam` picks the member whose
+         * advert state.cam_id matches; an empty `cam` picks `base_ns`
+         * itself when registered, else the family's sole member.
+         * "" = no member / ambiguous without a cam pin.
+         */
+        std::string resolveCamNamespace (const std::string& base_ns,
+                                         const std::string& cam) const;
 };
 
 enum class SvDispatchPlanKind

@@ -22,6 +22,7 @@
  */
 
 #include "sv_supervisor_internal.hpp"
+#include "../inst/de_inst.hpp"
 
 
 // ---------------------------------------------------------------- raise

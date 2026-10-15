@@ -327,8 +327,11 @@ $(SV_DISPATCH_TEST_OBJECTS): $(SV_DISPATCH_TEST_SOURCES)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SV_DISPATCH_TEST_SOURCES)
 
 # the sensor lane + the package model (SvPackage copy ctor / indexes);
-# cap_schema.o resolves the PF-01 claim flags through capFindAction
-$(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o cap_schema.o $(SV_SENSOR_TEST_OBJECTS)
+# cap_schema.o resolves the PF-01 claim flags through capFindAction;
+# sv_action_dispatch.o provides ISvCapRegistryView::resolveCamNamespace
+# (MP-0215 perceive_<cam> claim routing) - its own planner's
+# svBuildActionCommand ref is served by sv_action_bridge_dsp.o
+$(SV_SENSOR_TARGET): $(SV_SENSOR_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o cap_schema.o sv_action_dispatch.o sv_action_bridge_dsp.o $(SV_SENSOR_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 sv_sensor_lane.o: $(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp

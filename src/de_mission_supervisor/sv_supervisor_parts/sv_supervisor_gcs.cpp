@@ -174,7 +174,7 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         if (!m_core.hasPackage())
         {
-            refuseAction("plan", "no v2 package loaded", target);
+            errorToGcs("plan: no v2 package loaded");
             return;
         }
         const SvPackage& pkg = m_core.package();
@@ -197,7 +197,7 @@ void CSupervisor::sendPlan (const std::string& target, const std::string& missio
         const auto mit = pkg.missions.find(id);
         if (mit == pkg.missions.end())
         {
-            refuseAction("plan", "package has no missions", target);
+            errorToGcs("plan: package has no missions");
             return;
         }
         const SvMission& m = mit->second;

@@ -801,7 +801,11 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
         a == "guided_end" || a == "clear" || a == "end_mission")
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        m_core.clearActionError();
+        if (m_core.hasActionError())
+        {
+            m_core.clearActionError();
+            m_status_dirty = true;
+        }
     }
 
     // P6-07 (U5): every mutating operator input is audited here, before
@@ -1153,7 +1157,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     }
     else
     {
-        refuseAction(a, "unknown supervisor action", sender);
+        refuseAction(a, "unknown supervisor action '" + a + "'", sender);
         return;
     }
 

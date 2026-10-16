@@ -28,6 +28,27 @@ namespace
                            {"actions", {"pause_telemetry", "resume_telemetry", "make_swarm"}}}},
         };
     }
+
+    /**
+     * @brief `base_ns` + "_" + `cam` normalized exactly like
+     * de::perceive::perceiveNamespace(): lower-cased, every char outside
+     * [a-z0-9_] mapped to '_', capped at CAP_NAME_MAX_LEN. An empty `cam`
+     * gives `base_ns` itself.
+     */
+    std::string camScopedNamespace (const std::string& base_ns, const std::string& cam)
+    {
+        std::string ns = base_ns;
+        if (cam.empty()) return ns;
+        ns += '_';
+        for (const char c : cam)
+        {
+            if (ns.size() >= CAP_NAME_MAX_LEN) break;
+            const char l = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            const bool ok = (l >= 'a' && l <= 'z') || (l >= '0' && l <= '9') || l == '_';
+            ns += ok ? l : '_';
+        }
+        return ns;
+    }
 }
 
 
@@ -530,7 +551,14 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
 
     if (!cam.empty())
     {
-        // the member whose cam_id matches the pin - live state wins,
+        // both sides normalized like perceiveNamespace(): the pin may be
+        // the raw cam_id in any case/'.'/'-' form or the namespace suffix
+        const std::string target = camScopedNamespace(base_ns, cam);
+        for (const std::string& n : family)
+        {
+            if (n == target) return n;
+        }
+        // else the member whose cam_id matches the pin - live state wins,
         // the advert's declared cam_id is the fallback
         for (const std::string& n : family)
         {
@@ -538,7 +566,8 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
             if (sit != m_state.end() && sit->second.is_object())
             {
                 const Json_de live = sit->second.value("cam_id", Json_de());
-                if (live.is_string() && live.get<std::string>() == cam) return n;
+                if (live.is_string() && !live.get<std::string>().empty() &&
+                    camScopedNamespace(base_ns, live.get<std::string>()) == target) return n;
             }
             const auto eit = m_entries.find(n);
             if (eit == m_entries.end()) continue;
@@ -549,7 +578,7 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
                 (state.is_object() && state.contains("cam_id") &&
                  state["cam_id"].is_object())
                     ? state["cam_id"].value("default", "") : "";
-            if (cam_id == cam) return n;
+            if (!cam_id.empty() && camScopedNamespace(base_ns, cam_id) == target) return n;
         }
         return std::string();
     }
@@ -558,6 +587,26 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
     if (m_entries.find(base_ns) != m_entries.end()) return base_ns;
     if (family.size() == 1) return family[0];
     return std::string();
+}
+
+
+std::string de::comm::CCapabilityRegistry::eventOwnerModule (
+        const std::string& ns, const std::string& cam) const
+{
+    // MP-0215: perceive adverts are per-camera (perceive_<cam_id>,
+    // MP-0214) - a cam-pinned bare perceive.* reaches only the cam-matched
+    // member (never the bare owner unless its cam_id matches); without a
+    // pin the bare owner, else the sole member
+    if (ns == "perceive" && !cam.empty())
+    {
+        const std::string resolved = resolveCamNamespace(ns, cam);
+        return resolved.empty() ? std::string() : ownerModule(resolved);
+    }
+    const std::string owner = ownerModule(ns);
+    if (!owner.empty()) return owner;
+    if (ns != "perceive") return std::string();
+    const std::string resolved = resolveCamNamespace(ns, std::string());
+    return resolved.empty() ? std::string() : ownerModule(resolved);
 }
 
 

@@ -480,6 +480,88 @@ bool test_perceive_advert ()
 }
 
 
+static std::string perceiveAdvert (const std::string& ns, const std::string& cam_id)
+{
+    Json state = {{"classes", {{"type","array"},{"items",{{"type","string"}}},{"default",{"car"}}}}};
+    if (!cam_id.empty()) state["cam_id"] = {{"type","string"},{"default",cam_id}};
+    return Json{{"schema","de.cap/1"},{"ns",ns},{"module","de_perceive"},{"ver","1.0"},
+                {"state", state}}.dump();
+}
+
+
+static void addPerceiver (CCapabilityRegistry& reg, const std::string& module,
+                          const std::string& ns, const std::string& cam_id)
+{
+    const std::string adv = perceiveAdvert(ns, cam_id);
+    reg.onModuleCaps(module, Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+}
+
+
+bool test_perceive_cam_routing ()
+{
+    std::cout << "Testing: MP-0215 cam-scoped perceive event routing (resolveCamNamespace / eventOwnerModule)..." << std::endl;
+    CCapabilityRegistry& reg = CCapabilityRegistry::getInstance();
+
+    // empty registry: nothing resolves
+    wire(reg);
+    ASSERT_TRUE(reg.resolveCamNamespace("perceive", "").empty());
+    ASSERT_TRUE(reg.resolveCamNamespace("perceive", "DE-TRK").empty());
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "DE-TRK").empty());
+
+    // single member: no pin -> the sole member; matching pin -> it;
+    // a miss -> none (never the sole member by default)
+    addPerceiver(reg, "mod1", "perceive_de_trk", "DE-TRK");
+    ASSERT_EQ(reg.resolveCamNamespace("perceive", ""), "perceive_de_trk");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", ""), "mod1");
+    ASSERT_EQ(reg.resolveCamNamespace("perceive", "DE-TRK"), "perceive_de_trk");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "DE-TRK"), "mod1");
+    ASSERT_TRUE(reg.resolveCamNamespace("perceive", "cam9").empty());
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "cam9").empty());
+
+    // pin normalized like perceiveNamespace(): case, '.'/'-' forms and the
+    // namespace suffix all reach the same member
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "de-trk"), "mod1");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "De.Trk"), "mod1");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "de_trk"), "mod1");
+
+    // several members: the pin picks its member; no pin is ambiguous ->
+    // deterministic drop, never fan-out
+    addPerceiver(reg, "mod2", "perceive_de_thermal", "DE-THERMAL");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "DE-TRK"), "mod1");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "DE-THERMAL"), "mod2");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "de.thermal"), "mod2");
+    ASSERT_TRUE(reg.resolveCamNamespace("perceive", "").empty());
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "").empty());
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "cam9").empty());
+
+    // live state cam_id wins over the namespace name: a member re-pointed
+    // at another camera is matched by its published cam_id
+    reg.onModuleState("mod2", Json{{"ns","perceive_de_thermal"},{"s",{{"cam_id","IR-2"}}}});
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "ir-2"), "mod2");
+
+    // bare plus member: no pin -> the bare owner; a pin -> only the
+    // cam-matched member, never the bare owner; a miss -> none
+    addPerceiver(reg, "mod3", "perceive", "");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", ""), "mod3");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "DE-TRK"), "mod1");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "DE-THERMAL"), "mod2");
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "cam9").empty());
+
+    // a cam-scoped namespace named directly routes to its owner; other
+    // namespaces route exactly as before, the cam ignored
+    ASSERT_EQ(reg.eventOwnerModule("perceive_de_trk", ""), "mod1");
+    ASSERT_EQ(reg.eventOwnerModule("perceive_de_trk", "DE-THERMAL"), "mod1");
+    const std::string adv = advertOf("tracker", "mod4");
+    reg.onModuleCaps("mod4", Json{{"caps", {adv}}, {"ch", de::comm::capAdvertHash({adv})}}, 0);
+    ASSERT_EQ(reg.eventOwnerModule("tracker", ""), "mod4");
+    ASSERT_EQ(reg.eventOwnerModule("tracker", "DE-TRK"), "mod4");
+    ASSERT_TRUE(reg.eventOwnerModule("nosuch", "DE-TRK").empty());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_event_pattern_adverts ()
 {
     std::cout << "Testing: PF-02 adverts (resources + event_patterns) register..." << std::endl;
@@ -644,6 +726,7 @@ int main ()
     if (!test_has_action_deprecated_alias())  return 1;
     if (!test_owner_death_refetches_only_clashed()) return 1;
     if (!test_perceive_advert())            return 1;
+    if (!test_perceive_cam_routing())       return 1;
     if (!test_event_pattern_adverts())      return 1;
     if (!test_camera_cam_id_map())          return 1;
     if (!test_camera_overlay_route())       return 1;

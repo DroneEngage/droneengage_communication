@@ -97,6 +97,12 @@ class CCapabilityRegistry
         /// registered, else the family's sole member. "" = none/ambiguous.
         std::string              resolveCamNamespace (const std::string& base_ns,
                                                       const std::string& cam) const;
+        /// MP-0215: owner module a locally forwarded event on `ns` goes to
+        /// ("" = none) - a bare "perceive" with a non-empty `cam` resolves
+        /// via resolveCamNamespace only; otherwise the namespace owner,
+        /// falling back to the perceive family's sole member.
+        std::string              eventOwnerModule (const std::string& ns,
+                                                   const std::string& cam) const;
         /// module sent a `ch` (owns an entry or a fetch is pending) - a
         /// Phase-3 module; legacy modules report false (P3-03 requires check)
         bool                     moduleAdvertised (const std::string& module_id) const;

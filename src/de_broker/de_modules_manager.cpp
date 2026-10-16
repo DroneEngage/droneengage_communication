@@ -2439,15 +2439,7 @@ std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::strin
         d, sender_module_id,
         [cam](const std::string& ns)
         {
-            CCapabilityRegistry& registry = CCapabilityRegistry::getInstance();
-            const std::string owner = registry.ownerModule(ns);
-            if (!owner.empty()) return owner;
-            // MP-0215: perceive adverts are per-camera (perceive_<cam_id>,
-            // MP-0214) - a bare perceive.* resolves to the cam-matched
-            // member, or to the sole member when no cam pins it
-            if (ns != "perceive") return std::string();
-            const std::string resolved = registry.resolveCamNamespace(ns, cam);
-            return resolved.empty() ? std::string() : registry.ownerModule(resolved);
+            return CCapabilityRegistry::getInstance().eventOwnerModule(ns, cam);
         },
         [this](const std::string& module_id)
         {

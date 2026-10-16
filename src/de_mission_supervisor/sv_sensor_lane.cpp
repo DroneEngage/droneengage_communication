@@ -1116,7 +1116,7 @@ bool CSensorLane::endPass (const int slot_index, const int64_t now_ms,
 }
 
 
-void CSensorLane::dispatchOnExit (const SvSensorSlot& s,
+void CSensorLane::dispatchOnExit (SvSensorSlot& s,
                                   std::vector<SvCommand>& cmds)
 {
     if (s.mission == nullptr) return;
@@ -1157,6 +1157,9 @@ void CSensorLane::dispatchOnExit (const SvSensorSlot& s,
                 " perceive restore (scope " +
                 (s.perceive_step.empty() ? "?" : s.perceive_step) +
                 ") id=" + c.action_id));
+        // sent: a resumed pass that exits before re-configuring must not
+        // send a stray restore
+        s.perceive_scope = false;
     }
 }
 

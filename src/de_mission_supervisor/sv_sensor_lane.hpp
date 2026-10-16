@@ -240,7 +240,7 @@ class CSensorLane
         bool endPass (const int slot_index, const int64_t now_ms,
                       std::vector<SvCommand>& cmds);
         /// dispatch every on_exit action; ids run_id:s:<m>:<act>:x<i>
-        void dispatchOnExit (const SvSensorSlot& s,
+        void dispatchOnExit (SvSensorSlot& s,
                              std::vector<SvCommand>& cmds);
         /// a branch target: sensor mission -> onActivate with the event
         /// payload; flight mission -> NAV_ACTIVATE for the nav lane;

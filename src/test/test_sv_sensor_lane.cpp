@@ -1995,6 +1995,177 @@ bool test_perceive_repeat_and_persist ()
     return true;
 }
 
+static int countAction (const std::vector<SvCommand>& cmds,
+                        const std::string& action)
+{
+    int n = 0;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::DISPATCH_ACTION && c.action == action) ++n;
+    return n;
+}
+
+static const SvCommand* firstAction (const std::vector<SvCommand>& cmds,
+                                     const std::string& action)
+{
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::DISPATCH_ACTION && c.action == action)
+            return &c;
+    return nullptr;
+}
+
+
+// one exit path of a perceive scope on a non-empty cam: exactly one
+// configure carrying the cam, exactly one restore routed to that cam,
+// journal naming the installing step
+static bool perceiveExitCase (const std::string& how)
+{
+    SvMission m = sensorMission("w", 1,
+        {perceiveStep("pstep", {"person"}, 0.6, "camA", 10),
+         gateStep("g", "ev.x", 600, "end")},
+        {"perceive"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    ASSERT_EQ(countAction(cmds, "perceive.configure"), 1);
+    const SvCommand* cfg = firstAction(cmds, "perceive.configure");
+    ASSERT_EQ(cfg->with["cam"], "camA");
+    ASSERT_EQ(cfg->with["classes"][0], "person");
+    ASSERT_EQ(cfg->with["min_conf"], 0.6);
+    const std::string cam = cfg->with["cam"].get<std::string>();
+
+    if (how == "abort")
+        cmds = lane.onActionResult("run1:s:w:1:0", false, "cam gone", 100);
+    else
+    {
+        lane.onActionResult("run1:s:w:1:0", true, "", 100);
+        if (how == "end")
+            cmds = lane.onEvent("ev.x", Json::object(), "test", 200);
+        else if (how == "op_end")
+            cmds = lane.onEvent("sys.op_end", Json::object(), "self", 200);
+        else if (how == "run_stop")
+            cmds = lane.onRunStop("test");
+        else if (how == "end_mission")
+            cmds = lane.onEndMission("w", 200);
+        else
+            ASSERT_TRUE(false);
+    }
+    ASSERT_EQ(countAction(cmds, "perceive.restore"), 1);
+    const SvCommand* rst = firstAction(cmds, "perceive.restore");
+    ASSERT_EQ(rst->with["cam"].get<std::string>(), cam);
+    ASSERT_TRUE(hasJournalContaining(cmds, "perceive restore (scope pstep)"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a second sweep finds no slots - never a second restore
+    ASSERT_EQ(countAction(lane.onRunStop("again"), "perceive.restore"), 0);
+    return true;
+}
+
+
+bool test_perceive_restore_exactly_once_same_cam ()
+{
+    std::cout << "Testing: MP-0215 restore exactly once, same cam, step id journaled..." << std::endl;
+
+    const char* paths[] = {"end", "abort", "op_end", "run_stop", "end_mission"};
+    for (const char* how : paths)
+    {
+        std::cout << "  path " << how << std::endl;
+        if (!perceiveExitCase(how)) return false;
+    }
+
+    // suspension: exactly one restore to the same cam, step id journaled
+    SvMission lo = sensorMission("lo", 1,
+        {perceiveStep("pstep", {"person"}, 0.6, "camA", 600)},
+        {"perceive"});
+    SvMission hi = sensorMission("hi", 5,
+        {gateStep("g", "ev.y", 60, "end")}, {"perceive"});
+    SvPackage pkg = makePkg({lo, hi});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo suspended - claim lost to hi"));
+    ASSERT_EQ(countAction(cmds, "perceive.restore"), 1);
+    ASSERT_EQ(firstAction(cmds, "perceive.restore")->with["cam"], "camA");
+    ASSERT_TRUE(hasJournalContaining(cmds, "perceive restore (scope pstep)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_perceive_suspend_resume_exit ()
+{
+    std::cout << "Testing: MP-0215 suspend -> resume -> exit sends no stray restore..." << std::endl;
+
+    // perceive is NOT the first step, so a resumed pass (restarts at
+    // step 0) can exit before it re-configures
+    SvMission lo = sensorMission("lo", 1,
+        {gateStep("g0", "ev.x", 600, "end"),
+         perceiveStep("pstep", {"person"}, 0.6, "camA", 600),
+         gateStep("g1", "ev.z", 600, "end")},
+        {"perceive"});
+    SvMission hi = sensorMission("hi", 5,
+        {gateStep("g", "ev.y", 60, "end")}, {"perceive"});
+    SvPackage pkg = makePkg({lo, hi});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds =
+        lane.onEvent("ev.x", Json::object(), "test", 100);
+    const SvCommand* cfg = firstAction(cmds, "perceive.configure");
+    ASSERT_TRUE(cfg != nullptr);
+    lane.onActionResult(cfg->action_id, true, "", 150);
+    ASSERT_TRUE(lane.slots()[0].perceive_scope);
+
+    // suspended by hi: one restore, scope consumed
+    cmds = lane.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 200);
+    ASSERT_EQ(countAction(cmds, "perceive.restore"), 1);
+    ASSERT_TRUE(!lane.slots()[0].perceive_scope);
+
+    // hi times out -> lo resumes at step 0 (gate g0, no configure yet)
+    cmds = lane.onTick(200 + 60001);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: lo resumed - claims free"));
+    ASSERT_EQ(countAction(cmds, "perceive.configure"), 0);
+    ASSERT_EQ(lane.slotCount(), 1);
+    ASSERT_TRUE(!lane.slots()[0].perceive_scope);
+
+    // exits before re-configuring: no stray restore
+    std::vector<SvCommand> stop = lane.onRunStop("test");
+    ASSERT_EQ(countAction(stop, "perceive.restore"), 0);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // variant: resume, re-configure, exit -> exactly one restore
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg);
+    lane2.onRunStart("run2", 0);
+    lane2.onActivate(pkg.missions.at("lo"), "manual", Json::object(), 0);
+    cmds = lane2.onEvent("ev.x", Json::object(), "test", 100);
+    cfg = firstAction(cmds, "perceive.configure");
+    ASSERT_TRUE(cfg != nullptr);
+    lane2.onActionResult(cfg->action_id, true, "", 150);
+    lane2.onActivate(pkg.missions.at("hi"), "manual", Json::object(), 200);
+    lane2.onTick(200 + 60001);
+    cmds = lane2.onEvent("ev.x", Json::object(), "test", 70000);
+    cfg = firstAction(cmds, "perceive.configure");
+    ASSERT_TRUE(cfg != nullptr);
+    lane2.onActionResult(cfg->action_id, true, "", 70100);
+    ASSERT_TRUE(lane2.slots()[0].perceive_scope);
+    stop = lane2.onRunStop("test");
+    ASSERT_EQ(countAction(stop, "perceive.restore"), 1);
+    ASSERT_EQ(firstAction(stop, "perceive.restore")->with["cam"], "camA");
+    ASSERT_TRUE(hasJournalContaining(stop, "perceive restore (scope pstep)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
 
 int main ()
 {
@@ -2038,6 +2209,8 @@ int main ()
     if (!test_perceive_configure_restore())  return 1;
     if (!test_perceive_abort_and_suspend())  return 1;
     if (!test_perceive_repeat_and_persist()) return 1;
+    if (!test_perceive_restore_exactly_once_same_cam()) return 1;
+    if (!test_perceive_suspend_resume_exit()) return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

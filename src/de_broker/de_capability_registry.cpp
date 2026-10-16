@@ -558,8 +558,8 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
         {
             if (n == target) return n;
         }
-        // else the member whose cam_id matches the pin - live state wins,
-        // the advert's declared cam_id is the fallback
+        // else the member whose cam_id matches the pin - live state wins
+        // over the advert's declared cam_id across the whole family
         for (const std::string& n : family)
         {
             const auto sit = m_state.find(n);
@@ -569,6 +569,9 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
                 if (live.is_string() && !live.get<std::string>().empty() &&
                     camScopedNamespace(base_ns, live.get<std::string>()) == target) return n;
             }
+        }
+        for (const std::string& n : family)
+        {
             const auto eit = m_entries.find(n);
             if (eit == m_entries.end()) continue;
             const Json_de state = eit->second.advert.is_object()

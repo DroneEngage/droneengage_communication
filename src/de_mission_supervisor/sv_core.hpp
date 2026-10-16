@@ -483,6 +483,45 @@ class CSupervisorCore
             m_last_action_error = {a, text, by, (int64_t) std::time(nullptr), true};
         }
         inline void clearActionError () { m_last_action_error = {}; }
+        /// MP-0268: the shell's refusal recording - an empty sender is
+        /// "local"; returns the REFUSED journal row
+        inline std::string recordActionRefusal (const std::string& a,
+                                                const std::string& text,
+                                                const std::string& sender)
+        {
+            const std::string by = sender.empty() ? std::string("local") : sender;
+            noteActionError(a, text, by);
+            return "REFUSED " + a + ": " + text + " by " + by;
+        }
+        /// MP-0268: the operator actions that retire a pending refusal -
+        /// pure queries (status/plan/journal) neither set nor clear
+        static inline bool isMutatingAction (const std::string& a)
+        {
+            return a == "start" || a == "stop" || a == "pause" || a == "resume" ||
+                   a == "activate" || a == "fire" || a == "guided" ||
+                   a == "guided_end" || a == "clear" || a == "end_mission";
+        }
+        /// MP-0268: clear a pending refusal before a mutating action;
+        /// true when one was cleared (the status must be re-sent)
+        inline bool retireActionErrorFor (const std::string& a)
+        {
+            if (!isMutatingAction(a) || !hasActionError()) return false;
+            clearActionError();
+            return true;
+        }
+        /// MP-0268: the refusal in an action's command batch - the first
+        /// ERROR_CMD, unless the batch transitioned (a FAULT's ERROR_CMD
+        /// rides a STATUS cmd and is a fault, not a refusal)
+        static inline const SvCommand* actionRefusalIn (const std::vector<SvCommand>& cmds)
+        {
+            const SvCommand* err = nullptr;
+            for (const SvCommand& c : cmds)
+            {
+                if (c.kind == SvCmdKind::STATUS) return nullptr;
+                if (c.kind == SvCmdKind::ERROR_CMD && err == nullptr) err = &c;
+            }
+            return err;
+        }
         /// DE-Pilot active on the vehicle (6541 mode "dp"): DE-Pilot is the
         /// higher-level owner - resume is refused until it is disabled
         inline void setDePilotActive(const bool active) { m_depilot_active = active; }

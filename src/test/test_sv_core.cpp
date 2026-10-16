@@ -6042,6 +6042,65 @@ bool test_mp0268_action_error ()
 }
 
 
+// MP-0268: the shell's refusal path (refuseAction / the action-batch
+// scan) goes through these core helpers - the sender lands in `by`, so
+// two stations are told apart; a FAULT is not a refusal; only mutating
+// actions retire a pending refusal
+bool test_mp0268_shell_refusal_by_sender ()
+{
+    std::cout << "Testing: MP-0268 shell refusal records sender as by..." << std::endl;
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+
+    // shell refusal from station A
+    std::string line = sv.recordActionRefusal("start", "arm the vehicle first", "GCS_A");
+    ASSERT_TRUE(sv.hasActionError());
+    ASSERT_EQ(sv.actionError().action, "start");
+    ASSERT_EQ(sv.actionError().text, "arm the vehicle first");
+    ASSERT_EQ(sv.actionError().by, "GCS_A");
+    ASSERT_EQ(line, "REFUSED start: arm the vehicle first by GCS_A");
+
+    // a later refusal from station B replaces it - by tells them apart
+    line = sv.recordActionRefusal("pause", "pause rejected: engine is READY", "GCS_B");
+    ASSERT_EQ(sv.actionError().action, "pause");
+    ASSERT_EQ(sv.actionError().by, "GCS_B");
+    ASSERT_EQ(line, "REFUSED pause: pause rejected: engine is READY by GCS_B");
+
+    // no sender (internal / deferred path) -> "local"
+    line = sv.recordActionRefusal("start", "start refused: FC mission check failed (x)", "");
+    ASSERT_EQ(sv.actionError().by, "local");
+    ASSERT_EQ(line, "REFUSED start: start refused: FC mission check failed (x) by local");
+
+    // queries keep the refusal; a mutating action retires it once
+    ASSERT_TRUE(!sv.retireActionErrorFor("status"));
+    ASSERT_TRUE(!sv.retireActionErrorFor("plan"));
+    ASSERT_TRUE(!sv.retireActionErrorFor("journal"));
+    ASSERT_TRUE(sv.hasActionError());
+    ASSERT_TRUE(sv.retireActionErrorFor("resume"));
+    ASSERT_TRUE(!sv.hasActionError());
+    ASSERT_TRUE(!sv.retireActionErrorFor("resume"));
+
+    // action-batch scan: a core ERROR_CMD alone is a refusal from the
+    // sender; an ERROR_CMD riding a STATUS (FAULT/transition) is not
+    std::vector<SvCommand> cmds = sv.onPause(false);
+    const SvCommand* err = CSupervisorCore::actionRefusalIn(cmds);
+    ASSERT_TRUE(err != nullptr);
+    sv.recordActionRefusal("pause", err->text, "GCS_B");
+    ASSERT_EQ(sv.actionError().by, "GCS_B");
+    ASSERT_EQ(sv.actionError().text, err->text);
+
+    std::vector<SvCommand> fault = {SvCommand::error("engine fault"), SvCommand::status()};
+    ASSERT_TRUE(CSupervisorCore::actionRefusalIn(fault) == nullptr);
+    std::vector<SvCommand> fault2 = {SvCommand::status(), SvCommand::error("engine fault")};
+    ASSERT_TRUE(CSupervisorCore::actionRefusalIn(fault2) == nullptr);
+    std::vector<SvCommand> quiet = {SvCommand::journal("x")};
+    ASSERT_TRUE(CSupervisorCore::actionRefusalIn(quiet) == nullptr);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -6164,6 +6223,7 @@ int main ()
     if (!test_mp0266_nav_progress_absent())       return 1;
 
     if (!test_mp0268_action_error())              return 1;
+    if (!test_mp0268_shell_refusal_by_sender())   return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

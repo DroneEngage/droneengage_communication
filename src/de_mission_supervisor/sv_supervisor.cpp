@@ -765,11 +765,13 @@ void CSupervisor::recordActionRefusal (const std::string& a,
                                        const std::string& text,
                                        const std::string& sender)
 {
-    journalAppend("REFUSED " + a + ": " + text + " by " +
-                  (sender.empty() ? std::string("local") : sender));
-    std::lock_guard<std::recursive_mutex> lock(m_lock);
-    m_core.noteActionError(a, text, sender.empty() ? "local" : sender);
-    m_status_dirty = true;
+    std::string line;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        line = m_core.recordActionRefusal(a, text, sender);
+        m_status_dirty = true;
+    }
+    journalAppend(line);
 }
 
 
@@ -798,16 +800,10 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     // MP-0268: a new mutating action retires the previous refusal - a
     // fresh refusal re-records it below; pure queries neither set nor
     // clear
-    if (a == "start" || a == "stop" || a == "pause" || a == "resume" ||
-        a == "activate" || a == "fire" || a == "guided" ||
-        a == "guided_end" || a == "clear" || a == "end_mission")
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        if (m_core.hasActionError())
-        {
-            m_core.clearActionError();
+        if (m_core.retireActionErrorFor(a))
             m_status_dirty = true;
-        }
     }
 
     // P6-07 (U5): every mutating operator input is audited here, before
@@ -1175,17 +1171,8 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
     // transition (a FAULT's ERROR_CMD rides a STATUS cmd and is a fault,
     // not a refusal) - record it for the 1087 "aerr"; execCommands
     // journals + broadcasts the error text itself
-    {
-        const SvCommand* err = nullptr;
-        bool transitioned = false;
-        for (const SvCommand& c : cmds)
-        {
-            if (c.kind == SvCmdKind::ERROR_CMD && err == nullptr) err = &c;
-            if (c.kind == SvCmdKind::STATUS) transitioned = true;
-        }
-        if (err != nullptr && !transitioned)
-            recordActionRefusal(a, err->text, sender);
-    }
+    if (const SvCommand* err = CSupervisorCore::actionRefusalIn(cmds))
+        recordActionRefusal(a, err->text, sender);
 
     execCommands(cmds);
 }

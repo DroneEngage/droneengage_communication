@@ -752,8 +752,16 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         while (m_seen_events.size() > SV_EVENT_SEEN_MAX)
             m_seen_events.pop_front();
     }
+    // SL-0061: the payload's class rides the latched row - a projected
+    // detection's cls is only observable here (module-side prints are a
+    // DEBUG-only assert surface and not durable evidence)
+    const std::string cls =
+        (payload.is_object() && payload.contains("class") &&
+         payload["class"].is_string())
+            ? payload["class"].get<std::string>() : "";
     cmds.push_back(SvCommand::journal("event " + name + " latched" +
-                                      (src.empty() ? "" : " (from " + src + ")")));
+                                      (src.empty() ? "" : " (from " + src + ")") +
+                                      (cls.empty() ? "" : " cls=" + cls)));
 
     // P4A-11: the progress model follows the latched events - also while
     // PAUSED/guided (the operation's phase and its end are not nav

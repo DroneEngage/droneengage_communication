@@ -3688,6 +3688,31 @@ bool test_p4f02_sticky_fact_journal ()
 }
 
 
+bool test_sl0061_event_class_journaled ()
+{
+    std::cout << "Testing: SL-0061 payload class journals on the latched row..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startRunWith(sv, loadFactsPackage(-1));
+    sv.onNavResult(nav_id, true, "", 0);
+
+    // an event whose payload carries a class journals it on the latch row
+    SvEventMeta meta;
+    meta.source_party = "s3"; meta.id = "abcdef01-0000-4000-8000-000000000000";
+    std::vector<SvCommand> cmds =
+        sv.onEvent("detect.detected", Json::object({{"class", "car"}}), "s3", 2000, meta);
+    ASSERT_TRUE(hasJournalContaining(cmds, "event detect.detected latched (from s3) cls=car"));
+
+    // class-less events keep the row unchanged
+    cmds = sv.onEvent("ev.alert", Json::object(), "s3", 2100, meta);
+    ASSERT_TRUE(hasJournalContaining(cmds, "event ev.alert latched (from s3)"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "cls="));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p4f02_gate_max_age ()
 {
     std::cout << "Testing: P4F-02 age-bounded gate (fresh/stale fact)..." << std::endl;
@@ -6183,6 +6208,7 @@ int main ()
     if (!test_p211_atomic_writer())               return 1;
 
     if (!test_p4f02_sticky_fact_journal())        return 1;
+    if (!test_sl0061_event_class_journaled())     return 1;
     if (!test_p4f02_gate_max_age())               return 1;
     if (!test_p4f02_gate_fact_before_arrival())   return 1;
     if (!test_p4f02_evidence_persist_restore())   return 1;

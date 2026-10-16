@@ -539,6 +539,15 @@ bool test_perceive_cam_routing ()
     reg.onModuleState("mod2", Json{{"ns","perceive_de_thermal"},{"s",{{"cam_id","IR-2"}}}});
     ASSERT_EQ(reg.eventOwnerModule("perceive", "ir-2"), "mod2");
 
+    // nor by its advert default: a member publishing a live cam_id serves
+    // that camera only - the declared cam_id is stale once live state
+    // re-points the member elsewhere
+    addPerceiver(reg, "mod5", "perceive_aux", "FRONT-CAM");
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "front-cam"), "mod5");
+    reg.onModuleState("mod5", Json{{"ns","perceive_aux"},{"s",{{"cam_id","BACK-CAM"}}}});
+    ASSERT_TRUE(reg.eventOwnerModule("perceive", "front-cam").empty());
+    ASSERT_EQ(reg.eventOwnerModule("perceive", "back-cam"), "mod5");
+
     // bare plus member: no pin -> the bare owner; a pin -> only the
     // cam-matched member, never the bare owner; a miss -> none
     addPerceiver(reg, "mod3", "perceive", "");

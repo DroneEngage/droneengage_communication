@@ -574,6 +574,14 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
         {
             const auto eit = m_entries.find(n);
             if (eit == m_entries.end()) continue;
+            // a member publishing a live cam_id serves that camera only -
+            // its advert-declared cam_id is stale and must not match
+            const auto sit = m_state.find(n);
+            if (sit != m_state.end() && sit->second.is_object())
+            {
+                const Json_de live = sit->second.value("cam_id", Json_de());
+                if (live.is_string() && !live.get<std::string>().empty()) continue;
+            }
             const Json_de state = eit->second.advert.is_object()
                                 ? eit->second.advert.value("state", Json_de())
                                 : Json_de();

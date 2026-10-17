@@ -1281,7 +1281,15 @@ void CSensorLane::dispatchOnExit (SvSensorSlot& s,
     // run stop); a repeat pass keeps it, same as its claims. The unlock
     // goes to the (party, cam) the lock resolved to - local invoke or a
     // remote sys.track.unlock envelope.
-    if (s.track_scope)
+    // A lock still in flight (dispatched, result not yet back) counts as
+    // owed too: it may land after the exit, so the unlock goes out now.
+    bool track_inflight = false;
+    if (!s.track_scope && !s.pending_action_id.empty() &&
+        !s.track_party.empty() &&
+        s.cursor >= 0 && s.cursor < (int) s.mission->steps.size())
+        track_inflight =
+            (s.mission->steps[s.cursor].kind == SvSensorStepKind::TRACK);
+    if (s.track_scope || track_inflight)
     {
         SvCommand c;
         c.kind = SvCmdKind::TRACK_UNLOCK;
@@ -1410,6 +1418,11 @@ bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
         case SvSensorStepKind::PERCEIVE:
         case SvSensorStepKind::TRACK:
         {
+            // a track lock dispatched but unanswered at the deadline may
+            // still land: keep the unlock owed for the pass exit
+            if (st.kind == SvSensorStepKind::TRACK &&
+                !s.pending_action_id.empty() && !s.track_party.empty())
+                s.track_scope = true;
             s.pending_action_id.clear();
             const std::string policy = (st.on_error == "continue")
                                      ? "continue" : "end";

@@ -2383,6 +2383,26 @@ bool test_track_abort_and_failure ()
     ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK), 0);
     ASSERT_TRUE(hasJournalContaining(cmds, "t failed: no such trk -> end"));
 
+    // MP-0217 review: lock dispatched, run stops before its result ->
+    // the exit still unlocks (the lock may land late)
+    FakeTrackResolver resolver3;
+    resolver3.fallback_set = true;
+    resolver3.fallback.party = "unit_c";
+    resolver3.fallback.trk = "4";
+    resolver3.fallback.cam = "cam_c";
+    CSensorLane lane3;
+    lane3.bindPackage(&pkg);
+    lane3.bindTrackResolver(&resolver3);
+    lane3.onRunStart("run3", 0);
+    cmds = lane3.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    stop = lane3.onRunStop("test");           // no result yet
+    ASSERT_EQ(countTrackCmd(stop, SvCmdKind::TRACK_UNLOCK), 1);
+    un = firstTrackCmd(stop, SvCmdKind::TRACK_UNLOCK);
+    ASSERT_EQ(un->name, "unit_c");
+    ASSERT_EQ(un->with["cam"], "cam_c");
+
     std::cout << "passed" << std::endl;
     return true;
 }

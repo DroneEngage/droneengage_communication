@@ -426,6 +426,88 @@ static void test_perceive_cam_namespace_resolution ()
 }
 
 
+static void test_track_cam_namespace_resolution ()
+{
+    // MP-0217: a unit can carry several tracker instances
+    // (visual_tracker_<cam_id>). A mission lock resolved to camera B
+    // must reach only tracker B - the with.cam pin picks the family
+    // member whose advertised cam_id matches.
+    const auto trackerAdvert = [](const std::string& ns, const std::string& cam_id)
+    {
+        return Json_de {
+            {"ns", ns}, {"module", "TRK"},
+            {"state", {{"cam_id", {{"type", "string"}, {"default", cam_id}}},
+                       {"locked", {{"type", "bool"}, {"default", false}}}}},
+            {"actions", {{"lock",   {{"params", Json_de::object()}}},
+                         {"unlock", {{"params", Json_de::object()}}}}}
+        };
+    };
+
+    // two trackers on one unit: cam_b pin -> only tracker B
+    {
+        FakeRegistry reg;
+        reg.adverts["visual_tracker_cam_a"] = trackerAdvert("visual_tracker_cam_a", "cam_a");
+        reg.adverts["visual_tracker_cam_b"] = trackerAdvert("visual_tracker_cam_b", "cam_b");
+        reg.owners["visual_tracker_cam_a"] = "TRK_A";
+        reg.owners["visual_tracker_cam_b"] = "TRK_B";
+
+        SvDispatchPlan p = svPlanActionDispatch(
+            actionRow("visual_tracker.lock", {{"trk", 7}, {"cam", "cam_b"}}),
+            "r:2:0", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE,  "track: cam_b pin invokes");
+        CHECK(p.module_id == "TRK_B",                "track: lock goes to tracker B");
+        CHECK(p.invoke_ms.value("ns", "") == "visual_tracker_cam_b",
+                                                     "track: resolved ns is cam_b's");
+        CHECK(p.invoke_ms["p"].value("trk", 0) == 7, "track: trk verbatim");
+        CHECK(p.invoke_ms["p"].value("cam", "") == "cam_b",
+                                                     "track: cam param verbatim");
+
+        // the unlock pins the same member
+        p = svPlanActionDispatch(
+            actionRow("visual_tracker.unlock", {{"cam", "cam_b"}}),
+            "r:2:1", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE && p.module_id == "TRK_B",
+                                                     "track: unlock goes to tracker B");
+
+        // camera A's pin never touches tracker B
+        p = svPlanActionDispatch(
+            actionRow("visual_tracker.lock", {{"trk", 7}, {"cam", "cam_a"}}),
+            "r:2:2", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE && p.module_id == "TRK_A",
+                                                     "track: cam_a pin -> tracker A");
+
+        // no pin with two members is ambiguous, never a wrong-camera guess
+        p = svPlanActionDispatch(
+            actionRow("visual_tracker.lock", {{"trk", 7}}),
+            "r:2:3", reg);
+        CHECK(p.kind == SvDispatchPlanKind::UNAVAILABLE,
+                                                     "track: ambiguous without cam");
+    }
+
+    // a sole tracker still routes without a cam pin
+    {
+        FakeRegistry reg;
+        reg.adverts["visual_tracker_cam_a"] = trackerAdvert("visual_tracker_cam_a", "cam_a");
+        reg.owners["visual_tracker_cam_a"] = "TRK_A";
+
+        const SvDispatchPlan p = svPlanActionDispatch(
+            actionRow("visual_tracker.lock", {{"trk", 3}}), "r:2:4", reg);
+        CHECK(p.kind == SvDispatchPlanKind::INVOKE && p.module_id == "TRK_A",
+                                                     "track: sole member no-pin");
+    }
+
+    // capability check: a family member satisfies the bare claim
+    {
+        FakeRegistry reg;
+        reg.adverts["visual_tracker_cam_b"] = trackerAdvert("visual_tracker_cam_b", "cam_b");
+        reg.owners["visual_tracker_cam_b"] = "TRK_B";
+        auto legacy_no = [](const std::string&) { return false; };
+        CHECK(svCapabilitySatisfied("visual_tracker", reg, {}, legacy_no),
+                                                     "track: member satisfies bare");
+    }
+}
+
+
 int main ()
 {
     test_invoke_plan();
@@ -436,6 +518,7 @@ int main ()
     test_unavailable();
     test_capability_satisfied();
     test_perceive_cam_namespace_resolution();
+    test_track_cam_namespace_resolution();
     test_tracker_resend_timeout();
     test_tracker_result_paths();
 

@@ -58,10 +58,18 @@ enum class SvCmdKind
                         // approval request - payload={kind,mission,...
                         // (see sv_supervisor_approval.cpp)}; only emitted
                         // for approval fields != "auto"
-    LAUNCH_REFUSAL      // P4F-05: a launch refusal's joined reasons (the
+    LAUNCH_REFUSAL,     // P4F-05: a launch refusal's joined reasons (the
                         // route-check fallback lives in the core and can
                         // not reach shell state) - the shell mirrors it
                         // into the 1087 launch.last_refusal field
+    TRACK_LOCK,         // MP-0217: a track step's lock dispatch -
+                        // name=observing party, with={trk,cam},
+                        // action_id=the step's pending id. Self -> a
+                        // local visual_tracker.lock invoke; a remote
+                        // party -> a unicast sys.track.lock envelope
+    TRACK_UNLOCK        // MP-0217: the pass-exit unlock - name=party,
+                        // with={cam}; same self/remote split, never
+                        // drives a step result
 };
 
 struct SvCommand

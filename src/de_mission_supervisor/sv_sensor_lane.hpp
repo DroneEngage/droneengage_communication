@@ -28,6 +28,7 @@
 #include "sv_cond.hpp"
 #include "sv_core.hpp"          // ISvInstCtx (P4B-04/X3)
 #include "sv_action_dispatch.hpp" // ISvCapRegistryView (TASK-PF-01)
+#include "world/wm_core.hpp"    // MP-0217: the resolver's WmTarget/WmDetection view
 
 namespace de
 {
@@ -49,6 +50,31 @@ std::set<std::string> svClaimKeys (const SvMission& m,
 /// Two different `<ns>.<action>` keys never contend.
 bool svClaimKeysConflict (const std::set<std::string>& a,
                           const std::set<std::string>& b);
+
+/**
+ * @brief MP-0217: resolve a TRACK step's {target} selector over the
+ *  world model - pure. Only CONFIRMED targets of the named class lock;
+ *  the freshest member detection carrying a trk wins. `out` carries
+ *  that detection's observing party, trk and cam_id; false = no
+ *  confirmed tracked match yet (the step keeps waiting). The 'trk'/'cls'
+ *  selectors never consult the world model - the resolver answers them
+ *  as a direct local lock.
+ */
+bool svResolveTrackTarget (
+        const std::vector<world::WmTarget>& targets,
+        const std::map<std::string, world::WmDetection>& detections,
+        const Json_de& selector, SvTrackLockTarget& out);
+
+/// MP-0217: the world-model view a TRACK step resolves against - owned
+/// by the IO layer, read on its locked thread. Unbound = unresolvable
+/// (the step waits out its deadline).
+class ISvTrackResolver
+{
+    public:
+        virtual ~ISvTrackResolver() {}
+        virtual bool svResolveTrack (const SvSensorStep& step,
+                                     SvTrackLockTarget& out) const = 0;
+};
 
 /// per-slot lifecycle (README S5/S10)
 enum class SvSensorSlotState
@@ -103,6 +129,18 @@ struct SvSensorSlot
     bool            perceive_scope = false;
     std::string     perceive_step;
     std::string     perceive_cam;
+    // MP-0217: a track step's lock landed this pass - the pass exit
+    // (on_exit time) sends visual_tracker.unlock once to the same
+    // (party, cam). track_party names the observing unit; an empty or
+    // self party dispatches a local invoke, a remote party rides a
+    // sys.track.unlock envelope. The track_* fields are written at
+    // dispatch; track_scope flips true only on the ok result, so a
+    // failed lock never sends a stray unlock.
+    bool            track_scope = false;
+    std::string     track_step;
+    std::string     track_party;
+    std::string     track_trk;
+    std::string     track_cam;
     // P4A-10: a waiting cond gate's armed release deadline (the
     // supervisor's 20 ms wake target) + the cursor TIME_GATE_UNARMED
     // was already journaled for
@@ -141,6 +179,8 @@ class CSensorLane
         /// TASK-PF-01: the claim scope - the bound unit's capability
         /// registry view. Unbound keeps plain namespace claims.
         void bindClaimScope (const ISvCapRegistryView* v) { m_claim_scope = v; }
+        /// MP-0217: the world-model resolver a TRACK step consults.
+        void bindTrackResolver (const ISvTrackResolver* r) { m_track_resolver = r; }
         /// P4A-10: the fleet-clock snapshot (same one the nav core gets)
         void setFleetClock (const int tq, const int64_t offset_ms)
         { m_fleet_time_quality = tq; m_fleet_offset_ms = offset_ms; }
@@ -255,6 +295,12 @@ class CSensorLane
         /// branch -> else/standby. Returns true when the slot was freed.
         bool stepTimedOut (const int slot_index, const int64_t now_ms,
                            std::vector<SvCommand>& cmds);
+        /// MP-0217: a TRACK step's resolve-or-lock attempt - the
+        /// resolver's hit dispatches TRACK_LOCK (pending id set) and
+        /// returns true; a miss leaves the step waiting on its deadline.
+        bool trackTryLock (const int slot_index, const SvSensorStep& st,
+                           const int64_t now_ms,
+                           std::vector<SvCommand>& cmds);
         /// repeat wake: a fresh activation_no + cursor, payloads cleared
         bool startNextPass (const int slot_index, const int64_t now_ms,
                             std::vector<SvCommand>& cmds);
@@ -329,6 +375,9 @@ class CSensorLane
         // TASK-PF-01: the claim scope (bound unit's advert registry);
         // nullptr keeps plain namespace claims
         const ISvCapRegistryView* m_claim_scope = nullptr;
+        // MP-0217: the world-model resolver TRACK steps consult
+        // (nullptr = unresolvable)
+        const ISvTrackResolver* m_track_resolver = nullptr;
         std::vector<SvSensorSlot> m_slots;
 };
 

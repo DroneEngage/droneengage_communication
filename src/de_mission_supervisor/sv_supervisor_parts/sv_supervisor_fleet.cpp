@@ -97,6 +97,42 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
         return;
     }
 
+    // MP-0217: a remote unit's track step asks THIS unit (the observing
+    // party the envelope was addressed to) to (un)lock its cam-matched
+    // tracker - never latched, never a lane event; the local dispatch
+    // path runs the cam-pinned invoke
+    if (e.n == "sys.track.lock" || e.n == "sys.track.unlock")
+    {
+        const bool is_lock = (e.n == "sys.track.lock");
+        std::vector<SvCommand> tc;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            SvCommand c;
+            c.kind = is_lock ? SvCmdKind::TRACK_LOCK : SvCmdKind::TRACK_UNLOCK;
+            c.action = is_lock ? "visual_tracker.lock"
+                               : "visual_tracker.unlock";
+            // the remote sender's action id rides the invoke for
+            // traceability; the receiver generates one when absent
+            c.action_id = e.p.is_object() ? e.p.value("aid", "") : "";
+            if (c.action_id.empty())
+                c.action_id = m_core.runId() + ":s:track:" + e.src +
+                              ":" + std::to_string(e.seq);
+            Json_de params = Json_de::object();
+            if (e.p.is_object())
+            {
+                if (e.p.contains("trk"))      params["trk"]   = e.p["trk"];
+                if (e.p.contains("class"))    params["class"] = e.p["class"];
+                if (e.p.contains("cam"))      params["cam"]   = e.p["cam"];
+            }
+            c.with = params;
+            tc.push_back(c);
+            tc.push_back(SvCommand::journal("TRACK_RX " + e.n + " from " +
+                    e.src + " id=" + c.action_id));
+        }
+        execCommands(tc);
+        return;
+    }
+
     // P4B-05: allocation traffic is never latched, never a fact and
     // never enters the event lanes - the alloc state machine handles
     // it here (bids/assigns/claims/releases; progress is reserved)

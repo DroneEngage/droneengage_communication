@@ -101,10 +101,27 @@ class CSvInstCtx final : public ISvInstCtx
 };
 
 
+/**
+ * @brief MP-0217: the world-model view a sensor TRACK step resolves
+ *  against - answers a {target} selector with the confirmed member
+ *  detection's (party, trk, cam), and the direct {trk}/{cls} selectors
+ *  as a local lock on this unit. Read only under m_lock.
+ */
+class CSvTrackResolver final : public ISvTrackResolver
+{
+    public:
+        const CSupervisor* owner = nullptr;
+        bool svResolveTrack (const SvSensorStep& step,
+                             SvTrackLockTarget& out) const override;
+};
+
+
 class CSupervisor
 {
         // P4B-04: the ctx provider reads the locked supervisor state
         friend class CSvInstCtx;
+        // MP-0217: the track resolver reads the world model
+        friend class CSvTrackResolver;
     public:
         static CSupervisor& getInstance()
         {
@@ -251,6 +268,14 @@ class CSupervisor
         /// INVOKE -> 6543 + tracker, BRIDGE -> legacy action, else warn
         void execDispatchPlan (const SvRow& row, const SvDispatchPlan& plan,
                                const std::string& action_id);
+        /// MP-0217: a TRACK_LOCK/TRACK_UNLOCK command - self/empty party
+        /// -> a local visual_tracker.* invoke (the cam pin resolves the
+        /// visual_tracker_<cam_id> member); a remote observing party ->
+        /// a unicast sys.track.* envelope whose receiver dispatches the
+        /// same local invoke. The lock reports back into the lane
+        /// (fire-and-forget like the legacy bridge); the unlock's result
+        /// drives nothing.
+        void dispatchTrackCommand (const SvCommand& c);
         /// P3-03: the Phase-2 bridge half of dispatchActionRow
         void dispatchLegacyAction (const SvRow& row, const SvActionDispatch& d,
                                    const std::string& action_id);
@@ -595,6 +620,9 @@ class CSupervisor
         // P4B-04/X3: the ctx provider both lanes share (world model +
         // vehicle snapshot); bound in init
         CSvInstCtx       m_inst_ctx;
+        // MP-0217: the world-model resolver a sensor TRACK step consults;
+        // bound to the lane alongside the package
+        CSvTrackResolver m_track_resolver;
         // P4A-08: the world model - detections + operator decisions of
         // the live run; its digest rides the roster "wm" field
         world::CWorldModel m_world_model;

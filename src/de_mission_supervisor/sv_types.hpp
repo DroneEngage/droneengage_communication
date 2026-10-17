@@ -197,7 +197,28 @@ enum class SvSensorStepKind
     // timeout, on_error} - dispatches perceive.configure like a DO and
     // leaves a scope flag on the slot so the pass exit restores the
     // unit default once (perceive.restore)
-    PERCEIVE
+    PERCEIVE,
+    // MP-0217 (de.package/2.6): {k:"track", target?|trk?|cls?, timeout,
+    // on_error} - resolves a confirmed world-model member detection to
+    // its (src, trk, cam_id), sends visual_tracker.lock to that unit's
+    // cam-matched tracker, and the pass exit unlocks it once
+    TRACK
+};
+
+/**
+ * @brief MP-0217: the lock destination a TRACK step resolves to - the
+ *  world-model member detection's observing unit (party), detector
+ *  track id and camera identity, plus the resolved target for the
+ *  journal.
+ */
+struct SvTrackLockTarget
+{
+    std::string target_id;  // the confirmed world target (journal only)
+    std::string party;      // the observing unit's party id
+    std::string trk;        // the detection's track id (wm string form)
+    std::string cls;        // a direct {cls} selector's class label -
+                            // non-empty sends {class:} instead of {trk:}
+    std::string cam;        // the observation's cam_id ("" = no pin)
 };
 
 // one sensor-mission step (compiler writes
@@ -210,9 +231,10 @@ struct SvSensorStep
     std::string action;             // DO: "<ns>.<act>" ; PERCEIVE:
                                     // "perceive.configure" (parsed from the
                                     // step's classes/min_conf/cam into `with`)
-    Json_de     with;               // DO/PERCEIVE params
-    double      timeout_s = 10;     // DO/PERCEIVE/GATE/BRANCH (S11: always bounded)
-    std::string on_error;           // DO/PERCEIVE: "continue" | "end" (default "end")
+    Json_de     with;               // DO/PERCEIVE params; TRACK: the
+                                    // {target|trk|cls} selector
+    double      timeout_s = 10;     // DO/PERCEIVE/TRACK/GATE/BRANCH (S11: always bounded)
+    std::string on_error;           // DO/PERCEIVE/TRACK: "continue" | "end" (default "end")
     std::string on_timeout;         // GATE: "continue" | "end" (default "continue")
     std::string event;              // GATE/BRANCH awaited event; EMIT event name
     std::string then_mission;       // BRANCH targets ("standby" = end pass)

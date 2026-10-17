@@ -137,6 +137,39 @@ void CSupervisor::wmIngestLocked (const bus::SvEvEnvelope& e,
 }
 
 
+// -------------------------------------------- MP-0217 track resolve
+
+bool CSvTrackResolver::svResolveTrack (const SvSensorStep& step,
+                                       SvTrackLockTarget& out) const
+{
+    // caller holds the supervisor's m_lock (the lane calls this from
+    // its locked paths); the direct selectors are a local lock - trk
+    // ids and class labels are per-detector, never fleet-global
+    const std::string self =
+        de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+    const Json_de& sel = step.with;
+    if (!sel.is_object()) return false;
+
+    if (sel.contains("trk") && sel["trk"].is_number_integer())
+    {
+        out.party = self;
+        out.trk   = std::to_string(sel["trk"].get<int64_t>());
+        return true;
+    }
+    if (sel.contains("cls") && sel["cls"].is_string() &&
+        !sel["cls"].get<std::string>().empty())
+    {
+        out.party = self;
+        out.cls   = sel["cls"].get<std::string>();
+        return true;
+    }
+    if (owner == nullptr) return false;
+    return svResolveTrackTarget(owner->m_world_model.targets(),
+                                owner->m_world_model.detections(),
+                                sel, out);
+}
+
+
 void CSupervisor::wmConfigurePoliciesLocked ()
 {
     // the per-class confirmation policies ride pkg.confirm verbatim;

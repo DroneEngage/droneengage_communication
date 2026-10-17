@@ -8,6 +8,7 @@
  *
  * Build & run:  make -C src/test sv-sensor-lane   &&   ./src/test/test_sv_sensor_lane
  */
+#include <deque>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -2167,6 +2168,420 @@ bool test_perceive_suspend_resume_exit ()
 }
 
 
+/* ------------------------------------------------------------------ *
+ *  MP-0217 — 'track' step: world-model resolve + lock/unlock scope      *
+ * ------------------------------------------------------------------ */
+
+static SvSensorStep trackStep (const std::string& id,
+                               const Json& selector,
+                               const double timeout_s = 10,
+                               const std::string& on_error = "end")
+{
+    // MP-0217: the compiled {k:"track"} step - `with` carries the
+    // {target|trk|cls} selector
+    SvSensorStep s;
+    s.id = id;
+    s.kind = SvSensorStepKind::TRACK;
+    s.with = selector;
+    s.timeout_s = timeout_s;
+    s.on_error = on_error;
+    return s;
+}
+
+// a scriptable world-model resolver: each call pops the next answer
+// (or replays the fixed one); the calls counter proves re-resolution
+class FakeTrackResolver final : public ISvTrackResolver
+{
+    public:
+        std::deque<SvTrackLockTarget> answers;
+        bool fallback_set = false;
+        SvTrackLockTarget fallback;
+        int calls = 0;
+
+        bool svResolveTrack (const SvSensorStep& step,
+                             SvTrackLockTarget& out) const override
+        {
+            (void) step;
+            ++const_cast<FakeTrackResolver*>(this)->calls;
+            FakeTrackResolver* self = const_cast<FakeTrackResolver*>(this);
+            if (!self->answers.empty())
+            {
+                out = self->answers.front();
+                self->answers.pop_front();
+                return true;
+            }
+            if (fallback_set)
+            {
+                out = fallback;
+                return true;
+            }
+            return false;
+        }
+};
+
+static const SvCommand* firstTrackCmd (const std::vector<SvCommand>& cmds,
+                                       const SvCmdKind k)
+{
+    for (const SvCommand& c : cmds) if (c.kind == k) return &c;
+    return nullptr;
+}
+
+static int countTrackCmd (const std::vector<SvCommand>& cmds,
+                          const SvCmdKind k)
+{
+    int n = 0;
+    for (const SvCommand& c : cmds) if (c.kind == k) ++n;
+    return n;
+}
+
+
+bool test_track_lock_then_pass_end_unlock ()
+{
+    std::cout << "Testing: MP-0217 confirmed target -> lock {trk,cam} -> pass-end unlock..." << std::endl;
+
+    // the world model confirms a target; the resolver answers the
+    // observing unit + its cam-matched detection
+    FakeTrackResolver resolver;
+    resolver.fallback_set = true;
+    resolver.fallback.party = "unit_b";
+    resolver.fallback.trk   = "7";
+    resolver.fallback.cam   = "cam_b";
+    resolver.fallback.target_id = "tid9";
+
+    SvMission m = sensorMission("w", 1,
+        {trackStep("t", {{"target", "person"}}, 10),
+         emitStep("e", "track.done")},
+        {"visual_tracker"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindTrackResolver(&resolver);
+    lane.onRunStart("run1", 0);
+
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    const SvCommand* lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    ASSERT_EQ(lk->action, "visual_tracker.lock");
+    ASSERT_EQ(lk->name, "unit_b");           // routed to the observing unit
+    ASSERT_EQ(lk->with["trk"], 7);           // numeric on the wire
+    ASSERT_EQ(lk->with["cam"], "cam_b");     // cam pin rides to the tracker
+    ASSERT_TRUE(!lk->action_id.empty());
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: w track t lock trk=7 unit=unit_b cam=cam_b"));
+
+    // still waiting on the lock result - no emit yet
+    ASSERT_EQ(firstTrackCmd(cmds, SvCmdKind::EMIT_EVENT), nullptr);
+
+    // ok -> scope set -> cursor advances -> the emit fires and the pass
+    // ends; the exit sends exactly one unlock to the same (party, cam)
+    cmds = lane.onActionResult(lk->action_id, true, "", 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "S: w t ok"));
+    const SvCommand* un = firstTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK);
+    ASSERT_TRUE(un != nullptr);
+    ASSERT_EQ(un->action, "visual_tracker.unlock");
+    ASSERT_EQ(un->name, "unit_b");
+    ASSERT_EQ(un->with["cam"], "cam_b");
+    ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK), 1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "track unlock (scope t trk=7 unit=unit_b)"));
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_track_waits_then_resolves ()
+{
+    std::cout << "Testing: MP-0217 unconfirmed -> waits; event re-resolves..." << std::endl;
+
+    FakeTrackResolver resolver;   // empty: nothing confirmed yet
+    SvMission m = sensorMission("w", 1,
+        {trackStep("t", {{"target", "person"}}, 60)},
+        {"visual_tracker"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindTrackResolver(&resolver);
+    lane.onRunStart("run1", 0);
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    ASSERT_EQ(firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK), nullptr);
+    ASSERT_TRUE(hasJournalContaining(cmds, "track t waits"));
+    ASSERT_EQ(resolver.calls, 1);
+
+    // a target-state event arrives with no confirmed match still -
+    // re-resolve attempted, still waiting
+    cmds = lane.onEvent("sys.target_state", Json::object(), "self", 1000);
+    ASSERT_EQ(firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK), nullptr);
+    ASSERT_EQ(resolver.calls, 2);
+
+    // now the world model confirms -> the next event resolves and the
+    // lock dispatches
+    SvTrackLockTarget hit;
+    hit.party = "unit_a"; hit.trk = "12"; hit.cam = "cam_a";
+    hit.target_id = "tid4";
+    resolver.fallback = hit;
+    resolver.fallback_set = true;
+    cmds = lane.onEvent("sys.target_state", Json::object(), "self", 2000);
+    const SvCommand* lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    ASSERT_EQ(lk->name, "unit_a");
+    ASSERT_EQ(lk->with["trk"], 12);
+    ASSERT_EQ(lk->with["cam"], "cam_a");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_track_abort_and_failure ()
+{
+    std::cout << "Testing: MP-0217 abort -> unlock; failed lock -> no unlock..." << std::endl;
+
+    // landed lock + run stop: the exit path unlocks once
+    FakeTrackResolver resolver;
+    resolver.fallback_set = true;
+    resolver.fallback.party = "unit_b";
+    resolver.fallback.trk = "3";
+    resolver.fallback.cam = "cam_b";
+    SvMission m = sensorMission("w", 1,
+        {trackStep("t", {{"target", "person"}}, 60),
+         gateStep("g", "ev.x", 600)},
+        {"visual_tracker"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindTrackResolver(&resolver);
+    lane.onRunStart("run1", 0);
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    const SvCommand* lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    lane.onActionResult(lk->action_id, true, "", 100);   // lock landed
+
+    std::vector<SvCommand> stop = lane.onRunStop("test");
+    ASSERT_EQ(countTrackCmd(stop, SvCmdKind::TRACK_UNLOCK), 1);
+    const SvCommand* un = firstTrackCmd(stop, SvCmdKind::TRACK_UNLOCK);
+    ASSERT_EQ(un->name, "unit_b");
+    ASSERT_EQ(un->with["cam"], "cam_b");
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a lock that fails must not unlock anything (scope marks only on ok)
+    FakeTrackResolver resolver2;
+    resolver2.fallback_set = true;
+    resolver2.fallback.party = "unit_b";
+    resolver2.fallback.trk = "3";
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg);
+    lane2.bindTrackResolver(&resolver2);
+    lane2.onRunStart("run2", 0);
+    cmds = lane2.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    cmds = lane2.onActionResult(lk->action_id, false, "no such trk", 100);
+    // on_error "end" -> pass ends; the exit sends NO unlock
+    ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "t failed: no such trk -> end"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_track_timeout_and_repeat ()
+{
+    std::cout << "Testing: MP-0217 resolve timeout -> on_error; repeat keeps the lock..." << std::endl;
+
+    // nothing ever confirms: the deadline applies on_error
+    FakeTrackResolver resolver;
+    SvMission m = sensorMission("w", 1,
+        {trackStep("t", {{"target", "person"}}, 10)},
+        {"visual_tracker"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindTrackResolver(&resolver);
+    lane.onRunStart("run1", 0);
+    lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    std::vector<SvCommand> cmds = lane.onTick(10500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "track t timed out -> end"));
+    ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_LOCK), 0);
+    ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK), 0);
+    ASSERT_EQ(lane.slotCount(), 0);
+
+    // a repeat mission keeps its lock across passes (same as claims)
+    FakeTrackResolver resolver3;
+    resolver3.fallback_set = true;
+    resolver3.fallback.party = "unit_a";
+    resolver3.fallback.trk = "5";
+    resolver3.fallback.cam = "cam_a";
+    SvMission rep = sensorMission("rep", 1,
+        {gateStep("g", "ev.x", 600, "end"),
+         trackStep("t", {{"target", "person"}}, 60)},
+        {"visual_tracker"}, "repeat");
+    SvPackage pkg2 = makePkg({rep});
+    CSensorLane lane3;
+    lane3.bindPackage(&pkg2);
+    lane3.bindTrackResolver(&resolver3);
+    lane3.onRunStart("run3", 0);
+    lane3.onActivate(pkg2.missions.at("rep"), "manual", Json::object(), 0);
+    cmds = lane3.onEvent("ev.x", Json::object(), "test", 100);
+    const SvCommand* lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    cmds = lane3.onActionResult(lk->action_id, true, "", 200);
+    // pass ended (last step) -> repeat parks; NO unlock between passes
+    ASSERT_EQ(countTrackCmd(cmds, SvCmdKind::TRACK_UNLOCK), 0);
+    ASSERT_EQ(lane3.slotCount(), 1);
+    ASSERT_TRUE(lane3.slots()[0].state == SvSensorSlotState::WAIT_REPEAT);
+    // run stop from the parked repeat: the exit unlocks
+    std::vector<SvCommand> stop = lane3.onRunStop("test");
+    ASSERT_EQ(countTrackCmd(stop, SvCmdKind::TRACK_UNLOCK), 1);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_track_direct_selectors_and_persist ()
+{
+    std::cout << "Testing: MP-0217 {trk}/{cls} direct selectors + scope persist..." << std::endl;
+
+    // direct {trk:9}: the resolver answers a local lock; {cls:x} sends
+    // the tracker's class param instead
+    FakeTrackResolver resolver;
+    resolver.fallback_set = true;
+    resolver.fallback.party = "me";
+    resolver.fallback.trk = "9";
+    SvMission m = sensorMission("w", 1,
+        {trackStep("t", {{"trk", 9}}, 10)},
+        {"visual_tracker"});
+    SvPackage pkg = makePkg({m});
+    CSensorLane lane;
+    lane.bindPackage(&pkg);
+    lane.bindTrackResolver(&resolver);
+    lane.onRunStart("run1", 0);
+    std::vector<SvCommand> cmds =
+        lane.onActivate(pkg.missions.at("w"), "manual", Json::object(), 0);
+    const SvCommand* lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    ASSERT_EQ(lk->with["trk"], 9);
+    ASSERT_TRUE(!lk->with.contains("cam"));   // no cam pin on a direct lock
+    ASSERT_TRUE(!lk->with.contains("class"));
+
+    // the resolver's class answer sends {class:}
+    FakeTrackResolver resolver2;
+    resolver2.fallback_set = true;
+    resolver2.fallback.party = "me";
+    resolver2.fallback.cls = "person";
+    SvMission m2 = sensorMission("w2", 1,
+        {trackStep("t", {{"cls", "person"}}, 10)},
+        {"visual_tracker"});
+    SvPackage pkg2 = makePkg({m2});
+    CSensorLane lane2;
+    lane2.bindPackage(&pkg2);
+    lane2.bindTrackResolver(&resolver2);
+    lane2.onRunStart("run2", 0);
+    cmds = lane2.onActivate(pkg2.missions.at("w2"), "manual", Json::object(), 0);
+    lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    ASSERT_EQ(lk->with["class"], "person");
+    ASSERT_TRUE(!lk->with.contains("trk"));
+
+    // persist: a landed lock's (party, cam) survives serialize+restore,
+    // so a reboot still unlocks the same tracker
+    FakeTrackResolver resolver3;
+    resolver3.fallback_set = true;
+    resolver3.fallback.party = "unit_b";
+    resolver3.fallback.trk = "4";
+    resolver3.fallback.cam = "cam_b";
+    SvMission m3 = sensorMission("w3", 1,
+        {trackStep("t", {{"target", "person"}}, 60),
+         gateStep("g", "ev.x", 600)},
+        {"visual_tracker"});
+    SvPackage pkg3 = makePkg({m3});
+    CSensorLane lane3;
+    lane3.bindPackage(&pkg3);
+    lane3.bindTrackResolver(&resolver3);
+    lane3.onRunStart("run3", 0);
+    cmds = lane3.onActivate(pkg3.missions.at("w3"), "manual", Json::object(), 0);
+    lk = firstTrackCmd(cmds, SvCmdKind::TRACK_LOCK);
+    ASSERT_TRUE(lk != nullptr);
+    lane3.onActionResult(lk->action_id, true, "", 100);
+    const Json saved = lane3.serializeState(200);
+    ASSERT_TRUE(saved["slots"][0]["track_scope"] == true);
+    ASSERT_EQ(saved["slots"][0]["track_party"], "unit_b");
+    ASSERT_EQ(saved["slots"][0]["track_cam"], "cam_b");
+
+    CSensorLane lane4;
+    lane4.bindPackage(&pkg3);
+    lane4.bindTrackResolver(&resolver3);
+    lane4.onRestore("run3", saved, 5000);
+    std::vector<SvCommand> stop = lane4.onRunStop("test");
+    const SvCommand* un = firstTrackCmd(stop, SvCmdKind::TRACK_UNLOCK);
+    ASSERT_TRUE(un != nullptr);
+    ASSERT_EQ(un->name, "unit_b");
+    ASSERT_EQ(un->with["cam"], "cam_b");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_track_resolve_target_pure ()
+{
+    std::cout << "Testing: MP-0217 svResolveTrackTarget - confirmed-only, freshest trk member..." << std::endl;
+
+    world::WmDetection a;      // cam_a's track 7 - the freshest member
+    a.id = "d1"; a.target_class = "person"; a.source_party = "unit_a";
+    a.trk = "7"; a.fleet_ms = 9000;
+    a.payload = Json{{"cam_id", "cam_a"}, {"class", "person"}};
+    world::WmDetection b;      // older untracked member
+    b.id = "d0"; b.target_class = "person"; b.source_party = "unit_a";
+    b.fleet_ms = 1000;
+    b.payload = Json{{"cam_id", "cam_a"}};
+    world::WmDetection c;      // a tracked member of a CANDIDATE target
+    c.id = "d2"; c.target_class = "car"; c.source_party = "unit_c";
+    c.trk = "1"; c.fleet_ms = 8000;
+    c.payload = Json{{"cam_id", "cam_c"}};
+
+    std::map<std::string, world::WmDetection> dets =
+        {{"d1", a}, {"d0", b}, {"d2", c}};
+    world::WmTarget t_person;
+    t_person.target_id = "d0"; t_person.target_class = "person";
+    t_person.state = world::WmState::Confirmed;
+    t_person.member_detection_ids = {"d0", "d1"};
+    world::WmTarget t_car;
+    t_car.target_id = "d2"; t_car.target_class = "car";
+    t_car.state = world::WmState::Candidate;   // never locks
+    t_car.member_detection_ids = {"d2"};
+
+    SvTrackLockTarget out;
+    ASSERT_TRUE(svResolveTrackTarget({t_car, t_person}, dets,
+                Json{{"target", "person"}}, out));
+    ASSERT_EQ(out.party, "unit_a");
+    ASSERT_EQ(out.trk, "7");
+    ASSERT_EQ(out.cam, "cam_a");
+    ASSERT_EQ(out.target_id, "d0");
+
+    // a candidate-only class never resolves
+    ASSERT_FALSE(svResolveTrackTarget({t_car, t_person}, dets,
+                 Json{{"target", "car"}}, out));
+    // an unknown class never resolves
+    ASSERT_FALSE(svResolveTrackTarget({t_car, t_person}, dets,
+                 Json{{"target", "boat"}}, out));
+    // a confirmed target with no tracked member never resolves
+    t_person.member_detection_ids = {"d0"};
+    ASSERT_FALSE(svResolveTrackTarget({t_person}, dets,
+                 Json{{"target", "person"}}, out));
+    // a non-target selector is not the resolver's job
+    ASSERT_FALSE(svResolveTrackTarget({t_car, t_person}, dets,
+                 Json{{"trk", 7}}, out));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Mission Supervisor sensor-lane tests (TASK-SU-02) ===" << std::endl;
@@ -2211,6 +2626,13 @@ int main ()
     if (!test_perceive_repeat_and_persist()) return 1;
     if (!test_perceive_restore_exactly_once_same_cam()) return 1;
     if (!test_perceive_suspend_resume_exit()) return 1;
+
+    if (!test_track_lock_then_pass_end_unlock()) return 1;
+    if (!test_track_waits_then_resolves())       return 1;
+    if (!test_track_abort_and_failure())         return 1;
+    if (!test_track_timeout_and_repeat())        return 1;
+    if (!test_track_direct_selectors_and_persist()) return 1;
+    if (!test_track_resolve_target_pure())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

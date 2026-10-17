@@ -204,6 +204,8 @@ void CSupervisor::init ()
     // nav core and (at package bind) the sensor lane
     m_inst_ctx.owner = this;
     m_core.setInstCtx(&m_inst_ctx);
+    // MP-0217: the TRACK resolver reads the world model under m_lock
+    m_track_resolver.owner = this;
     // P4B-05: the allocation state machine - hooks reference live
     // members (core/bus/clock/roster), bound once
     allocBindHooks();
@@ -2685,6 +2687,13 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     dispatchActionRow(c);
                 break;
 
+            case SvCmdKind::TRACK_LOCK:
+            case SvCmdKind::TRACK_UNLOCK:
+                // MP-0217: lock-on only - never a flight command. The
+                // command's party picks local invoke vs remote envelope
+                dispatchTrackCommand(c);
+                break;
+
             case SvCmdKind::SENSOR_ACTIVATE:
             {
                 // SU-02: a sensor mission activation (op.start pick,
@@ -2873,6 +2882,77 @@ void CSupervisor::dispatchSensorAction (const SvCommand& c)
     row.extra = {{"do", c.action},
                  {"with", c.with.is_object() ? c.with : Json_de::object()}};
 
+    const SvDispatchPlan plan = svPlanActionDispatch(row, c.action_id,
+                                                     SvCapRegistryView());
+    execDispatchPlan(row, plan, c.action_id);
+}
+
+
+void CSupervisor::dispatchTrackCommand (const SvCommand& c)
+{
+    const bool is_lock = (c.kind == SvCmdKind::TRACK_LOCK);
+    const std::string self =
+        de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+
+    if (!c.name.empty() && c.name != self)
+    {
+        // remote observing unit: a unicast sys.track.* envelope on the
+        // fleet bus - the receiver's supervisor dispatches the same
+        // cam-pinned invoke locally (deliverBusEvent)
+        const std::string ev =
+            is_lock ? "sys.track.lock" : "sys.track.unlock";
+        Json_de p = c.with.is_object() ? c.with : Json_de::object();
+        if (is_lock && !c.action_id.empty()) p["aid"] = c.action_id;
+        Json_de wire;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            wire = m_bus.sendSys(ev, p, c.name);
+        }
+        if (wire.is_object() && !wire.empty())
+        {
+            journalAppend(std::string("TRACK ") + (is_lock ? "lock" : "unlock") +
+                          " -> " + c.name +
+                          (is_lock ? " id=" + c.action_id : ""));
+            if (is_lock)
+            {
+                // fire-and-forget like the legacy bridge: the send is
+                // the result - the pass exit still owes the unlock
+                std::vector<SvCommand> sc;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    sc = m_sensor_lane.onActionResult(c.action_id, true, "",
+                                                      nowMs());
+                    if (!sc.empty()) m_persist_dirty = true;
+                }
+                execCommands(sc);
+            }
+        }
+        else
+        {
+            journalAppend(std::string("TRACK ") + (is_lock ? "lock" : "unlock") +
+                          " failed: no fleet route to " + c.name);
+            if (is_lock)
+            {
+                std::vector<SvCommand> sc;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_lock);
+                    sc = m_sensor_lane.onActionResult(c.action_id, false,
+                            "no fleet route to " + c.name, nowMs());
+                }
+                execCommands(sc);
+            }
+        }
+        return;
+    }
+
+    // local: the cam pin resolves the visual_tracker_<cam_id> member
+    // through the same advert registry every invoke uses
+    SvRow row;
+    row.kind = "action";
+    row.step = "sensor";
+    row.extra = {{"do", is_lock ? "visual_tracker.lock"
+                               : "visual_tracker.unlock"},
+                 {"with", c.with.is_object() ? c.with : Json_de::object()}};
     const SvDispatchPlan plan = svPlanActionDispatch(row, c.action_id,
                                                      SvCapRegistryView());
     execDispatchPlan(row, plan, c.action_id);
@@ -3119,6 +3199,8 @@ void CSupervisor::bindSensorLane ()
     // TASK-PF-01: per-resource claim keys resolve through the bound
     // unit's advert registry (unflagged adverts keep namespace claims)
     m_sensor_lane.bindClaimScope(&sv_cap_registry_view);
+    // MP-0217: TRACK steps resolve against this supervisor's world model
+    m_sensor_lane.bindTrackResolver(&m_track_resolver);
     m_package_needs_fc = m_core.package().hasFlightMissions();
     m_sensor_stopped = true;
     m_sensor_restored = false;
@@ -3132,6 +3214,8 @@ void CSupervisor::resetSensorLane ()
     m_sensor_lane = CSensorLane();
     m_sensor_lane.bindEvidence(&m_core.evidence());
     m_sensor_lane.bindGatePeers(&m_gate_peers);   // P4A-10
+    // MP-0217: the resolver outlives the package (the world model does)
+    m_sensor_lane.bindTrackResolver(&m_track_resolver);
     m_sensor_stopped = true;
     m_sensor_restored = false;
     m_package_needs_fc = true;

@@ -77,6 +77,19 @@ std::set<std::string> de::mission_supervisor::svClaimKeys (
                         keys.insert(resolved);
                 }
             }
+            // MP-0217: a track step invokes visual_tracker.lock (and the
+            // exit's unlock). Its cam routes at run time, so the whole
+            // visual_tracker_<cam_id> family is claimed - a step that may
+            // lock any tracker collides with every tracker claim
+            else if (st.kind == SvSensorStepKind::TRACK)
+            {
+                collect("visual_tracker.lock");
+                collect("visual_tracker.unlock");
+                if (reg != nullptr)
+                    for (const std::string& n : reg->namespaces())
+                        if (n.compare(0, 15, "visual_tracker_") == 0)
+                            keys.insert(n);
+            }
         }
         for (const SvExitAction& x : m.on_exit) collect(x.action);
 
@@ -86,6 +99,61 @@ std::set<std::string> de::mission_supervisor::svClaimKeys (
             for (const std::string& a : acts) keys.insert(prefix + a);
     }
     return keys;
+}
+
+
+bool de::mission_supervisor::svResolveTrackTarget (
+        const std::vector<world::WmTarget>& targets,
+        const std::map<std::string, world::WmDetection>& detections,
+        const Json_de& selector, SvTrackLockTarget& out)
+{
+    if (!selector.is_object()) return false;
+    const std::string sel_target =
+        (selector.contains("target") && selector["target"].is_string())
+            ? selector["target"].get<std::string>() : "";
+    if (sel_target.empty()) return false;      // only {target} resolves here
+
+    // detections carry cam_id only inside the original payload
+    const auto det_cam = [] (const world::WmDetection& d) -> std::string
+    {
+        if (d.payload.is_object() && d.payload.contains("cam_id") &&
+            d.payload["cam_id"].is_string())
+            return d.payload["cam_id"].get<std::string>();
+        return "";
+    };
+
+    // only a confirmed target locks - a candidate is not safe to aim at.
+    // Across every confirmed target of the class the freshest tracked
+    // member wins (a later detection may join an older cluster).
+    const world::WmDetection* pick = nullptr;
+    const world::WmTarget*    pick_target = nullptr;
+    for (const world::WmTarget& t : targets)
+    {
+        if (t.state != world::WmState::Confirmed) continue;
+        if (t.target_class != sel_target) continue;
+
+        // members walk in (t, id) order - a later tracked one replaces
+        // an earlier pick across every matching target
+        for (const std::string& det_id : t.member_detection_ids)
+        {
+            const auto it = detections.find(det_id);
+            if (it == detections.end()) continue;
+            const world::WmDetection& d = it->second;
+            if (d.trk.empty()) continue;      // nothing to lock on
+            if (pick == nullptr || world::wmDetLess(*pick, d))
+            {
+                pick = &d;
+                pick_target = &t;
+            }
+        }
+    }
+    if (pick == nullptr) return false;
+
+    out.target_id = pick_target->target_id;
+    out.party     = pick->source_party;
+    out.trk       = pick->trk;
+    out.cam       = det_cam(*pick);
+    return true;
 }
 
 
@@ -300,6 +368,10 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
         if (st.kind == SvSensorStepKind::GATE &&
             st.cond.is_object() && !st.cond.empty())
             return true;        // P4A-10: any fact may complete the cond
+        // MP-0217: a track step mid-resolve re-attempts on every event -
+        // a new detection or a target state change may complete it
+        if (st.kind == SvSensorStepKind::TRACK)
+            return s.pending_action_id.empty();
         return (st.kind == SvSensorStepKind::GATE ||
                 st.kind == SvSensorStepKind::BRANCH) && st.event == name;
     };
@@ -325,6 +397,13 @@ std::vector<SvCommand> CSensorLane::onEvent (const std::string& name,
                 ++s.cursor;
                 advanceSlot(i, now_ms, cmds);
             }
+            continue;
+        }
+        // MP-0217: a track step re-resolves on the event - a hit
+        // dispatches the lock and the step waits on its result
+        if (st.kind == SvSensorStepKind::TRACK)
+        {
+            (void) trackTryLock(i, st, now_ms, cmds);
             continue;
         }
         // P4F-02: an age-bounded step ignores a fact that is already too
@@ -536,6 +615,10 @@ std::vector<SvCommand> CSensorLane::onActionResult (const std::string& action_id
         s.pending_action_id.clear();
         if (ok)
         {
+            // MP-0217: a track step's lock landed - the pass exit must
+            // unlock the same (party, cam) once
+            if (st != nullptr && st->kind == SvSensorStepKind::TRACK)
+                s.track_scope = true;
             cmds.push_back(SvCommand::journal("S: " + s.mission->id + " " +
                     step_id + " ok"));
             ++s.cursor;
@@ -681,6 +764,13 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
             s.perceive_scope = sj.value("perceive_scope", false);
             s.perceive_step = sj.value("perceive_step", "");
             s.perceive_cam = sj.value("perceive_cam", "");
+            // MP-0217: a landed lock survives a reboot - the exit must
+            // still unlock the same (party, cam)
+            s.track_scope = sj.value("track_scope", false);
+            s.track_step  = sj.value("track_step", "");
+            s.track_party = sj.value("track_party", "");
+            s.track_trk   = sj.value("track_trk", "");
+            s.track_cam   = sj.value("track_cam", "");
             s.pass_started_ms = now_ms;
 
             if (s.cursor >= (int) m->steps.size() && m->end_state != "repeat")
@@ -754,6 +844,15 @@ std::vector<SvCommand> CSensorLane::onRestore (const std::string& run_id,
                     cmds.push_back(SvCommand::journal("S: " + m->id +
                             " re-dispatch " + c.action + " id=" + c.action_id +
                             " (restored)"));
+                }
+                else if (m->steps[s.cursor].kind == SvSensorStepKind::TRACK)
+                {
+                    // MP-0217: a lock in flight keeps its saved action id
+                    // (the invoke's result drives the step again); a step
+                    // still mid-resolve simply tries again now
+                    SvSensorSlot& rs = m_slots[si];
+                    if (rs.pending_action_id.empty())
+                        trackTryLock(si, m->steps[rs.cursor], now_ms, cmds);
                 }
                 continue;
             }
@@ -832,6 +931,22 @@ void CSensorLane::advanceSlot (const int slot_index, const int64_t now_ms,
                     cmds.push_back(SvCommand::journal("S: " + m->id + " do " +
                             st.action + " id=" + c.action_id));
                 }
+                return;
+            }
+
+            case SvSensorStepKind::TRACK:
+            {
+                // MP-0217: one deadline covers resolve + lock. While the
+                // resolve has not produced a lock the step waits (any
+                // event re-arms the attempt); a waiting lock result
+                // drives the same result path a DO does.
+                s.deadline_ms = now_ms + (int64_t) (st.timeout_s * 1000.0);
+                if (!s.pending_action_id.empty()) return;
+                if (trackTryLock(slot_index, st, now_ms, cmds)) return;
+                cmds.push_back(SvCommand::journal("S: " + m->id +
+                        " track " + st.id +
+                        " waits (no confirmed target yet, " +
+                        std::to_string((int) st.timeout_s) + " s)"));
                 return;
             }
 
@@ -1161,6 +1276,30 @@ void CSensorLane::dispatchOnExit (SvSensorSlot& s,
         // send a stray restore
         s.perceive_scope = false;
     }
+    // MP-0217: a landed tracker lock releases on exit - same guard as
+    // the perceive restore (pass end, suspension, op_end, operator end,
+    // run stop); a repeat pass keeps it, same as its claims. The unlock
+    // goes to the (party, cam) the lock resolved to - local invoke or a
+    // remote sys.track.unlock envelope.
+    if (s.track_scope)
+    {
+        SvCommand c;
+        c.kind = SvCmdKind::TRACK_UNLOCK;
+        c.action = "visual_tracker.unlock";
+        c.name = s.track_party;
+        c.with = s.track_cam.empty()
+               ? Json_de::object()
+               : Json_de::object({{"cam", s.track_cam}});
+        c.action_id = m_run_id + ":s:" + s.mission->id + ":" +
+                      std::to_string(s.activation_no) + ":xu";
+        cmds.push_back(c);
+        cmds.push_back(SvCommand::journal("S: " + s.mission->id +
+                " track unlock (scope " +
+                (s.track_step.empty() ? "?" : s.track_step) +
+                " trk=" + s.track_trk + " unit=" + s.track_party +
+                ") id=" + c.action_id));
+        s.track_scope = false;
+    }
 }
 
 
@@ -1199,6 +1338,63 @@ void CSensorLane::activateBranchTarget (const std::string& target,
 }
 
 
+bool CSensorLane::trackTryLock (const int slot_index, const SvSensorStep& st,
+                                const int64_t now_ms,
+                                std::vector<SvCommand>& cmds)
+{
+    (void) now_ms;
+    SvSensorSlot& s = m_slots[slot_index];
+    const SvMission* m = s.mission;
+    SvTrackLockTarget lt;
+    if (m_track_resolver == nullptr ||
+        !m_track_resolver->svResolveTrack(st, lt))
+        return false;
+    if (s.pending_action_id.empty())
+        s.pending_action_id = makeActionId(s, s.cursor);
+    // MP-0217: lock-on only - never a flight command. The command names
+    // the observing party: self -> a local visual_tracker.lock invoke,
+    // a remote party -> a unicast sys.track.lock envelope; the cam pin
+    // routes to the matching visual_tracker_<cam_id> member.
+    SvCommand c;
+    c.kind = SvCmdKind::TRACK_LOCK;
+    c.action = "visual_tracker.lock";
+    c.name = lt.party;
+    c.action_id = s.pending_action_id;
+    Json_de params = Json_de::object();
+    if (!lt.cls.empty())
+    {
+        // a direct {cls} selector: the tracker picks its own confirmed
+        // track of the class (visual_tracker.lock's class param)
+        params["class"] = lt.cls;
+    }
+    else
+    {
+        // the tracker's lock param is an integer trk; the wm string form
+        // is decimal for the numeric ids obs 6546 emits - a non-numeric
+        // id is passed through for the invoke's own validation to refuse
+        const bool numeric = !lt.trk.empty() &&
+            std::all_of(lt.trk.begin(), lt.trk.end(),
+                        [] (char ch) { return ch >= '0' && ch <= '9'; });
+        params["trk"] = numeric ? Json_de(std::stoll(lt.trk)) : Json_de(lt.trk);
+    }
+    if (!lt.cam.empty()) params["cam"] = lt.cam;
+    c.with = params;
+    cmds.push_back(c);
+    cmds.push_back(SvCommand::journal("S: " + m->id + " track " + st.id +
+            " lock " + (!lt.cls.empty() ? "class=" + lt.cls : "trk=" + lt.trk) +
+            " unit=" + lt.party +
+            (lt.cam.empty() ? "" : " cam=" + lt.cam) +
+            " tid=" + lt.target_id + " id=" + c.action_id));
+    // the resolved lock rides the slot: the ok result marks the pass
+    // scope and the exit unlocks the same (party, cam)
+    s.track_step  = st.id;
+    s.track_party = lt.party;
+    s.track_trk   = lt.trk;
+    s.track_cam   = lt.cam;
+    return true;
+}
+
+
 bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
                                 std::vector<SvCommand>& cmds)
 {
@@ -1212,13 +1408,16 @@ bool CSensorLane::stepTimedOut (const int slot_index, const int64_t now_ms,
     {
         case SvSensorStepKind::DO:
         case SvSensorStepKind::PERCEIVE:
+        case SvSensorStepKind::TRACK:
         {
             s.pending_action_id.clear();
             const std::string policy = (st.on_error == "continue")
                                      ? "continue" : "end";
             cmds.push_back(SvCommand::journal("S: " + m->id +
                     (st.kind == SvSensorStepKind::PERCEIVE
-                     ? " perceive " : " do ") + st.id +
+                     ? " perceive "
+                     : st.kind == SvSensorStepKind::TRACK
+                     ? " track " : " do ") + st.id +
                     " timed out -> " + policy));
             if (policy == "continue")
             {
@@ -1442,6 +1641,13 @@ Json_de CSensorLane::serializeState (const int64_t now_ms) const
         sj["perceive_scope"] = s.perceive_scope;
         sj["perceive_step"] = s.perceive_step;
         sj["perceive_cam"] = s.perceive_cam;
+        // MP-0217: a landed tracker lock must survive a reboot so the
+        // pass exit still unlocks the same (party, cam)
+        sj["track_scope"] = s.track_scope;
+        sj["track_step"]  = s.track_step;
+        sj["track_party"] = s.track_party;
+        sj["track_trk"]   = s.track_trk;
+        sj["track_cam"]   = s.track_cam;
         slots.push_back(sj);
     }
     j["slots"] = slots;

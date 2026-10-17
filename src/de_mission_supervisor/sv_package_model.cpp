@@ -334,6 +334,46 @@ static SvSensorStep parseSensorStep (const Json_de& j, const std::string& path)
         if (s.on_error != "continue" && s.on_error != "end")
             fail(path, "unknown on_error '" + s.on_error + "'");
     }
+    else if (k == "track")
+    {
+        // MP-0217 (de.package/2.6): the tracker lock step. The selector
+        // ({target|trk|cls} in `with`) resolves to a confirmed
+        // world-model member detection's (src, trk, cam_id) at run time;
+        // the lane sends visual_tracker.lock to that unit's cam-matched
+        // tracker and the pass exit unlocks it once.
+        s.kind = SvSensorStepKind::TRACK;
+        Json_de sel = Json_de::object();
+        int nsel = 0;
+        if (j.contains("target"))
+        {
+            if (!j["target"].is_string() || j["target"].get<std::string>().empty())
+                fail(path, "'target' must be a non-empty string");
+            sel["target"] = j["target"];
+            ++nsel;
+        }
+        if (j.contains("trk"))
+        {
+            if (!j["trk"].is_number_integer() || j["trk"].get<int64_t>() < 1)
+                fail(path, "'trk' must be an integer >= 1");
+            sel["trk"] = j["trk"];
+            ++nsel;
+        }
+        if (j.contains("cls"))
+        {
+            if (!j["cls"].is_string() || j["cls"].get<std::string>().empty())
+                fail(path, "'cls' must be a non-empty string");
+            sel["cls"] = j["cls"];
+            ++nsel;
+        }
+        if (nsel != 1)
+            fail(path, "a track step needs exactly one of 'target', 'trk', 'cls'");
+        s.with = sel;
+        s.timeout_s = optNumber(j, "timeout", 10);
+        if (s.timeout_s <= 0) fail(path, "'timeout' must be > 0");
+        s.on_error = optString(j, "on_error", "end");
+        if (s.on_error != "continue" && s.on_error != "end")
+            fail(path, "unknown on_error '" + s.on_error + "'");
+    }
     else
         fail(path, "unknown step kind '" + k + "'");
     return s;
@@ -554,12 +594,15 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // MP-0215: 2.5 adds sensor 'perceive' steps; like 2.3 it may or may
     // not carry fleet metadata (op_hash is always emitted, fleet only
     // when the op uses a fleet feature)
+    // MP-0217: 2.6 adds sensor 'track' steps - always fleet (the step's
+    // lock resolves through the shared world model on the 1090 bus)
     if (schema != "de.package/2" && schema != "de.package/2.1" &&
         schema != "de.package/2.2" && schema != "de.package/2.3" &&
-        schema != "de.package/2.4" && schema != "de.package/2.5")
+        schema != "de.package/2.4" && schema != "de.package/2.5" &&
+        schema != "de.package/2.6")
         fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
-             "'de.package/2.2', 'de.package/2.3', 'de.package/2.4' or "
-             "'de.package/2.5', got '" + schema + "'");
+             "'de.package/2.2', 'de.package/2.3', 'de.package/2.4', "
+             "'de.package/2.5' or 'de.package/2.6', got '" + schema + "'");
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");
@@ -575,7 +618,8 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
          (j.contains("op_hash") || j.contains("fleet"))) ||
         (schema == "de.package/2.4") ||
         (schema == "de.package/2.5" &&
-         (j.contains("op_hash") || j.contains("fleet")));
+         (j.contains("op_hash") || j.contains("fleet"))) ||
+        (schema == "de.package/2.6");
     if (fleet_schema)
     {
         pkg.has_fleet = true;
@@ -693,7 +737,7 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // MP-0215: a 2.5 package can carry templates too (the schema bumps
     // over 2.3/2.4 features) - the 2.3-required rule stays 2.3-only
     if (schema == "de.package/2.3" || schema == "de.package/2.4" ||
-        schema == "de.package/2.5")
+        schema == "de.package/2.5" || schema == "de.package/2.6")
     {
         if (schema == "de.package/2.3" &&
             (!j.contains("templates") || !j["templates"].is_object() ||

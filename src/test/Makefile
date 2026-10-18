@@ -94,6 +94,9 @@ NRC_TEST_SOURCES = test_sv_nav_recheck.cpp
 # TASK-SU-06: the static-location policy (pure - parse + decide + class)
 SLOC_SOURCES = $(SRCDIR)/de_broker/de_static_location_policy.cpp
 SLOC_TEST_SOURCES = test_static_location_policy.cpp
+# TASK-25 (GL-0032): the CPU busy monitor (pure - parse + hysteresis)
+CPUMON_SOURCES = $(SRCDIR)/de_broker/de_cpu_monitor.cpp
+CPUMON_TEST_SOURCES = test_cpu_monitor.cpp
 
 # Object files
 SV_OBJECTS = sv_package_model_core.o sv_evidence_core.o sv_core.o
@@ -142,6 +145,8 @@ GRANT_OBJECTS = sv_launch_grant_t.o
 GRANT_TEST_OBJECTS = test_sv_launch_grant.o
 DECIDE_OBJECTS = sv_launch_decide_t.o sv_launch_grant_t.o geo_core_lg.o
 DECIDE_TEST_OBJECTS = test_sv_launch_decide.o
+CPUMON_OBJECTS = de_cpu_monitor.o
+CPUMON_TEST_OBJECTS = test_cpu_monitor.o
 
 # Target executables
 SV_CORE_TARGET = test_sv_core
@@ -174,10 +179,11 @@ DECIDE_TARGET = test_sv_launch_decide
 JRN_TARGET = test_sv_journal
 NRC_TARGET = test_sv_nav_recheck
 SLOC_TARGET = test_static_location_policy
+CPUMON_TARGET = test_cpu_monitor
 
-.PHONY: all test run sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue run-sv-launch-grant run-sv-launch-decide sv-journal run-sv-journal nav-recheck run-nav-recheck static-location-policy run-static-location-policy clean help
+.PHONY: all test run sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue run-sv-launch-grant run-sv-launch-decide sv-journal run-sv-journal nav-recheck run-nav-recheck static-location-policy run-static-location-policy cpu-monitor run-cpu-monitor clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal nav-recheck static-location-policy
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal nav-recheck static-location-policy cpu-monitor
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -262,6 +268,11 @@ static-location-policy: $(SLOC_TARGET)
 
 $(SLOC_TARGET): $(SLOC_TEST_SOURCES) $(SLOC_SOURCES) $(SRCDIR)/de_broker/de_static_location_policy.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -o $@ $(SLOC_TEST_SOURCES) $(SLOC_SOURCES)
+
+cpu-monitor: $(CPUMON_TARGET)
+
+$(CPUMON_TARGET): $(CPUMON_TEST_SOURCES) $(CPUMON_SOURCES) $(SRCDIR)/de_broker/de_cpu_monitor.hpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -o $@ $(CPUMON_TEST_SOURCES) $(CPUMON_SOURCES)
 
 $(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
@@ -643,7 +654,10 @@ run-nav-recheck: $(NRC_TARGET)
 run-static-location-policy: $(SLOC_TARGET)
 	./$(SLOC_TARGET)
 
-test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(GRANT_TARGET) $(DECIDE_TARGET) $(JRN_TARGET) $(NRC_TARGET) $(SLOC_TARGET)
+run-cpu-monitor: $(CPUMON_TARGET)
+	./$(CPUMON_TARGET)
+
+test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(GRANT_TARGET) $(DECIDE_TARGET) $(JRN_TARGET) $(NRC_TARGET) $(SLOC_TARGET) $(CPUMON_TARGET)
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -674,6 +688,7 @@ test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(S
 	./$(JRN_TARGET)
 	./$(NRC_TARGET)
 	./$(SLOC_TARGET)
+	./$(CPUMON_TARGET)
 
 run: test
 

@@ -166,10 +166,32 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
         if (st.phase == SvAllocPhase::DONE) continue;
         const uint64_t window = (uint64_t) bidWindowMs(st);
 
+        // GL-0029: while the spec expects more bidders than we have seen,
+        // both decision deadlines defer from `window` to `bid_cap_s`
+        // (absolute from begin). A copy crossing two lossy legs needs
+        // many resend rounds to converge; publishing over the partial
+        // set under-allocates with no repair path. The instant the set
+        // completes the deadline collapses back to window + delay, so a
+        // complete bid set never waits longer than before.
+        const int  expected = expectedBidders(st);
+        const bool waiting  = expected > 0 &&
+                              (int) st.bids.size() < expected;
+        const uint64_t decision_ms =
+            st.begin_ms + (waiting ? (uint64_t) bidCapMs(st) : window);
+
         // --- the vehicle coordinator: lowest party id among the bids it
         //     has seen publishes prec:1 at window + 1 s after the first bid
+        if (waiting && now_ms >= st.begin_ms + window + C_COORD_DELAY_MS &&
+            st.wait_logged_n != (int) st.bids.size())
+        {
+            st.wait_logged_n = (int) st.bids.size();
+            journalLine("ALLOC_WAIT", st.aid + " bids " +
+                        std::to_string(st.bids.size()) + "/" +
+                        std::to_string(expected));
+        }
+
         if (!st.assign_seen && !st.coord_published &&
-            now_ms >= st.begin_ms + window + C_COORD_DELAY_MS)
+            now_ms >= decision_ms + C_COORD_DELAY_MS)
         {
             st.coord_published = true;
             bool lowest = true;
@@ -198,8 +220,11 @@ void CSvAlloc::onTick (const uint64_t now_ms, std::vector<SvCommand>& cmds)
 
         // --- the deterministic fallback: no assign by window + 6 s → run
         //     the same assignment over the bids we have and proceed as if
-        //     it had arrived (claims repair divergent bid sets)
-        if (!st.assign_seen && now_ms >= st.begin_ms + window + C_FALLBACK_DELAY_MS)
+        //     it had arrived (claims repair divergent bid sets). Under an
+        //     incomplete expected bid set it waits for the cap too - a
+        //     local fallback over a partial set would diverge the same
+        //     way a premature coordinator publish does.
+        if (!st.assign_seen && now_ms >= decision_ms + C_FALLBACK_DELAY_MS)
         {
             journalLine("ALLOC_FALLBACK", st.aid + " " + st.mission_id);
             std::string err;
@@ -683,6 +708,28 @@ int CSvAlloc::bidWindowMs (const SvAllocState& st) const
 {
     const double w = numField(st.spec, "bid_window_s", 5.0);
     return w > 0 ? (int) (w * 1000.0) : 5000;
+}
+
+
+int CSvAlloc::expectedBidders (const SvAllocState& st) const
+{
+    // GL-0029: how many bids the coordinator holds its publish for - 0
+    // (absent) keeps the original fixed-window behaviour
+    const double n = numField(st.spec, "expect_bidders", 0.0);
+    return n > 0 ? (int) n : 0;
+}
+
+
+int CSvAlloc::bidCapMs (const SvAllocState& st) const
+{
+    // GL-0029: the bounded cap on waiting for missing bidders, absolute
+    // from begin - default 2x window (or window + 10 s, whichever is
+    // larger); never shorter than the window itself
+    const double w = numField(st.spec, "bid_window_s", 5.0);
+    const double window_s = w > 0 ? w : 5.0;
+    double cap_s = numField(st.spec, "bid_cap_s", -1.0);
+    if (cap_s <= 0) cap_s = std::max(2.0 * window_s, window_s + 10.0);
+    return (int) (std::max(cap_s, window_s) * 1000.0);
 }
 
 

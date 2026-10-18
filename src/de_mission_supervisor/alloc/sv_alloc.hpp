@@ -77,6 +77,9 @@ struct SvAllocState
     /// assign only replaces within it and before the sector has started
     uint64_t    assign_first_ms  = 0;
     bool        coord_published  = false;  ///< coordinator shot taken (or declined)
+    /// GL-0029: bid count the last ALLOC_WAIT journal was emitted for
+    /// while the expected-bidder deadline was deferred (-1 = none yet)
+    int         wait_logged_n    = -1;
 
     /// sector index → last claim seen (for conflict resolution)
     std::map<int, Json_de> claims;
@@ -210,6 +213,11 @@ private:
                      Json_de& clip_out, std::string& error_out) const;
     void sendOwnBid (SvAllocState& st, int cur_prio, bool idle);
     int  bidWindowMs (const SvAllocState& st) const;
+    /// GL-0029: spec.expect_bidders — how many bids complete the set (0=off)
+    int  expectedBidders (const SvAllocState& st) const;
+    /// GL-0029: spec.bid_cap_s in ms — the bounded cap on waiting for the
+    /// expected bidders, absolute from begin (default max(2w, w+10 s))
+    int  bidCapMs (const SvAllocState& st) const;
     void mergeOrphans (SvAllocState& st, uint64_t now_ms,
                        std::vector<SvCommand>& cmds);
     void pruneStates (uint64_t now_ms);

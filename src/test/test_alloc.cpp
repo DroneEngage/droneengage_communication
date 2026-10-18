@@ -513,6 +513,106 @@ void smTestOperatorRelease ()
     CHECK_TRUE(h.publishedCount("sys.alloc.release") == 1);
 }
 
+/// GL-0029: expect_bidders defers the coordinator publish until the bid
+/// set is complete or bid_cap_s expires - a bid landing after window+1 s
+/// but before the cap joins the assignment instead of arriving too late
+void smTestExpectedBiddersWait ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    Json spec = AllocHarness::spec(2.0);          // window 2 s
+    spec["expect_bidders"] = 2;
+    spec["bid_cap_s"]      = 20;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    spec, 0, true, 1000, cmds);
+
+    // window+1 s with only the own bid: no publish yet, and the deferral
+    // is journaled so a partial convergence is diagnosable
+    h.alloc.onTick(1000 + 2000 + 1000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+    CHECK_TRUE(h.journaled("ALLOC_WAIT a1 bids 1/2"));
+
+    // nor does the deterministic fallback fire while the set is incomplete
+    h.alloc.onTick(1000 + 2000 + 6000, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_FALLBACK") == false);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+
+    // the late bid arrives after the window but before the cap: the next
+    // tick collapses the deadline and the assign covers the full set
+    Json bid = Json{{"aid", "a1"}, {"party", "u2"},
+                    {"pos", Json::array({10.0, 10.0})},
+                    {"bat", 50}, {"cur_prio", 0}, {"idle", true}, {"t", 0}};
+    h.alloc.onEnvelope("sys.alloc.bid", bid, 10000, cmds);
+    h.alloc.onTick(10500, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 1);
+    Json asg;
+    for (const Json& e : h.published)
+        if (e["n"] == "sys.alloc.assign") asg = e["p"];
+    CHECK_TRUE(asg["bidset"].size() == 2);
+    CHECK_TRUE(asg["sectors"].size() == 2);
+    CHECK_TRUE(h.activations.size() == 1);
+    CHECK_TRUE(h.activations[0]["alloc"]["n"] == 2);
+    CHECK_TRUE(h.journaled("CLAIM a1 index 0 of 2"));
+}
+
+/// the deferral is bounded: a bidder that never arrives lets the
+/// coordinator publish over the partial set at bid_cap_s + 1 s
+void smTestExpectedBiddersCap ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    Json spec = AllocHarness::spec(2.0);
+    spec["expect_bidders"] = 2;
+    spec["bid_cap_s"]      = 20;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    spec, 0, true, 1000, cmds);
+
+    h.alloc.onTick(1000 + 2000 + 6000, cmds);      // past window+6: nothing
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+    CHECK_TRUE(h.journaled("ALLOC_FALLBACK") == false);
+
+    h.alloc.onTick(1000 + 20000 + 999, cmds);      // still inside the cap
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 0);
+
+    h.alloc.onTick(1000 + 20000 + 1000, cmds);     // cap + 1 s: publish
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 1);
+    Json asg;
+    for (const Json& e : h.published)
+        if (e["n"] == "sys.alloc.assign") asg = e["p"];
+    CHECK_TRUE(asg["bidset"].size() == 1);
+    CHECK_TRUE(h.journaled("CLAIM a1 index 0 of 1"));
+}
+
+/// the non-coordinator fallback also waits for the cap while its own bid
+/// set is incomplete - it must not decide over a partial set first
+void smTestFallbackWaitsForCap ()
+{
+    AllocHarness h;
+    h.self_party = "u2";                    // u1 outranks: no coord shot
+    std::vector<SvCommand> cmds;
+    Json spec = AllocHarness::spec(2.0);
+    spec["expect_bidders"] = 3;
+    spec["bid_cap_s"]      = 20;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    spec, 0, true, 1000, cmds);
+    Json bid = Json{{"aid", "a1"}, {"party", "u1"},
+                    {"pos", Json::array({10.0, 10.0})},
+                    {"bat", 50}, {"cur_prio", 0}, {"idle", true}, {"t", 0}};
+    h.alloc.onEnvelope("sys.alloc.bid", bid, 1100, cmds);
+
+    // window+6 s with 2/3 bids: the fallback defers instead of assigning
+    h.alloc.onTick(1000 + 2000 + 6000, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_FALLBACK") == false);
+    CHECK_TRUE(h.alloc.states().at("a1").phase ==
+               alloc::SvAllocPhase::BIDDING);
+
+    // past cap+6 s it decides locally over the partial set
+    h.alloc.onTick(1000 + 20000 + 6000, cmds);
+    CHECK_TRUE(h.journaled("ALLOC_FALLBACK a1"));
+    CHECK_TRUE(h.journaled("ALLOC_ASSIGN a1"));
+    CHECK_TRUE(h.alloc.states().at("a1").phase != alloc::SvAllocPhase::BIDDING);
+}
+
 int smMain ()
 {
     const int before = g_failures;
@@ -527,6 +627,9 @@ int smMain ()
     smTestFirstBidWins();
     smTestApprovalPausesStall();
     smTestOperatorRelease();
+    smTestExpectedBiddersWait();
+    smTestExpectedBiddersCap();
+    smTestFallbackWaitsForCap();
     std::cout << (g_failures == before ? "PASS" : "FAIL")
               << " alloc state machine" << std::endl;
     return g_failures == before ? 0 : 1;

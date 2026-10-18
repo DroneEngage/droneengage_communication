@@ -510,7 +510,7 @@ static const char* TEST_PKG_CLASSES = R"json(
 
 bool test_classes_package ()
 {
-    std::cout << "Testing: de.package/2.4 accepted, 2.6 refused..." << std::endl;
+    std::cout << "Testing: de.package/2.4 + 2.6 accepted, 2.7 refused..." << std::endl;
 
     SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_CLASSES));
     ASSERT_TRUE(pkg.has_fleet);
@@ -519,11 +519,20 @@ bool test_classes_package ()
     ASSERT_EQ(pkg.fleet["event_target_classes"]["detect.detected"][0],
               "human");
 
-    // 2.6 is refused with a clear schema error
-    try
+    // MP-0217: 2.6 (sensor 'track' steps) is inside the accepted range
     {
         Json j = Json::parse(TEST_PKG_CLASSES);
         j["schema"] = "de.package/2.6";
+        SvPackage pkg26 = svPackageFromJson(j);
+        ASSERT_TRUE(pkg26.has_fleet);
+        ASSERT_EQ(pkg26.operation_hash, "oh_abc");
+    }
+
+    // 2.7 is above the supported range - refused with a clear schema error
+    try
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j["schema"] = "de.package/2.7";
         svPackageFromJson(j);
         ASSERT_TRUE(false);            // did not throw
     }

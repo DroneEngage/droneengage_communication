@@ -81,6 +81,14 @@ namespace andruav_servers
              */
             void sendMemoryStatus (const std::string& target_party_id);
 
+            /**
+             * @brief TYPE_AndruavMessage_Error (1008) system-load event on a
+             * CPU busy/free transition (TASK-26 / GL-0033). Carries the
+             * optional MI message_ID so the GCS can act without parsing DS.
+             * Fired only on transitions, never periodically.
+             */
+            void sendCpuBusyState (const std::string& target_party_id, const bool super_busy, const double usage_percent);
+
         protected:
 
             void API_sendCMD (const std::string& target_party_id, const int command_type, const Json_de& msg) const;

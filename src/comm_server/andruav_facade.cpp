@@ -481,3 +481,37 @@ void CAndruavFacade::sendMemoryStatus (const std::string& target_party_id)
 
     CAndruavCommServerManager::getInstance().API_sendCMD (target_party_id, TYPE_AndruavMessage_MODULE_HEALTH_STATUS, jMsg);
 }
+
+
+void CAndruavFacade::sendCpuBusyState (const std::string& target_party_id, const bool super_busy, const double usage_percent)
+{
+    /*
+        EN : ERROR_SYSTEM_LOAD - unit system-load event.
+        IT : NOTIFICATION_TYPE_TELEMETRY - reported by the comm/system channel.
+        NT : WARNING on super busy, NOTICE on free.
+        DS : human text with the measured usage %.
+        MI : MESSAGE_ID_CPU_SUPER_BUSY / MESSAGE_ID_CPU_FREE (optional field,
+             older GCS builds ignore it and still show DS).
+    */
+    const int usage_rounded = static_cast<int>(usage_percent + 0.5);
+    const std::string description = super_busy
+        ? ("CPU super busy " + std::to_string(usage_rounded) + "%")
+        : ("CPU free " + std::to_string(usage_rounded) + "%");
+
+    Json_de message =
+        {
+            {"EN", ERROR_SYSTEM_LOAD},
+            {"IT", NOTIFICATION_TYPE_TELEMETRY},
+            {"NT", super_busy ? NOTIFICATION_TYPE_WARNING : NOTIFICATION_TYPE_NOTICE},
+            {"DS", description},
+            {"MI", super_busy ? MESSAGE_ID_CPU_SUPER_BUSY : MESSAGE_ID_CPU_FREE}
+        };
+
+    CAndruavCommServerManager::getInstance().API_sendCMD (target_party_id, TYPE_AndruavMessage_Error, message);
+
+    std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "sendCpuBusyState " << _NORMAL_CONSOLE_TEXT_ << description << std::endl;
+
+    PLOG(plog::info) << "sendCpuBusyState: " << description;
+
+    return ;
+}

@@ -354,5 +354,45 @@
                 "desc": "static geo-projection for fixed AI cameras (TASK-SU-04). On a unit without de_mavlink, de_comm projects 1078 boxes to the ground with the configured 'location' + heading + mount_height_m and fires detect.detected. Omit or set enabled=false on units that run de_mavlink."
             }
         }
+    },
+    {
+        "name": "CPU Monitor",
+        "template": {
+            "cpu_monitor": {
+                "fieldName": "cpu_monitor",
+                "type": "object",
+                "fields": {
+                    "enabled": {
+                        "order": 1,
+                        "type": "bool",
+                        "defaultvalue": true,
+                        "desc": "enable the 1 Hz whole-system CPU watch. False = no CPU busy/free events at all."
+                    },
+                    "super_busy_percent": {
+                        "order": 2,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 90,
+                        "desc": "usage percent at or above which, held for sustain_s, the unit reports CPU super busy (1008 MI=CPU_SUPER_BUSY, WARNING)."
+                    },
+                    "free_percent": {
+                        "order": 3,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 70,
+                        "desc": "usage percent at or below which, held for sustain_s, the unit reports CPU free (1008 MI=CPU_FREE, NOTICE). Must stay below super_busy_percent."
+                    },
+                    "sustain_s": {
+                        "order": 4,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 5,
+                        "desc": "seconds a threshold must hold before the state flips. The band between the thresholds holds the current state (no flapping)."
+                    }
+                },
+                "optional": true,
+                "desc": "whole-system CPU busy watch (TASK-26). Sends one 1008 with MI per busy/free transition - never periodic. free_percent >= super_busy_percent or out-of-range values fall back to the defaults above."
+            }
+        }
     }
 ]

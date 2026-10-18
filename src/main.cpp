@@ -8,6 +8,8 @@
  * */
 
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <signal.h>
 #include <curl/curl.h>
 #include <sys/socket.h>
@@ -44,6 +46,7 @@
 #include "./de_general_mission_planner/mission_manager_base.hpp"
 #include "./de_mission_supervisor/sv_supervisor.hpp"
 #include "./de_broker/de_static_location_policy.hpp"
+#include "./de_broker/de_cpu_monitor.hpp"
 #include <plog/Log.h> 
 #include "plog/Initializers/RollingFileInitializer.h"
 
@@ -61,6 +64,12 @@ notification::CBuzzer &cBuzzer = notification::CBuzzer::getInstance();
 
 std::thread m_scheduler;
 bool exit_scheduler = false;
+
+// TASK-26 (GL-0033): whole-system CPU busy monitor - sampled once a
+// second in the scheduler; a FREE <-> SUPER_BUSY transition sends one
+// 1008 with MI to the GCS.
+static de::comm::CCpuMonitor m_cpu_monitor;
+static de::comm::CpuMonitorConfig m_cpu_monitor_config;
 
 
     
@@ -181,6 +190,29 @@ void scheduler ()
             if (unit_info.vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT && location_info.is_valid)
             {
                 andruav_facade.sendLocationInfo("");
+            }
+
+            // TASK-26 (GL-0033): whole-system CPU busy/free transitions ->
+            // one 1008 with MI per edge, never periodic. Offline goes
+            // through the normal outbound queue (1008 is must_deliver).
+            if (m_cpu_monitor_config.enabled)
+            {
+                std::ifstream proc_stat ("/proc/stat");
+                if (proc_stat)
+                {
+                    std::ostringstream proc_stat_text;
+                    proc_stat_text << proc_stat.rdbuf();
+                    const de::comm::CpuTransition transition =
+                        m_cpu_monitor.update(proc_stat_text.str(), get_time_usec_monotonic() / 1000);
+                    if (transition == de::comm::CpuTransition::BECAME_SUPER_BUSY)
+                    {
+                        andruav_facade.sendCpuBusyState("", true, m_cpu_monitor.lastUsagePercent());
+                    }
+                    else if (transition == de::comm::CpuTransition::BECAME_FREE)
+                    {
+                        andruav_facade.sendCpuBusyState("", false, m_cpu_monitor.lastUsagePercent());
+                    }
+                }
             }
         }
 
@@ -394,6 +426,11 @@ void initModuleManager()
     // de_comm is the communication broker (Boost, libcurl); tighten the
     // generic 500MB/20MB-h defaults to fit this module.
     de::comm::CModuleHealthMonitor::getInstance().configure(400, 20);
+
+    // TASK-26 (GL-0033): optional "cpu_monitor" thresholds for the 1 Hz
+    // scheduler sample (defaults: super_busy 90 / free 70 / sustain 5 s).
+    m_cpu_monitor_config = de::comm::deParseCpuMonitorConfig(jsonConfig);
+    m_cpu_monitor.configure(m_cpu_monitor_config);
 
     // Log Unix socket path with color indicating permission level.
     // Green (root): socket is in /run/de_comm (secure, root-owned).

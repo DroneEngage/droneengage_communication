@@ -211,6 +211,21 @@
         // ,"sigma_alt_m": 2.0
     }
 
+    // "cpu_monitor" is optional - TASK-26 (GL-0033): whole-system CPU
+    // watch sampled at 1 Hz. When usage holds >= super_busy_percent for
+    // sustain_s the unit sends one 1008 with MI=MESSAGE_ID_CPU_SUPER_BUSY
+    // (WARNING); when it holds <= free_percent for sustain_s it sends one
+    // with MI=MESSAGE_ID_CPU_FREE (NOTICE). The band between the two
+    // thresholds holds the current state (no flapping). enabled:false
+    // disables the watch entirely. free_percent >= super_busy_percent
+    // falls back to all defaults with a console warning.
+    // "cpu_monitor"             : {
+    //     "enabled"             : true,
+    //     "super_busy_percent"  : 90,
+    //     "free_percent"        : 70,
+    //     "sustain_s"           : 5
+    // }
+
     //"allow_temp":               cat /sys/class/thermal/thermal_zone0
  
    

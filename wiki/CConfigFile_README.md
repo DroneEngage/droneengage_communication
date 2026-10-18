@@ -104,6 +104,7 @@ cConfigFile.initConfigFile(configName.c_str()); // "de_comm.config.module.json"
 - `location.lat` - Latitude in degE7 format for Stationary Units (optional)
 - `location.alt_abs` - Absolute altitude in millimeters for Stationary Units (optional)
 - `location.alt_rel` - Relative altitude in millimeters for Stationary Units (optional)
+- `cpu_monitor` - Optional object `{enabled, super_busy_percent (90), free_percent (70), sustain_s (5)}`: the 1 Hz whole-system CPU watch. Sends one TYPE_AndruavMessage_Error (1008) with `MI` = MESSAGE_ID_CPU_SUPER_BUSY / MESSAGE_ID_CPU_FREE per transition, EN=ERROR_SYSTEM_LOAD, NT=WARNING/NOTICE. `free_percent >= super_busy_percent` or out-of-range values fall back to defaults with a console warning.
 
 ### 2. **andruav_auth.cpp** - Authentication System
 ```cpp

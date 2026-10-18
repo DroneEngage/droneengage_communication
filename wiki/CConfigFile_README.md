@@ -104,7 +104,7 @@ cConfigFile.initConfigFile(configName.c_str()); // "de_comm.config.module.json"
 - `location.lat` - Latitude in degE7 format for Stationary Units (optional)
 - `location.alt_abs` - Absolute altitude in millimeters for Stationary Units (optional)
 - `location.alt_rel` - Relative altitude in millimeters for Stationary Units (optional)
-- `cpu_monitor` - Optional object `{enabled, super_busy_percent (90), free_percent (70), sustain_s (5)}`: the 1 Hz whole-system CPU watch. Sends one TYPE_AndruavMessage_Error (1008) with `MI` = MESSAGE_ID_CPU_SUPER_BUSY / MESSAGE_ID_CPU_FREE per transition, EN=ERROR_SYSTEM_LOAD, NT=WARNING/NOTICE. `free_percent >= super_busy_percent` or out-of-range values fall back to defaults with a console warning.
+- `cpu_monitor` - Optional object `{enabled, super_busy_percent (90), free_percent (70), sustain_s (5), report_s (10), summary_s (60, 0=off)}`: the distributed unit CPU watch. Every module (de_comm included) samples its own board at 1 Hz and reports to de_comm on the intermodule-only 6547; de_comm's CCpuAggregator merges all boards into the virtual unit state and sends TYPE_AndruavMessage_Error (1008) with `MI` = MESSAGE_ID_CPU_SUPER_BUSY / MESSAGE_ID_CPU_FREE per unit transition and a periodic MESSAGE_ID_CPU_SUMMARY (NT=INFO) every `summary_s` while connected (never queued offline), EN=ERROR_SYSTEM_LOAD, carrying the `CP` per-board detail. `free_percent >= super_busy_percent` or out-of-range values fall back to defaults with a console warning.
 
 ### 2. **andruav_auth.cpp** - Authentication System
 ```cpp

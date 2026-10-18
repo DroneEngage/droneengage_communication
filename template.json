@@ -388,10 +388,24 @@
                         "optional": true,
                         "defaultvalue": 5,
                         "desc": "seconds a threshold must hold before the state flips. The band between the thresholds holds the current state (no flapping)."
+                    },
+                    "report_s": {
+                        "order": 5,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 10,
+                        "desc": "seconds between a module's periodic board CPU reports to de_comm (intermodule 6547 - never reaches the GCS)."
+                    },
+                    "summary_s": {
+                        "order": 6,
+                        "type": "number",
+                        "optional": true,
+                        "defaultvalue": 60,
+                        "desc": "seconds between unit CPU summaries to the GCS (1008 MI=CPU_SUMMARY, INFO). 0 disables summaries. Sent only while connected - never queued offline."
                     }
                 },
                 "optional": true,
-                "desc": "whole-system CPU busy watch (TASK-26). Sends one 1008 with MI per busy/free transition - never periodic. free_percent >= super_busy_percent or out-of-range values fall back to the defaults above."
+                "desc": "distributed unit CPU watch (TASK-33). Every module reads its own cpu_monitor and reports its board to de_comm on 6547; de_comm aggregates all boards and sends 1008 MI=1/2 on unit transitions plus an MI=3 summary every summary_s. free_percent >= super_busy_percent or out-of-range values fall back to the defaults above."
             }
         }
     }

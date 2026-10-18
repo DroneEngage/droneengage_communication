@@ -82,12 +82,22 @@ namespace andruav_servers
             void sendMemoryStatus (const std::string& target_party_id);
 
             /**
-             * @brief TYPE_AndruavMessage_Error (1008) system-load event on a
-             * CPU busy/free transition (TASK-26 / GL-0033). Carries the
-             * optional MI message_ID so the GCS can act without parsing DS.
-             * Fired only on transitions, never periodically.
+             * @brief TYPE_AndruavMessage_Error (1008) unit CPU transition
+             * warning (TASK-33 / GL-0040): MI=CPU_SUPER_BUSY/CPU_FREE, CP
+             * detail object. The payload is built by
+             * CCpuAggregator::deBuildUnitCpuWarning(). Goes through the
+             * normal outbound queue - delivered after a reconnect.
              */
-            void sendCpuBusyState (const std::string& target_party_id, const bool super_busy, const double usage_percent);
+            void sendUnitCpuWarning (const Json_de& payload);
+
+            /**
+             * @brief TYPE_AndruavMessage_Error (1008) periodic unit CPU
+             * summary (MI=CPU_SUMMARY, NT=INFO), payload built by
+             * CCpuAggregator::deBuildUnitCpuSummary(). Sent only while a
+             * server is connected and NEVER queued offline - a stale
+             * summary after reconnect would be worthless noise.
+             */
+            void sendUnitCpuSummary (const Json_de& payload);
 
         protected:
 

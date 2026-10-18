@@ -1345,6 +1345,23 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
         }
         break;
 
+        case TYPE_AndruavMessage_MODULE_CPU_STATUS:
+        {
+            // TASK-33 (GL-0040): a module's board CPU report feeds the
+            // unit CPU aggregator keyed by the sender's module key (the
+            // "k" the GCS uses). Intermodule only: never relayed to the
+            // comm server, never forwarded to other modules; a
+            // server-side copy is blocked by svIsIntermoduleOnlyMessageType.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            const std::string reporter = (sender != nullptr) ? sender->module_key
+                                                             : module_key;
+            if (!reporter.empty())
+            {
+                onModuleCpuReport(reporter, ms);
+            }
+        }
+        break;
+
         case TYPE_AndruavModule_RemoteExecute:
         {   // this is an inter-module message.
             processModuleRemoteExecute(ms);
@@ -1752,6 +1769,23 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             if (jsonMessage.contains(INTERMODULE_MODULE_KEY) != false) // backward compatibility
             {
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
+            }
+        }
+        break;
+
+        case TYPE_AndruavMessage_MODULE_CPU_STATUS:
+        {
+            // TASK-33 (GL-0040): a module's board CPU report feeds the
+            // unit CPU aggregator keyed by the sender's module key (the
+            // "k" the GCS uses). Intermodule only: never relayed to the
+            // comm server, never forwarded to other modules; a
+            // server-side copy is blocked by svIsIntermoduleOnlyMessageType.
+            const MODULE_ITEM_TYPE* sender = findModuleByAddress(ssock);
+            const std::string reporter = (sender != nullptr) ? sender->module_key
+                                                             : module_key;
+            if (!reporter.empty())
+            {
+                onModuleCpuReport(reporter, ms);
             }
         }
         break;
@@ -2811,6 +2845,41 @@ void de::comm::CUavosModulesManager::fireUnitEvent (const std::string& d, const 
     };
 
     dispatchDroneEvent(cmd, "de_comm");
+}
+
+
+void de::comm::CUavosModulesManager::onModuleCpuReport (const std::string& module_key, const Json_de& report)
+{
+    const std::lock_guard<std::mutex> lock(m_cpu_agg_lock);
+    m_cpu_aggregator.onReport(module_key, report, get_time_usec_monotonic() / 1000);
+}
+
+
+int de::comm::CUavosModulesManager::tickUnitCpu (const uint64_t now_ms)
+{
+    const std::lock_guard<std::mutex> lock(m_cpu_agg_lock);
+    return m_cpu_aggregator.tick(now_ms);
+}
+
+
+Json_de de::comm::CUavosModulesManager::buildUnitCpuWarning (const bool became_super_busy, const uint64_t now_ms)
+{
+    const std::lock_guard<std::mutex> lock(m_cpu_agg_lock);
+    return m_cpu_aggregator.deBuildUnitCpuWarning(became_super_busy, now_ms);
+}
+
+
+Json_de de::comm::CUavosModulesManager::buildUnitCpuSummary (const uint64_t now_ms)
+{
+    const std::lock_guard<std::mutex> lock(m_cpu_agg_lock);
+    return m_cpu_aggregator.deBuildUnitCpuSummary(now_ms);
+}
+
+
+void de::comm::CUavosModulesManager::configureUnitCpu (const de::comm::CpuMonitorConfig& config)
+{
+    const std::lock_guard<std::mutex> lock(m_cpu_agg_lock);
+    m_cpu_aggregator.configure(config);
 }
 
 

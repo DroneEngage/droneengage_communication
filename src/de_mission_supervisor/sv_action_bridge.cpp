@@ -242,6 +242,8 @@ bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_t
 {
     // nav-adapter pair (Phase 2) + the capability block (Phase 3, E7)
     // + obs (6546): a GCS must not inject observations into de_tracker.
+    // + 6547 (TASK-33): board CPU reports are module -> de_comm only;
+    // a server-side copy is a spoofed board report.
     // UNIT_CAPABILITIES (1089) is deliberately NOT here: it is the only
     // Phase-3 message a GCS may send (a read-only request).
     return message_type == TYPE_AndruavMessage_NAV_ADAPTER_ACTION
@@ -250,6 +252,7 @@ bool de::mission_supervisor::svIsIntermoduleOnlyMessageType (const int message_t
         || message_type == TYPE_AndruavMessage_CAPABILITY_INVOKE
         || message_type == TYPE_AndruavMessage_CAPABILITY_RESULT
         || message_type == TYPE_AndruavMessage_MODULE_STATE
+        || message_type == TYPE_AndruavMessage_MODULE_CPU_STATUS
         || message_type == TYPE_AndruavMessage_AI_OBSERVATIONS;
 }
 

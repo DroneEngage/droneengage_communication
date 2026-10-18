@@ -9,6 +9,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <sys/socket.h>
 
@@ -22,6 +23,7 @@ using Json = nlohmann::json;
 #include "unixDgramCommunicator.hpp"
 #include "andruav_message_buffer.hpp"
 #include "de_capability_registry.hpp"
+#include "../de_common/de_databus/de_cpu_aggregator.hpp"
 #include "../de_geo/de_geo_projector.hpp"
 
 
@@ -277,6 +279,33 @@ namespace comm
              */
             void forwardOperatorEventToOwner (const std::string& d, const Json_de& payload);
 
+            /**
+             * @brief TASK-33 (GL-0040): merge one module's 6547 board CPU
+             * report into the unit aggregator. @p module_key is the
+             * sender's module key (the "k" the GCS uses for the module
+             * list / health). Thread-safe - called from the consumer
+             * thread (module reports) and the scheduler (de_comm's own
+             * board report).
+             */
+            void onModuleCpuReport (const std::string& module_key, const Json_de& report);
+
+            /**
+             * @brief the aggregator's per-second tick; returns a
+             * UNIT_CPU_EVENT_* bitmask (unit transition edges +
+             * SUMMARY_DUE every cpu_monitor.summary_s).
+             */
+            int tickUnitCpu (const uint64_t now_ms);
+
+            /**
+             * @brief build the 1008 payloads tick() asked for:
+             * MI=1/2 transition warning, MI=3 periodic summary.
+             */
+            Json_de buildUnitCpuWarning (const bool became_super_busy, const uint64_t now_ms);
+            Json_de buildUnitCpuSummary (const uint64_t now_ms);
+
+            /// apply the module's cpu_monitor config to the aggregator
+            void configureUnitCpu (const de::comm::CpuMonitorConfig& config);
+
         public:
 
             void setMessageOnReceive (void (*onReceive)(const char *, int len))
@@ -477,6 +506,15 @@ namespace comm
             de::comm::CMessageBuffer m_buffer;
             std::thread m_consumerThread;
             bool m_running = true;
+
+            /**
+             * @brief TASK-33 (GL-0040): unit CPU aggregator (de_common
+             * CCpuAggregator) hosted here - de_comm is the one process
+             * that sees every board's 6547 report and owns the GCS link.
+             * Guarded by m_cpu_agg_lock (consumer + scheduler threads).
+             */
+            de::comm::CCpuAggregator m_cpu_aggregator;
+            std::mutex m_cpu_agg_lock;
             
     };
 }

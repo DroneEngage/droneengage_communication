@@ -46,7 +46,8 @@
 #include "./de_general_mission_planner/mission_manager_base.hpp"
 #include "./de_mission_supervisor/sv_supervisor.hpp"
 #include "./de_broker/de_static_location_policy.hpp"
-#include "./de_broker/de_cpu_monitor.hpp"
+#include "./de_common/de_databus/de_cpu_monitor.hpp"
+#include "./de_common/de_databus/de_cpu_aggregator.hpp"
 #include <plog/Log.h> 
 #include "plog/Initializers/RollingFileInitializer.h"
 
@@ -65,11 +66,19 @@ notification::CBuzzer &cBuzzer = notification::CBuzzer::getInstance();
 std::thread m_scheduler;
 bool exit_scheduler = false;
 
-// TASK-26 (GL-0033): whole-system CPU busy monitor - sampled once a
-// second in the scheduler; a FREE <-> SUPER_BUSY transition sends one
-// 1008 with MI to the GCS.
+// TASK-33 (GL-0040): de_comm's own board CPU monitor - sampled once a
+// second in the scheduler and fed to the unit CPU aggregator
+// (CUavosModulesManager) as a local report in the same shape modules
+// send on 6547; the aggregator's tick edges/summary go to the GCS as
+// 1008 with MI/CP.
 static de::comm::CCpuMonitor m_cpu_monitor;
 static de::comm::CpuMonitorConfig m_cpu_monitor_config;
+static de::comm::ProcCpuTimes m_prev_proc_times;
+static uint64_t m_prev_proc_ms = 0;
+static bool m_have_prev_proc = false;
+static long m_clock_ticks_per_s = 100;
+static std::string m_board_id;
+static std::string m_module_key_local;
 
 
     
@@ -192,26 +201,70 @@ void scheduler ()
                 andruav_facade.sendLocationInfo("");
             }
 
-            // TASK-26 (GL-0033): whole-system CPU busy/free transitions ->
-            // one 1008 with MI per edge, never periodic. Offline goes
-            // through the normal outbound queue (1008 is must_deliver).
+            // TASK-33 (GL-0040): sample de_comm's own board once a second
+            // with the de_common sampler and report it to the unit CPU
+            // aggregator as a local report; the aggregator's tick edges
+            // become 1008 MI=1/2 warnings and its SUMMARY_DUE the MI=3
+            // periodic summary (sent only while connected, never queued).
             if (m_cpu_monitor_config.enabled)
             {
-                std::ifstream proc_stat ("/proc/stat");
-                if (proc_stat)
+                const uint64_t now_ms = get_time_usec_monotonic() / 1000;
+
+                de::comm::CpuTimes cpu_times;
+                if (de::comm::deReadProcStatCpu(cpu_times))
                 {
-                    std::ostringstream proc_stat_text;
-                    proc_stat_text << proc_stat.rdbuf();
                     const de::comm::CpuTransition transition =
-                        m_cpu_monitor.update(proc_stat_text.str(), get_time_usec_monotonic() / 1000);
-                    if (transition == de::comm::CpuTransition::BECAME_SUPER_BUSY)
+                        m_cpu_monitor.updateFromTimes(cpu_times, now_ms);
+                    const double usage = m_cpu_monitor.lastUsagePercent();
+                    if (usage >= 0.0)
                     {
-                        andruav_facade.sendCpuBusyState("", true, m_cpu_monitor.lastUsagePercent());
+                        int process_usage = 0;
+                        de::comm::ProcCpuTimes proc_times;
+                        if (de::comm::deReadProcSelfStatCpu(proc_times))
+                        {
+                            if (m_have_prev_proc && (now_ms > m_prev_proc_ms))
+                            {
+                                const double proc_pct = de::comm::deProcessCpuUsagePercent(
+                                    m_prev_proc_times, proc_times,
+                                    now_ms - m_prev_proc_ms, m_clock_ticks_per_s);
+                                if (proc_pct >= 0.0) process_usage = static_cast<int>(proc_pct + 0.5);
+                            }
+                            m_prev_proc_times = proc_times;
+                            m_prev_proc_ms    = now_ms;
+                            m_have_prev_proc  = true;
+                        }
+
+                        const int report_event =
+                            (transition == de::comm::CpuTransition::BECAME_SUPER_BUSY)
+                                ? CPU_REPORT_EVENT_BECAME_SUPER_BUSY
+                                : (transition == de::comm::CpuTransition::BECAME_FREE)
+                                    ? CPU_REPORT_EVENT_BECAME_FREE
+                                    : CPU_REPORT_EVENT_PERIODIC;
+                        cUavosModulesManager.onModuleCpuReport(m_module_key_local,
+                            de::comm::deBuildCpuStatusJson(m_board_id,
+                                static_cast<int>(usage + 0.5),
+                                process_usage,
+                                (m_cpu_monitor.state() == de::comm::CpuBusyState::SUPER_BUSY)
+                                    ? CPU_BOARD_STATE_SUPER_BUSY : CPU_BOARD_STATE_FREE,
+                                report_event));
                     }
-                    else if (transition == de::comm::CpuTransition::BECAME_FREE)
-                    {
-                        andruav_facade.sendCpuBusyState("", false, m_cpu_monitor.lastUsagePercent());
-                    }
+                }
+
+                const int unit_events = cUavosModulesManager.tickUnitCpu(now_ms);
+                if ((unit_events & de::comm::UNIT_CPU_EVENT_BECAME_SUPER_BUSY) != 0)
+                {
+                    andruav_facade.sendUnitCpuWarning(
+                        cUavosModulesManager.buildUnitCpuWarning(true, now_ms));
+                }
+                else if ((unit_events & de::comm::UNIT_CPU_EVENT_BECAME_FREE) != 0)
+                {
+                    andruav_facade.sendUnitCpuWarning(
+                        cUavosModulesManager.buildUnitCpuWarning(false, now_ms));
+                }
+                if ((unit_events & de::comm::UNIT_CPU_EVENT_SUMMARY_DUE) != 0)
+                {
+                    andruav_facade.sendUnitCpuSummary(
+                        cUavosModulesManager.buildUnitCpuSummary(now_ms));
                 }
             }
         }
@@ -427,10 +480,19 @@ void initModuleManager()
     // generic 500MB/20MB-h defaults to fit this module.
     de::comm::CModuleHealthMonitor::getInstance().configure(400, 20);
 
-    // TASK-26 (GL-0033): optional "cpu_monitor" thresholds for the 1 Hz
-    // scheduler sample (defaults: super_busy 90 / free 70 / sustain 5 s).
+    // TASK-33 (GL-0040): optional "cpu_monitor" object - thresholds for
+    // the 1 Hz board sample (super_busy 90 / free 70 / sustain 5 s),
+    // report_s for the modules' 6547 cadence and summary_s for the unit
+    // summary the aggregator emits (0 = off).
     m_cpu_monitor_config = de::comm::deParseCpuMonitorConfig(jsonConfig);
     m_cpu_monitor.configure(m_cpu_monitor_config);
+    cUavosModulesManager.configureUnitCpu(m_cpu_monitor_config);
+    m_board_id = de::comm::deBoardId();
+    m_module_key_local = module_key;
+    m_clock_ticks_per_s = sysconf(_SC_CLK_TCK);
+    if (m_clock_ticks_per_s <= 0) m_clock_ticks_per_s = 100;
+    m_have_prev_proc = false;
+    m_prev_proc_ms = 0;
 
     // Log Unix socket path with color indicating permission level.
     // Green (root): socket is in /run/de_comm (secure, root-owned).

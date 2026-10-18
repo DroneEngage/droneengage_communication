@@ -483,35 +483,39 @@ void CAndruavFacade::sendMemoryStatus (const std::string& target_party_id)
 }
 
 
-void CAndruavFacade::sendCpuBusyState (const std::string& target_party_id, const bool super_busy, const double usage_percent)
+void CAndruavFacade::sendUnitCpuWarning (const Json_de& payload)
 {
     /*
-        EN : ERROR_SYSTEM_LOAD - unit system-load event.
-        IT : NOTIFICATION_TYPE_TELEMETRY - reported by the comm/system channel.
-        NT : WARNING on super busy, NOTICE on free.
-        DS : human text with the measured usage %.
-        MI : MESSAGE_ID_CPU_SUPER_BUSY / MESSAGE_ID_CPU_FREE (optional field,
-             older GCS builds ignore it and still show DS).
+        Unit CPU transition (TASK-33 / GL-0040). The payload comes ready
+        from CCpuAggregator::deBuildUnitCpuWarning(): EN=ERROR_SYSTEM_LOAD,
+        NT=WARNING/NOTICE, MI=MESSAGE_ID_CPU_SUPER_BUSY/_FREE, CP detail.
+        1008 is a critical_message_type - it rides the normal outbound
+        queue and is delivered after a reconnect.
     */
-    const int usage_rounded = static_cast<int>(usage_percent + 0.5);
-    const std::string description = super_busy
-        ? ("CPU super busy " + std::to_string(usage_rounded) + "%")
-        : ("CPU free " + std::to_string(usage_rounded) + "%");
+    CAndruavCommServerManager::getInstance().API_sendCMD ("", TYPE_AndruavMessage_Error, payload);
 
-    Json_de message =
-        {
-            {"EN", ERROR_SYSTEM_LOAD},
-            {"IT", NOTIFICATION_TYPE_TELEMETRY},
-            {"NT", super_busy ? NOTIFICATION_TYPE_WARNING : NOTIFICATION_TYPE_NOTICE},
-            {"DS", description},
-            {"MI", super_busy ? MESSAGE_ID_CPU_SUPER_BUSY : MESSAGE_ID_CPU_FREE}
-        };
+    const std::string description = payload.value("DS", "");
+    std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "sendUnitCpuWarning " << _NORMAL_CONSOLE_TEXT_ << description << std::endl;
 
-    CAndruavCommServerManager::getInstance().API_sendCMD (target_party_id, TYPE_AndruavMessage_Error, message);
+    PLOG(plog::info) << "sendUnitCpuWarning: " << description;
 
-    std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "sendCpuBusyState " << _NORMAL_CONSOLE_TEXT_ << description << std::endl;
+    return ;
+}
 
-    PLOG(plog::info) << "sendCpuBusyState: " << description;
+
+void CAndruavFacade::sendUnitCpuSummary (const Json_de& payload)
+{
+    /*
+        Periodic unit CPU summary (MI=MESSAGE_ID_CPU_SUMMARY, NT=INFO).
+        Unlike the transition warning this must NOT be queued while
+        offline - a reconnect would otherwise flush a burst of stale
+        summaries.
+    */
+    if (!CAndruavCommServerManager::getInstance().isOnline()) return ;
+
+    CAndruavCommServerManager::getInstance().API_sendCMD ("", TYPE_AndruavMessage_Error, payload);
+
+    PLOG(plog::info) << "sendUnitCpuSummary: " << payload.value("DS", "");
 
     return ;
 }

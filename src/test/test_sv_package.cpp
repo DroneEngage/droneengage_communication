@@ -285,6 +285,7 @@ bool test_intermodule_only_types ()
                         TYPE_AndruavMessage_CAPABILITY_INVOKE,
                         TYPE_AndruavMessage_CAPABILITY_RESULT,
                         TYPE_AndruavMessage_MODULE_STATE,
+                        TYPE_AndruavMessage_MODULE_CPU_STATUS,
                         6546 /* obs */})
         ASSERT_TRUE(svIsIntermoduleOnlyMessageType(t));
 

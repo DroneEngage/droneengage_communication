@@ -355,6 +355,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
         m_evidence.add(f);
     }
     m_seen_events.clear();               // P4A-04: fresh run, fresh log
+    ++m_seen_epoch;                      // the GCS cursor restarts
     m_preemption_stack.clear();
     // P4B-04: a fresh run drops the previous run's dynamic segments and
     // once_per keys - the package strips back to its static layout
@@ -749,6 +750,7 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         seen.rl   = meta.rl;                 // P4F-05: provenance rides
         seen.via  = meta.via;                // the trigger record
         m_seen_events.push_back(std::move(seen));
+        ++m_seen_total;
         while (m_seen_events.size() > SV_EVENT_SEEN_MAX)
             m_seen_events.pop_front();
     }
@@ -4355,6 +4357,11 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                           ? se["p"] : Json_de::object();
                 if (!e.name.empty()) m_seen_events.push_back(std::move(e));
             }
+        // the restored rows were never pushed on the wire - the delta
+        // cursor counts them as unsent (a smaller total than the sender's
+        // ack makes the next status carry the whole restored log)
+        m_seen_total = m_seen_events.size();
+        ++m_seen_epoch;
         m_handlers_fired = svJsonStrSet(saved, "handlers_fired");
         // P4A-11: phase + op-end state (a pre-P4A-11 run file lacks them
         // and restores empty/false - an ended run keeps suppressing
@@ -4666,18 +4673,7 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
     {
         Json_de seen = Json_de::array();
         for (const SvEventSeen& e : m_seen_events)
-        {
-            Json_de se = {{"n", e.name}, {"src", e.source_party},
-                          {"role", e.role}, {"at", e.at_ms},
-                          {"t", e.fleet_time_ms}, {"tgt", e.target_id},
-                          {"p", e.payload}};
-            // P4B-04: the envelope id feeds once_per:'event' + ctx.event.id
-            if (!e.envelope_id.empty()) se["eid"] = e.envelope_id;
-            // P4F-05: provenance restores with the trigger record
-            if (!e.rl.empty())   se["rl"]  = e.rl;
-            if (!e.via.empty())  se["via"] = e.via;
-            seen.push_back(se);
-        }
+            seen.push_back(svEventSeenJson(e));
         j["seen"] = seen;
     }
     if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;

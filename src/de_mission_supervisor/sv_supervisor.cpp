@@ -2417,6 +2417,11 @@ void CSupervisor::onTick ()
         const SvEngineState st = m_core.engineState();
         const bool live = (st == SvEngineState::RUNNING ||
                            st == SvEngineState::PAUSED);
+        // P4A-04: any latch path (bus, local sys.* emits) grows the
+        // "seen" log - push its delta without waiting for the heartbeat
+        if (m_core.seenTotal() != m_seen_sent ||
+            m_core.seenEpoch() != m_seen_epoch_sent)
+            m_status_dirty = true;
         if ((m_status_dirty || (live &&
                 now - m_status_last_ms >= SV_STATUS_HEARTBEAT_MS)) &&
             now - m_status_last_ms >= SV_STATUS_MIN_MS)

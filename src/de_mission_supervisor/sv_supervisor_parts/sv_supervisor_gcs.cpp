@@ -76,6 +76,29 @@ void CSupervisor::sendStatus ()
                     j["sep"] = m_sep_active;
             }
         }
+        // P4A-04: the latch log's fresh rows ride the status as a delta -
+        // the live feed's reception proof (the GCS folds each into its
+        // run graph's deliveries); compact: absent while nothing new
+        // latched, whole log after a restore pushed the count back
+        {
+            const uint64_t total = m_core.seenTotal();
+            const bool new_log = m_core.seenEpoch() != m_seen_epoch_sent;
+            if (new_log || total != m_seen_sent)
+            {
+                const auto& log = m_core.eventSeen();
+                int64_t fresh = (new_log == false && total >= m_seen_sent)
+                    ? (int64_t) (total - m_seen_sent)
+                    : (int64_t) log.size();
+                if (fresh > (int64_t) log.size()) fresh = (int64_t) log.size();
+                Json_de seen = Json_de::array();
+                for (auto it = log.end() - (ptrdiff_t) fresh;
+                     it != log.end(); ++it)
+                    seen.push_back(svEventSeenJson(*it));
+                j["seen"] = seen;
+                m_seen_sent = total;
+                m_seen_epoch_sent = m_core.seenEpoch();
+            }
+        }
         // P2-08: paged mode - the FC holds only one mission segment
         if (m_paged) j["paged"] = true;
         j["run"] = m_core.runId();

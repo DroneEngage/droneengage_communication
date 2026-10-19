@@ -457,6 +457,13 @@ class CSupervisorCore
         /// P4A-04: latched events with their envelope meta (newest last,
         /// capped) - the world-model seed persisted in the run file
         inline const std::deque<SvEventSeen>& eventSeen() const { return m_seen_events; }
+        /// P4A-04: lifetime latch count - sendStatus pushes only the
+        /// entries appended since its last send (a front-pop at the cap
+        /// keeps the deque's size, so size alone misses appends)
+        inline uint64_t seenTotal() const { return m_seen_total; }
+        /// bumps whenever the log is replaced (fresh run / restore) - the
+        /// status cursor resends the whole log on a new epoch
+        inline uint64_t seenEpoch() const { return m_seen_epoch; }
         inline const std::vector<SvFrame>& stack() const    { return m_preemption_stack; }
         /// P2-09: a lease-guarded guided behaviour is in flight
         inline bool guidedActive() const            { return m_guided_active; }
@@ -941,6 +948,10 @@ class CSupervisorCore
         // P4A-04: latched events with their envelope meta (world-model
         // seed for P4A-10/P4B-04); capped so a run cannot grow it forever
         std::deque<SvEventSeen> m_seen_events;
+        /// lifetime count of seen pushes (never shrinks at the cap) -
+        /// sendStatus's delta cursor for the 1087 "seen" block
+        uint64_t                m_seen_total = 0;
+        uint64_t                m_seen_epoch = 0;
         std::vector<SvFrame>  m_preemption_stack;
 
         // P2-07: one-slot pending trigger while a mission is ACTIVATING

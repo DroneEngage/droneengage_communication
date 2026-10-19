@@ -936,6 +936,10 @@ class CSupervisor
         // heartbeat pushes every 5 s while the run is live
         bool        m_status_dirty = false;
         int64_t     m_status_last_ms = 0;
+        // P4A-04: the "seen" delta cursor - sendStatus ships only the
+        // latch-log entries appended since this count
+        uint64_t    m_seen_sent = 0;
+        uint64_t    m_seen_epoch_sent = 0;
         std::set<std::string> m_gcs_seen;       // 1086 senders already greeted
 
         // P3-03: pending capability invokes (6543) - deadline bookkeeping

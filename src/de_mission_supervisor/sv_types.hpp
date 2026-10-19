@@ -455,6 +455,22 @@ struct SvEventSeen
     std::string via;
 };
 
+/// P4A-04: one event-log row {n,src,role,at,t,tgt,p[,eid,rl,via]} -
+/// shared by the run-file "seen" block and the 1087 "seen" push.
+inline Json_de svEventSeenJson (const SvEventSeen& e)
+{
+    Json_de se = {{"n", e.name}, {"src", e.source_party},
+                  {"role", e.role}, {"at", e.at_ms},
+                  {"t", e.fleet_time_ms}, {"tgt", e.target_id},
+                  {"p", e.payload}};
+    // P4B-04: the envelope id feeds once_per:'event' + ctx.event.id
+    if (!e.envelope_id.empty()) se["eid"] = e.envelope_id;
+    // P4F-05: provenance restores with the trigger record
+    if (!e.rl.empty())   se["rl"]  = e.rl;
+    if (!e.via.empty())  se["via"] = e.via;
+    return se;
+}
+
 
 // ------------------------------------------------------------------ SG-05
 

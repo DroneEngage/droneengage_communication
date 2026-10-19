@@ -181,6 +181,7 @@ void CSupervisor::deliverBusEvent (const bus::SvEvEnvelope& e)
         // P4A-08: a target-declared event is also a world-model
         // detection seed (same table on every node)
         wmIngestLocked(e, now, cmds);
+        m_status_dirty = true;          // the latch grew the "seen" log
     }
     execCommands(cmds);
 }

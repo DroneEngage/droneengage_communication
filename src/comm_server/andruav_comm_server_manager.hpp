@@ -48,6 +48,10 @@ namespace andruav_servers
             
             void sendMessageToCommunicationServer (const char * full_message, const std::size_t full_message_length, const bool &is_system, const bool &is_binary, const std::string &target_id, const int msg_type, const Json_de &msg_cmd );
             bool isOnline();
+            /// status of the link actually in use: the local instance in
+            /// local-server mode, the remote (auth) instance otherwise.
+            /// The inactive singleton stays SOCKET_STATUS_FRESH.
+            int getStatus() const;
             void turnOnOff(const bool on_off, const uint32_t duration_seconds);
             void turnOnOffLocal(const bool on_off, const uint32_t duration_seconds);
             void uninit(bool exit_mode);

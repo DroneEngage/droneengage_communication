@@ -306,7 +306,7 @@ Json de::comm::CUavosModulesManager::createJSONID (const bool& reSend)
                     };
         
         // this is NEW in communicator and could be ignored by current DroneEngage modules.
-        ms[JSON_INTERMODULE_SOCKET_STATUS]          = andruav_servers::CAndruavCommServer::getInstance().getStatus();
+        ms[JSON_INTERMODULE_SOCKET_STATUS]          = andruav_servers::CAndruavCommServerManager::getInstance().getStatus();
         ms[JSON_INTERMODULE_RESEND]                 = reSend;
 
         ms[JSON_INTERMODULE_TIMESTAMP_INSTANCE]     = m_instance_time_stamp;

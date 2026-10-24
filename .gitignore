@@ -58,3 +58,4 @@ src/test/test_sv_journal
 src/test/test_sv_nav_recheck
 src/test/test_static_location_policy
 src/test/test_cpu_monitor
+.playwright-mcp/

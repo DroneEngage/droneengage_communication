@@ -170,7 +170,7 @@ namespace comm
                             std::string group_id
                         );
             
-            bool init (const std::string host, int listenningPort, int chunkSize, bool use_unix_socket = false);
+            bool init (const std::string host, int listenningPort, int chunkSize, bool use_unix_socket = false, const std::string unix_socket_dir = "");
 
             // When true, the broker auto-selects chunk size per destination:
             // loopback modules use DEFAULT_UDP_DATABUS_PACKET_SIZE,

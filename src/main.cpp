@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <curl/curl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <arpa/inet.h>
 #include <vector>
 #include <thread>
@@ -464,6 +465,14 @@ void initModuleManager()
         use_unix_socket = jsonConfig["use_unix_socket"].get<bool>();
     }
 
+    // Optional base dir for the unix-socket module bus (GL-0057). Empty =
+    // DE_UNIX_SOCKET_DIR env, else /run/de_comm -> /tmp/de_comm.
+    std::string unix_socket_dir;
+    if (validateField(jsonConfig, "unix_socket_dir",Json_de::value_t::string)) 
+    {
+        unix_socket_dir = jsonConfig["unix_socket_dir"].get<std::string>();
+    }
+
     cUavosModulesManager.defineModule( MODULE_CLASS_COMM, 
                         jsonConfig["module_id"],
                         cLocalConfigFile.getStringField("module_key"),
@@ -474,7 +483,8 @@ void initModuleManager()
     cUavosModulesManager.init(jsonConfig["s2s_udp_listening_ip"].get<std::string>().c_str() ,
                     std::stoi(jsonConfig["s2s_udp_listening_port"].get<std::string>().c_str()),
                     udp_chunk_size,
-                    use_unix_socket);
+                    use_unix_socket,
+                    unix_socket_dir);
 
     // de_comm is the communication broker (Boost, libcurl); tighten the
     // generic 500MB/20MB-h defaults to fit this module.
@@ -499,14 +509,23 @@ void initModuleManager()
     // Yellow (non-root): socket fell back to /tmp/de_comm (world-writable).
     if (use_unix_socket)
     {
-        std::string socketPath = getUnixSocketBaseDir() + "/de_comm_broker.sock";
-        if (isRunningAsRoot())
+        const std::string socketBaseDir = getUnixSocketBaseDir(unix_socket_dir);
+        const std::string socketPath = socketBaseDir.empty() ? "" : socketBaseDir + "/de_comm_broker.sock";
+        if (socketPath.empty())
+        {
+            std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING: unix socket dir rejected — module bus stays on UDP" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        }
+        else if (socketPath.size() >= sizeof(((struct sockaddr_un*)0)->sun_path))
+        {
+            std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING: unix socket path exceeds sun_path (" << sizeof(((struct sockaddr_un*)0)->sun_path) << " bytes) — module bus stays on UDP: " << socketPath << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        }
+        else if (isRunningAsRoot())
         {
             std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << "Unix Socket: " << socketPath << _NORMAL_CONSOLE_TEXT_ << std::endl;
         }
         else
         {
-            std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING: running as non-root — Unix Socket: " << socketPath << " (using /tmp fallback)" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+            std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING: running as non-root — Unix Socket: " << socketPath << (socketBaseDir == "/tmp/de_comm" ? " (using /tmp fallback)" : "") << _NORMAL_CONSOLE_TEXT_ << std::endl;
         }
     }
     

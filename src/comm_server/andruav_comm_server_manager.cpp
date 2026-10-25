@@ -25,8 +25,23 @@ bool CAndruavCommServerManager::isOnline()
 {
     const bool status_is_online = ((de::andruav_servers::CAndruavCommServer::getInstance().getStatus()==SOCKET_STATUS_REGISTERED)
                                         || (de::andruav_servers::CAndruavCommServerLocal::getInstance().getStatus()==SOCKET_STATUS_REGISTERED));
-        
+
     return status_is_online;
+}
+
+
+int CAndruavCommServerManager::getStatus() const
+{
+    const CAndruavCommServerLocal& andruav_server_local = de::andruav_servers::CAndruavCommServerLocal::getInstance();
+
+    // in local-server mode only the local instance connects; the remote
+    // singleton is never started and would keep reporting SOCKET_STATUS_FRESH
+    if (andruav_server_local.isLocalCommServer())
+    {
+        return andruav_server_local.getStatus();
+    }
+
+    return de::andruav_servers::CAndruavCommServer::getInstance().getStatus();
 }
 
 

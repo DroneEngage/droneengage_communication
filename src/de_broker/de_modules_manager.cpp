@@ -101,7 +101,7 @@ void de::comm::CUavosModulesManager::onReceive (const char * message, int len, s
 }
 
 
-bool de::comm::CUavosModulesManager::init (const std::string host, int listenningPort, int chunkSize, bool use_unix_socket)
+bool de::comm::CUavosModulesManager::init (const std::string host, int listenningPort, int chunkSize, bool use_unix_socket, const std::string unix_socket_dir)
 {
 #ifdef DEBUG
     std::cout << _INFO_CONSOLE_TEXT << "CUavosModulesManager::init - use_unix_socket:" << use_unix_socket << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -126,12 +126,31 @@ bool de::comm::CUavosModulesManager::init (const std::string host, int listennin
 #ifdef DEBUG
         std::cout << _INFO_CONSOLE_TEXT << "CUavosModulesManager::init - Initializing Unix socket" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 #endif
-        // Base dir is resolved at runtime: /run/de_comm (root, secure) or
-        // /tmp/de_comm (non-root fallback). See helpers::getUnixSocketBaseDir().
-        std::string baseDir = getUnixSocketBaseDir();
-        std::string brokerSocketPath = baseDir + "/de_comm_broker.sock";
-        cUnixClient.init(brokerSocketPath.c_str(), chunkSize);
-        cUnixClient.start();
+        // Base dir resolution: the "unix_socket_dir" config key, then the
+        // DE_UNIX_SOCKET_DIR env var, then /run/de_comm (root, secure) or
+        // /tmp/de_comm (non-root fallback). An empty return means the
+        // configured/env dir was rejected. See helpers::getUnixSocketBaseDir().
+        std::string baseDir = getUnixSocketBaseDir(unix_socket_dir);
+        std::string brokerSocketPath = baseDir.empty() ? "" : baseDir + "/de_comm_broker.sock";
+
+        // AF_UNIX sun_path holds 108 bytes including the terminating NUL;
+        // a longer broker path could never bind, so reject it here and
+        // keep the module bus on UDP instead of failing silently.
+        if (brokerSocketPath.empty())
+        {
+            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "CUavosModulesManager::init - unix socket dir rejected; module bus stays on UDP" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        }
+        else if (brokerSocketPath.size() >= sizeof(((struct sockaddr_un*)0)->sun_path))
+        {
+            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "CUavosModulesManager::init - unix socket path exceeds sun_path ("
+                      << sizeof(((struct sockaddr_un*)0)->sun_path) << " bytes): " << brokerSocketPath
+                      << " - module bus stays on UDP" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        }
+        else
+        {
+            cUnixClient.init(brokerSocketPath.c_str(), chunkSize);
+            cUnixClient.start();
+        }
     }
 
     // P3-02: wire the capability registry to the real transports
@@ -309,7 +328,7 @@ Json de::comm::CUavosModulesManager::createJSONID (const bool& reSend)
                     };
         
         // this is NEW in communicator and could be ignored by current DroneEngage modules.
-        ms[JSON_INTERMODULE_SOCKET_STATUS]          = andruav_servers::CAndruavCommServer::getInstance().getStatus();
+        ms[JSON_INTERMODULE_SOCKET_STATUS]          = andruav_servers::CAndruavCommServerManager::getInstance().getStatus();
         ms[JSON_INTERMODULE_RESEND]                 = reSend;
 
         ms[JSON_INTERMODULE_TIMESTAMP_INSTANCE]     = m_instance_time_stamp;

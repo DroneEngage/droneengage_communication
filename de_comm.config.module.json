@@ -13,6 +13,10 @@
 
     // Unix domain socket support for same-board communication
     "use_unix_socket"           : true,
+    // Base dir for the broker + module sockets (empty = DE_UNIX_SOCKET_DIR
+    // env, else /run/de_comm -> /tmp/de_comm). Set a per-instance dir to
+    // run multiple de_comm brokers on one board.
+    "unix_socket_dir"           : "",
 
     
     // Drone-Engage Communication Server Connection

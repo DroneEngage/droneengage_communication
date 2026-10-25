@@ -707,7 +707,9 @@ void init (int argc, char *argv[])
     // Reading Configuration
     std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "=================== " << "STARTING DroneEngage COMMUNICATOR ===================" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+    #ifndef DE_ANDROID
     de::shutdown::installHandlers();
+    #endif
 	
     
     cConfigFile.initConfigFile (configName.c_str());
@@ -869,7 +871,16 @@ void uninit ()
 
 
 
+#ifdef DE_ANDROID
+extern "C" __attribute__((visibility("default"))) void de_module_request_stop(void)
+{
+    de::shutdown::request();
+}
+
+extern "C" __attribute__((visibility("default"))) int de_module_main(int argc, char *argv[])
+#else
 int main (int argc, char *argv[])
+#endif
 {
     #ifdef DDEBUG
         std::cout << _INFO_CONSOLE_BOLD_TEXT << " ========================== D-DEBUG ENABLED =========================="   << _NORMAL_CONSOLE_TEXT_ << std::endl;

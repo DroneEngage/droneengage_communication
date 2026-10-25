@@ -170,3 +170,24 @@ make -C src/test test
 ```
 
 Commit the synced files together with the change that needs them.
+
+## Android Build (DE_ANDROID)
+
+The same sources build as `libde_comm.so` for Android (NDK), exporting
+`de_module_main` / `de_module_request_stop` for a host process to dlopen.
+The Linux executable build is unchanged.
+
+Prerequisites: Android NDK plus the pinned third-party libraries from the
+app's `deNative/third_party` (run `build_deps.sh` there first).
+
+```bash
+NDK=<sdk>/ndk/26.3.11579264
+cmake -S . -B build-android-arm64 \
+  -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24 \
+  -DANDROID_STL=c++_shared -DDE_ANDROID=ON \
+  -DDE_THIRDPARTY_DIR=<deNative>/third_party/out/arm64-v8a
+cmake --build build-android-arm64   # produces libde_comm.so
+```
+
+Use `-DANDROID_ABI=x86_64` with `out/x86_64` for the emulator ABI.

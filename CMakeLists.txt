@@ -81,8 +81,29 @@ project(DE_COMMUNICATOR_PRO VERSION "${__APP__VERSION__}")
 
 SET(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(DE_ANDROID "Build de_comm as an Android shared library" OFF)
+
+if(NOT DE_ANDROID)
 SET (CMAKE_C_COMPILER /usr/bin/gcc)
 SET (CMAKE_CXX_COMPILER /usr/bin/g++)
+endif()
+
+if(DE_ANDROID)
+# Third-party deps produced by deNative/third_party (see deNative build_deps.sh).
+set(DE_THIRDPARTY_DIR "" CACHE PATH "deNative/third_party/out/<abi> output directory")
+if(NOT DE_THIRDPARTY_DIR)
+    message(FATAL_ERROR "DE_ANDROID requires -DDE_THIRDPARTY_DIR=<deNative third_party out>/<abi>")
+endif()
+set(OPENSSL_ROOT_DIR ${DE_THIRDPARTY_DIR})
+set(OPENSSL_INCLUDE_DIR ${DE_THIRDPARTY_DIR}/include)
+set(OPENSSL_CRYPTO_LIBRARY ${DE_THIRDPARTY_DIR}/lib/libcrypto.a)
+set(OPENSSL_SSL_LIBRARY ${DE_THIRDPARTY_DIR}/lib/libssl.a)
+set(CURL_INCLUDE_DIR ${DE_THIRDPARTY_DIR}/include)
+set(CURL_LIBRARY ${DE_THIRDPARTY_DIR}/lib/libcurl.a)
+set(BOOST_ROOT ${DE_THIRDPARTY_DIR})
+set(Boost_INCLUDE_DIR ${DE_THIRDPARTY_DIR}/include)
+set(Boost_NO_SYSTEM_PATHS ON)
+endif()
 
 #C++ Version
 SET(CMAKE_CXX_STANDARD 17)
@@ -132,7 +153,11 @@ if(DEFINED ENV{CONDA_PREFIX} OR DEFINED ENV{ANACONDA_PREFIX})
     set(Boost_NO_SYSTEM_PATHS ON)
 endif()
 
+if(DE_ANDROID)
+FIND_PACKAGE(Boost REQUIRED)
+else()
 FIND_PACKAGE(Boost REQUIRED COMPONENTS thread system chrono)
+endif()
 
 # Restore original paths if we modified them
 if(DEFINED ENV{CONDA_PREFIX} OR DEFINED ENV{ANACONDA_PREFIX})
@@ -175,14 +200,19 @@ ENDIF()
 add_compile_options(
   -Wno-return-type 
   -Wno-address-of-packed-member
-  -Werror=unused-variable
-  -Werror=unused-result
   $<$<CONFIG:DEBUG>:-g3>
   $<$<CONFIG:DEBUG>:-Og>
   $<$<CONFIG:DEBUG>:-ggdb>
   $<$<CONFIG:RELEASE>:-O2>
   $<$<CONFIG:RELEASE>:-Werror=parentheses>
 )
+
+if(NOT DE_ANDROID)
+add_compile_options(
+  -Werror=unused-variable
+  -Werror=unused-result
+)
+endif()
 
 # adding DEFINEs
 add_compile_definitions(
@@ -191,7 +221,9 @@ add_compile_definitions(
 )
 
 
+if(NOT DE_ANDROID)
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-export-dynamic")
+endif()
 
 # define output directory to generate binary
 SET(OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
@@ -201,6 +233,7 @@ SET(EXECUTABLE_OUTPUT_PATH ${OUTPUT_DIRECTORY})
 add_subdirectory(src)
 
 # Conditionally define DDEBUG based on the DDEBUG option
+if(NOT DE_ANDROID)
 target_compile_definitions(OUTPUT_BINARY PRIVATE
     $<$<BOOL:${DDEBUG}>:DDEBUG>
 )
@@ -286,4 +319,6 @@ add_custom_target(build_report ALL
     COMMAND ${CMAKE_COMMAND} -P "${BUILD_SUCCESS_SCRIPT}"
     DEPENDS OUTPUT_BINARY
 )
+
+endif() # NOT DE_ANDROID
 

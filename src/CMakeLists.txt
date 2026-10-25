@@ -25,6 +25,26 @@ set(files ${folder_src} ${folder_common} ${folder_helpers} ${folder_de_common}
 ${folder_hal} ${folder_hal_linux} ${notification_module} ${folder_uavos} ${folder_uavos_common} ${folder_general_mission_planner} ${folder_mission_supervisor} ${folder_mission_supervisor_parts} ${folder_mission_supervisor_bus} ${folder_mission_supervisor_world} ${folder_mission_supervisor_expr} ${folder_mission_supervisor_geo} ${folder_mission_supervisor_inst} ${folder_mission_supervisor_alloc} ${folder_mission_supervisor_approval} ${folder_mission_supervisor_launch} ${folder_de_geo})
 
 
+include_directories(./3rdparty)
+
+if(DE_ANDROID)
+
+add_library(de_comm SHARED ${files})
+
+set_target_properties(de_comm
+                PROPERTIES
+                    CXX_VISIBILITY_PRESET hidden
+                    OUTPUT_NAME "de_comm"
+                )
+
+target_compile_definitions(de_comm PRIVATE DE_ANDROID)
+
+target_compile_options(de_comm PRIVATE "-Dpthread_setschedprio(t,p)=0")
+
+target_link_libraries(de_comm OpenSSL::Crypto OpenSSL::SSL CURL::libcurl z Threads::Threads log)
+
+else()
+
 add_executable( OUTPUT_BINARY ${files})
 
 set_target_properties( OUTPUT_BINARY 
@@ -32,7 +52,7 @@ set_target_properties( OUTPUT_BINARY
                     OUTPUT_NAME "de_comm"
                 )
 
-include_directories(./3rdparty)
-
 target_link_libraries(OUTPUT_BINARY   OpenSSL::Crypto OpenSSL::SSL CURL::libcurl Threads::Threads )
 target_link_libraries(OUTPUT_BINARY ${Boost_LIBRARIES})
+
+endif()

@@ -8,6 +8,9 @@
 #include <exception>
 #include <typeinfo>
 #include <stdexcept>
+#ifdef DE_ANDROID
+#include <cxxabi.h>
+#endif
 
 #include <sys/socket.h> 
 #include <arpa/inet.h> 
@@ -318,10 +321,19 @@ Json de::comm::CUavosModulesManager::createJSONID (const bool& reSend)
     {
         //https://stackoverflow.com/questions/315948/c-catching-all-exceptions/24142104
         std::exception_ptr p = std::current_exception();
-        std::clog <<(p ? p.__cxa_exception_type()->name() : "null") << std::endl;
-        
-        PLOG(plog::error)<<(p ? p.__cxa_exception_type()->name() : "null") ; 
-        
+        const char * ex_type_name = "null";
+#ifdef DE_ANDROID
+        const std::type_info * ex_type_info = abi::__cxa_current_exception_type();
+        if (p && ex_type_info)
+            ex_type_name = ex_type_info->name();
+#else
+        if (p)
+            ex_type_name = p.__cxa_exception_type()->name();
+#endif
+        std::clog << ex_type_name << std::endl;
+
+        PLOG(plog::error) << ex_type_name ;
+
         return Json();
     }
 }

@@ -17,6 +17,7 @@ local/
 wiki/local_wiki
 .version
 .code-workspace
+.playwright-mcp
 
 # standalone test build outputs
 src/test/test_sv_core

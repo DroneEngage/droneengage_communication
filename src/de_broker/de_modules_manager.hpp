@@ -356,6 +356,16 @@ namespace comm
             MODULE_ITEM_TYPE * findModuleByAddress (const struct sockaddr_un* ssock) const;
 
             /**
+             * @brief GL-0072: true when a live fcb (nav adapter) module is
+             * already registered - the new registration is a duplicate and
+             * must be refused so it cannot steal FC routing. Journals and
+             * errorToGcs a warning (throttled 30 s per module_id).
+             */
+            bool refuseDuplicateNavAdapter (const std::string& module_id,
+                                            const std::string& src,
+                                            const uint64_t& now);
+
+            /**
              * @brief fills the unit location from a module-reported 9102
              * message (la/ln degE7, a/r mm, ha mm, y cdeg) and stamps
              * m_last_module_location_time for updateStaticLocation().
@@ -461,6 +471,12 @@ namespace comm
              * * You need to use @param m_modules_list to get ip & port.
              */
             std::map <int, std::vector<std::string>> m_module_messages;
+
+            /**
+             * @brief GL-0072: last duplicate-nav-adapter warning per
+             * module_id (monotonic usec) - throttles the journal/GCS alert.
+             */
+            std::map <std::string, uint64_t> m_dup_fcb_warned;
 
             /**
              * @brief monotonic usec of the last module-reported 9102.

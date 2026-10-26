@@ -731,6 +731,31 @@ std::vector<std::string> de::comm::CUavosModulesManager::aliveModuleIdsOfClass(c
 * @return true module has been added.
 * @return false no new modules.
 */
+/**
+* @brief GL-0072: a second fcb (nav adapter) module on one unit means a
+* stray or misbound module - refuse its registration so the first
+* registrant keeps FC routing, and warn the operator.
+*/
+bool de::comm::CUavosModulesManager::refuseDuplicateNavAdapter (const std::string& module_id, const std::string& src, const uint64_t& now)
+{
+    const std::vector<std::string> fcb_ids = aliveModuleIdsOfClass(MODULE_CLASS_FCB);
+    if (fcb_ids.empty()) return false;
+
+    uint64_t &last_warned = m_dup_fcb_warned[module_id];
+    if ((now - last_warned) > 30000000ULL)
+    {
+        last_warned = now;
+        const std::string warn_text = std::string("duplicate nav adapter refused: ") + module_id
+            + " from " + src + " - unit already has " + fcb_ids.front();
+        PLOG(plog::warning) << warn_text;
+        mission_supervisor::CSupervisor::getInstance().journalUnit(warn_text);
+        andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
+            std::string(), 0, ERROR_TYPE_ERROR_MODULE,
+            NOTIFICATION_TYPE_ALERT, warn_text);
+    }
+    return true;
+}
+
 bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport)
 {
 
@@ -766,6 +791,20 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         module_item->module_class       = msg_cmd[JSON_INTERMODULE_MODULE_CLASS].get<std::string>(); // fcb, video, ...etc.
         module_item->modules_features   = msg_cmd[JSON_INTERMODULE_MODULE_FEATURES];
         module_item->transport          = transport;
+
+        // GL-0072: a second nav adapter must not steal FC routing
+        if (module_item->module_class == MODULE_CLASS_FCB)
+        {
+            char src[96];
+            snprintf(src, sizeof(src), "%s:%u",
+                     inet_ntoa(ssock->sin_addr), ntohs(ssock->sin_port));
+            if (refuseDuplicateNavAdapter(module_id, src, now))
+            {
+                delete module_item;
+                return updated;
+            }
+        }
+
         if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE))
         {   
             module_item->time_stamp         = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();
@@ -968,6 +1007,18 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         module_item->module_class       = msg_cmd[JSON_INTERMODULE_MODULE_CLASS].get<std::string>();
         module_item->modules_features   = msg_cmd[JSON_INTERMODULE_MODULE_FEATURES];
         module_item->transport          = transport;
+
+        // GL-0072: a second nav adapter must not steal FC routing
+        if (module_item->module_class == MODULE_CLASS_FCB)
+        {
+            const std::string src = std::string("unix:") + ssock->sun_path;
+            if (refuseDuplicateNavAdapter(module_id, src, now))
+            {
+                delete module_item;
+                return updated;
+            }
+        }
+
         if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE))
         {   
             module_item->time_stamp         = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();

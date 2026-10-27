@@ -905,6 +905,12 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         {  // module has not been tested last time maybe because Auth was not ready
             checkLicenseStatus(module_item);
         }
+
+        // A re-registering module may advertise a wider subscription list
+        // than it carried at first registration (e.g. a module that
+        // enables features at runtime). updateModuleSubscribedMessages is
+        // additive only - a type once subscribed stays subscribed.
+        updated |= updateModuleSubscribedMessages(module_id, message_array);
     }
 
     module_item->module_last_access_time = now;
@@ -1113,6 +1119,12 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         {
             checkLicenseStatus(module_item);
         }
+
+        // A re-registering module may advertise a wider subscription list
+        // than it carried at first registration (e.g. a module that
+        // enables features at runtime). updateModuleSubscribedMessages is
+        // additive only - a type once subscribed stays subscribed.
+        updated |= updateModuleSubscribedMessages(module_id, message_array);
     }
 
     module_item->module_last_access_time = now;

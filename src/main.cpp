@@ -85,6 +85,10 @@ static std::string m_module_key_local;
     
 static std::string configName = "de_comm.config.module.json";
 static std::string localConfigName = "de_comm.local";
+// Connection settings given on the command line. They are layered over the
+// config file and the .local file (highest priority), so a host that owns the
+// connection info (e.g. Andruav on Android) never has to write it to disk.
+static Json_de cliOverrides = Json_de::object();
 
 // This is a timestamp used as instance unique number. if changed then communicator module knows module has restarted.
 std::time_t instance_time_stamp;
@@ -118,7 +122,17 @@ void _usage(void)
     std::cout << std::endl << _INFO_CONSOLE_TEXT "Options" << _NORMAL_CONSOLE_TEXT_ << std::ends;
     std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--config:          -c ./config.json   default [./de_comm.config.module.json]" << _NORMAL_CONSOLE_TEXT_ << std::ends;
     std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--bconfig:         -b ./bconfig.json  default [./de_comm.local]" << _NORMAL_CONSOLE_TEXT_ << std::ends;
-    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--version:         -v" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--version:         -v" << _NORMAL_CONSOLE_TEXT_ << std::ends;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "Connection overrides (take priority over both config files)" << _NORMAL_CONSOLE_TEXT_ << std::ends;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--auth_ip HOST  --auth_port N  --auth_verify_ssl true|false" << _NORMAL_CONSOLE_TEXT_ << std::ends;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--use_local_comm_server true|false  --local_comm_server_ip HOST  --local_comm_server_port N" << _NORMAL_CONSOLE_TEXT_ << std::ends;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--userName EMAIL  --accessCode CODE  --unitID NAME  --groupID GROUP  --unitDescription TEXT" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+}
+
+static bool parseBoolArg(const char* v)
+{
+    const std::string s(v ? v : "");
+    return (s == "true" || s == "1" || s == "yes");
 }
 int test_counter =0;
 
@@ -392,7 +406,11 @@ void defineMe()
         cLocalConfigFile.apply();
     }
 
-    std::string unit_name = cLocalConfigFile.getStringField("unitID");
+    // a command-line value is the host's current setting: it wins over the
+    // name remembered in the .local file.
+    std::string unit_name = cliOverrides.contains("unitID")
+        ? cliOverrides["unitID"].get<std::string>()
+        : cLocalConfigFile.getStringField("unitID");
     if (unit_name=="") 
     {
         unit_name = jsonConfig["unitID"].get<std::string>();
@@ -400,7 +418,11 @@ void defineMe()
         cLocalConfigFile.apply();
     }
 
-    std::string unit_description = cLocalConfigFile.getStringField("unitDescription");
+    // a command-line value is the host's current setting: it wins over the
+    // name remembered in the .local file.
+    std::string unit_description = cliOverrides.contains("unitDescription")
+        ? cliOverrides["unitDescription"].get<std::string>()
+        : cLocalConfigFile.getStringField("unitDescription");
     if (unit_description=="") 
     {
         unit_description = jsonConfig["unitDescription"].get<std::string>();
@@ -648,10 +670,22 @@ void initArguments (int argc, char *argv[])
         {"version",        false,  0, 'v'},
         {"versiononly",    false,  0, 'o'},
         {"help",           false,  0, 'h'},
+        {"auth_ip",                 true, 0, 'A'},
+        {"auth_port",               true, 0, 'P'},
+        {"auth_verify_ssl",         true, 0, 'S'},
+        {"use_local_comm_server",   true, 0, 'L'},
+        {"local_comm_server_ip",    true, 0, 'I'},
+        {"local_comm_server_port",  true, 0, 'T'},
+        {"userName",                true, 0, 'U'},
+        {"accessCode",              true, 0, 'K'},
+        {"unitID",                  true, 0, 'N'},
+        {"groupID",                 true, 0, 'G'},
+        {"unitDescription",         true, 0, 'D'},
         {0, false, 0, 0}
     };
+    cliOverrides = Json_de::object();
     // adding ':' means there is extra parameter needed
-    GetOptLong gopt(argc, argv, "c:b:voh",
+    GetOptLong gopt(argc, argv, "c:b:vohA:P:S:L:I:T:U:K:N:G:D:",
                     options);
 
     /*
@@ -676,6 +710,17 @@ void initArguments (int argc, char *argv[])
        case 'h':
             _usage();
             exit(0);
+        case 'A': cliOverrides["auth_ip"] = std::string(gopt.optarg); break;
+        case 'P': cliOverrides["auth_port"] = static_cast<unsigned int>(std::stoul(gopt.optarg)); break;
+        case 'S': cliOverrides["auth_verify_ssl"] = parseBoolArg(gopt.optarg); break;
+        case 'L': cliOverrides["use_local_comm_server"] = parseBoolArg(gopt.optarg); break;
+        case 'I': cliOverrides["local_comm_server_ip"] = std::string(gopt.optarg); break;
+        case 'T': cliOverrides["local_comm_server_port"] = static_cast<unsigned int>(std::stoul(gopt.optarg)); break;
+        case 'U': cliOverrides["userName"] = std::string(gopt.optarg); break;
+        case 'K': cliOverrides["accessCode"] = std::string(gopt.optarg); break;
+        case 'N': cliOverrides["unitID"] = std::string(gopt.optarg); break;
+        case 'G': cliOverrides["groupID"] = std::string(gopt.optarg); break;
+        case 'D': cliOverrides["unitDescription"] = std::string(gopt.optarg); break;
         default:
             printf("Unknown option '%c'\n", (char)opt);
             exit(1);
@@ -736,7 +781,15 @@ void init (int argc, char *argv[])
 
     // Apply device-specific overrides from the gitignored *.local file on top
     // of the published config, in memory only. The published file stays clean.
-    cConfigFile.applyLocalOverrides(cLocalConfigFile.GetConfigJSON());
+    // Command-line connection settings win over both files; merging them into
+    // the override set keeps them applied across config reloads.
+    Json_de overrides = cLocalConfigFile.GetConfigJSON();
+    if (!overrides.is_object()) overrides = Json_de::object();
+    for (auto it = cliOverrides.begin(); it != cliOverrides.end(); ++it)
+    {
+        overrides[it.key()] = it.value();
+    }
+    cConfigFile.applyLocalOverrides(overrides);
     
     _version();
     

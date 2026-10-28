@@ -1613,7 +1613,14 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
             }
 
-            if (!intermodule_msg)
+            // AN-0102: a routed single-target frame (tg naming a GCS
+            // session or another unit) must ride upstream even when the
+            // sending module stamped it intermodule - 'i' marks
+            // module-to-module traffic, not "suppress a routed
+            // message". Untargeted and self-addressed frames keep the
+            // intermodule-only rule (no server round trip, no echo).
+            if (!intermodule_msg
+                || (!target_id.empty() && (target_id != m_party_id)))
             {
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, actual_useful_size, is_system, is_binary, target_id, message_type, ms);
             }
@@ -2041,7 +2048,14 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
             }
 
-            if (!intermodule_msg)
+            // AN-0102: a routed single-target frame (tg naming a GCS
+            // session or another unit) must ride upstream even when the
+            // sending module stamped it intermodule - 'i' marks
+            // module-to-module traffic, not "suppress a routed
+            // message". Untargeted and self-addressed frames keep the
+            // intermodule-only rule (no server round trip, no echo).
+            if (!intermodule_msg
+                || (!target_id.empty() && (target_id != m_party_id)))
             {   
                 de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, actual_useful_size, is_system, is_binary, target_id, message_type, ms);
             }

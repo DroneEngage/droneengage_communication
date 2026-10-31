@@ -210,6 +210,18 @@ bool de::andruav_servers::CAndruavAuthenticator::getAuth (std::string url, std::
         std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << jsonConfig["root_certificate_path"].get<std::string>() << std::endl;
         curl_easy_setopt(easyhandle, CURLOPT_CAINFO, jsonConfig["root_certificate_path"].get<std::string>().c_str());
     }
+
+#if defined(__ANDROID__)
+    /* Android's cURL has no compiled-in trust store. The assets ship a
+     * merged bundle (public Mozilla roots + the private-PKI root for
+     * airgap deployments) next to the module config - use it as the
+     * single CAINFO so BOTH public servers (Let's Encrypt & co.) and
+     * private-PKI servers verify. CAPATH at Android's system CA dir is
+     * kept as a fallback anchor. */
+    curl_easy_setopt(easyhandle, CURLOPT_CAPATH, "/system/etc/security/cacerts");
+    curl_easy_setopt(easyhandle, CURLOPT_CAINFO, "./ca-bundle.crt");
+#endif
+
     curl_easy_setopt(easyhandle, CURLOPT_SSL_VERIFYPEER, (long)ssl_verify);
     curl_easy_setopt(easyhandle, CURLOPT_SSL_VERIFYHOST, (long)ssl_verify);
         

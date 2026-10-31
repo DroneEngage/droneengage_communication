@@ -1790,9 +1790,15 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             // P2-10: mode policy - an unexpected mode pauses the run
             // (pilot override) or lands it in contingency (fc failsafe)
             const std::string pause_before = m_core.pauseReason();
+            const std::string fcmode_before = m_core.fcMode();
             std::vector<SvCommand> mc =
                 m_core.onFcMode(svModeName(mode), armed, flying, now);
             cmds.insert(cmds.end(), mc.begin(), mc.end());
+            // the 1087 "fcmode" is a snapshot of the stored mode - dirty
+            // when it moves so a READY/idle unit's panel refreshes (the
+            // heartbeat only runs while RUNNING/PAUSED)
+            if (m_core.fcMode() != fcmode_before)
+                m_status_dirty = true;
             // P4F-05: the unattended window ends on a disarm (LAUNCH_DONE)
             // or a pilot takeover (the core's pilot:<mode> pause) - the
             // grant keeps its remaining uses either way

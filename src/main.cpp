@@ -79,7 +79,6 @@ static uint64_t m_prev_proc_ms = 0;
 static bool m_have_prev_proc = false;
 static long m_clock_ticks_per_s = 100;
 static std::string m_board_id;
-static std::string m_module_key_local;
 
 
     
@@ -255,7 +254,7 @@ void scheduler ()
                                 : (transition == de::comm::CpuTransition::BECAME_FREE)
                                     ? CPU_REPORT_EVENT_BECAME_FREE
                                     : CPU_REPORT_EVENT_PERIODIC;
-                        cUavosModulesManager.onModuleCpuReport(m_module_key_local,
+                        cUavosModulesManager.onModuleCpuReport(MODULE_CLASS_COMM,
                             de::comm::deBuildCpuStatusJson(m_board_id,
                                 static_cast<int>(usage + 0.5),
                                 process_usage,
@@ -520,7 +519,6 @@ void initModuleManager()
     m_cpu_monitor.configure(m_cpu_monitor_config);
     cUavosModulesManager.configureUnitCpu(m_cpu_monitor_config);
     m_board_id = de::comm::deBoardId();
-    m_module_key_local = module_key;
     m_clock_ticks_per_s = sysconf(_SC_CLK_TCK);
     if (m_clock_ticks_per_s <= 0) m_clock_ticks_per_s = 100;
     m_have_prev_proc = false;

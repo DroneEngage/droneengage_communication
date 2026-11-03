@@ -313,6 +313,7 @@ struct WmCluster
     std::vector<WmDetection> members;   // sorted by (t, id)
     double lat = 0, lng = 0;
     double uncertainty_m = 0, confidence = 0;
+    bool coarse = false;
 };
 
 // fuse one cluster: ENU around the id member, weights 1/unc^2
@@ -336,11 +337,31 @@ static WmCluster fuseCluster (const std::string& cls,
     const double fx = sx / sw, fy = sy / sw;
     WmCluster c;
     c.target_class = cls;
+    c.uncertainty_m = wmRound(std::max(cfg.min_unc_m,
+                                       std::sqrt(1.0 / sw)), 1e2);
+    // DE-0006: converged = enough updates over enough fleet time. Until
+    // then the fused centre can sit far off truth while the
+    // inverse-variance unc already looks small, so the cluster is
+    // marked coarse and its reported unc floored (0 disables the
+    // floor). Members without fleet time give a 0 span - they can
+    // never prove convergence on their own
+    c.coarse = members.size() < cfg.converge_min_members;
+    if (!c.coarse)
+    {
+        double t_lo = std::numeric_limits<double>::infinity(), t_hi = 0;
+        for (const auto& m : members)
+            if (m.fleet_ms > 0)
+            {
+                t_lo = std::min(t_lo, m.fleet_ms);
+                t_hi = std::max(t_hi, m.fleet_ms);
+            }
+        c.coarse = (t_hi - t_lo) < cfg.converge_min_span_s * 1000.0;
+    }
+    if (c.coarse && cfg.coarse_unc_m > 0)
+        c.uncertainty_m = std::max(c.uncertainty_m, cfg.coarse_unc_m);
     c.members = std::move(members);
     c.lat = wmRound(lat0 + (fy / WM_EARTH_R_M) * 180.0 / M_PI, 1e7);
     c.lng = wmRound(lng0 + (fx / (WM_EARTH_R_M * cos0)) * 180.0 / M_PI, 1e7);
-    c.uncertainty_m = wmRound(std::max(cfg.min_unc_m,
-                                       std::sqrt(1.0 / sw)), 1e2);
     c.confidence = wmRound(std::min(WM_CONF_MAX, 1.0 - prod), 1e6);
     return c;
 }
@@ -536,6 +557,7 @@ std::vector<WmTarget> de::mission_supervisor::world::wmCompute (
         t.target_class = c.target_class;
         t.lat = c.lat; t.lng = c.lng;
         t.uncertainty_m = c.uncertainty_m; t.confidence = c.confidence;
+        t.coarse = c.coarse;
         const auto decIt = decisionOf.find(ci);
         const auto serveIt = servesOf.find(ci);
         if (serveIt != servesOf.end() &&
@@ -631,7 +653,11 @@ WmDiff de::mission_supervisor::world::wmDiff (
                            t.uncertainty_m * WM_UPDATE_FACTOR;
         const bool membersChanged = p->member_detection_ids !=
                                     t.member_detection_ids;
-        if (moved || membersChanged || !prevTids.empty())
+        // DE-0006: the reported unc moves on its own when the coarse
+        // floor lifts (or drops) - consumers see it via an update
+        const bool uncChanged = p->coarse != t.coarse ||
+                                p->uncertainty_m != t.uncertainty_m;
+        if (moved || membersChanged || !prevTids.empty() || uncChanged)
             diff.updated.push_back(t);
         if (!prevTids.empty())
             diff.previous_target_ids[t.target_id] = prevTids;

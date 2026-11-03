@@ -57,6 +57,14 @@ constexpr double WM_UPDATE_FACTOR = 0.5;
 /// detection defaults (review A12: unc_m, else radius_m, else 50)
 constexpr double WM_DEFAULT_UNC_M = 50.0;
 constexpr double WM_DEFAULT_CONF = 0.5;
+/// DE-0006: a cluster that has not converged yet is "coarse" - the
+/// inverse-variance unc can look small while the fused centre is still
+/// far off truth (GL-0029 evidence). Converged = >= this many member
+/// detections spanning >= this many seconds of fleet time
+constexpr size_t WM_CONVERGE_MIN_MEMBERS = 3;
+constexpr double WM_CONVERGE_MIN_SPAN_S = 30.0;
+/// unc_m floor reported while coarse (0 disables the floor)
+constexpr double WM_COARSE_UNC_M = 300.0;
 
 enum class WmState { Candidate, Confirmed, Dismissed, Served };
 
@@ -174,12 +182,25 @@ struct WmTarget
                                                    // sorted by (t, id)
     std::vector<std::string> member_sources; // distinct member sources,
                                              // sorted
+    /// DE-0006: true until the cluster has converged (>=
+    /// converge_min_members members spanning >= converge_min_span_s of
+    /// fleet time). While coarse, uncertainty_m is floored at
+    /// cfg.coarse_unc_m so consumers sizing a region by unc_m do not
+    /// shrink around a not-yet-converged centre. Pure function of the
+    /// member set - every node agrees.
+    bool        coarse = true;
 };
 
 struct WmConfig
 {
     double merge_min_m = WM_MERGE_MIN_M;
     double min_unc_m   = WM_MIN_UNC_M;
+    /// DE-0006: convergence criteria for WmTarget.coarse and the unc_m
+    /// floor; coarse_unc_m = 0 reports the raw fused unc always (the
+    /// shared conformance vectors pin raw fusion)
+    size_t converge_min_members = WM_CONVERGE_MIN_MEMBERS;
+    double converge_min_span_s  = WM_CONVERGE_MIN_SPAN_S;
+    double coarse_unc_m         = WM_COARSE_UNC_M;
 };
 
 /// the diff two consecutive tables produce (P4A-08 outputs)

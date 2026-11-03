@@ -427,6 +427,110 @@ static int runReviewCases (const WmConfig& cfg)
                    r.targets()[0].state == WmState::Dismissed);
         done(before, "log records replay");
     }
+
+    // DE-0006: an under-converged cluster is coarse and reports the
+    // floored unc; a cluster of >=N members spanning >=T fleet seconds
+    // is converged and reports the fused unc
+    {
+        const int before = g_failures;
+        WmConfig floored = cfg;
+        floored.coarse_unc_m = WM_COARSE_UNC_M;
+        // two same-src detections 10 m apart, unc 5 each, span 1 s:
+        // fused unc ~3.5 - looks tight, centre unproven
+        const auto t = wmCompute({mkDet("a", 1000, 31, 35, 5),
+                                  mkDet("b", 2000, 31, 35.0001, 5)},
+                                 {}, floored);
+        CHECK_EQ(t.size(), (size_t) 1);
+        if (!t.empty())
+        {
+            CHECK_TRUE(t[0].coarse);
+            CHECK_TRUE(nearEq(t[0].uncertainty_m, WM_COARSE_UNC_M, 1e-9));
+        }
+        // three detections over 60 s of fleet time: converged, raw unc
+        const auto c2 = wmCompute({mkDet("a", 1000, 31, 35, 5),
+                                   mkDet("b", 30000, 31, 35.00005, 5),
+                                   mkDet("c", 61000, 31, 35.0001, 5)},
+                                  {}, floored);
+        CHECK_EQ(c2.size(), (size_t) 1);
+        if (!c2.empty())
+        {
+            CHECK_TRUE(!c2[0].coarse);
+            CHECK_TRUE(c2[0].uncertainty_m < WM_COARSE_UNC_M);
+        }
+        // >=N members but no fleet-time span: still coarse
+        const auto c3 = wmCompute({mkDet("a", 0, 31, 35, 5),
+                                   mkDet("b", 0, 31, 35.00005, 5),
+                                   mkDet("c", 0, 31, 35.0001, 5)},
+                                  {}, floored);
+        if (!c3.empty()) CHECK_TRUE(c3[0].coarse);
+        // >=N members but span under T: still coarse
+        const auto c4 = wmCompute({mkDet("a", 1000, 31, 35, 5),
+                                   mkDet("b", 2000, 31, 35.00005, 5),
+                                   mkDet("c", 3000, 31, 35.0001, 5)},
+                                  {}, floored);
+        if (!c4.empty()) CHECK_TRUE(c4[0].coarse);
+        done(before, "coarse until converged");
+    }
+
+    // DE-0006: the coarse floor lifts on its own - a converged table
+    // reports the smaller unc through an update, not silently
+    {
+        const int before = g_failures;
+        WmConfig floored = cfg;
+        floored.coarse_unc_m = WM_COARSE_UNC_M;
+        const auto prev = wmCompute({mkDet("a", 1000, 31, 35, 5),
+                                     mkDet("b", 2000, 31, 35.00005, 5)},
+                                    {}, floored);
+        const auto next = wmCompute({mkDet("a", 1000, 31, 35, 5),
+                                     mkDet("b", 2000, 31, 35.00005, 5),
+                                     mkDet("c", 61000, 31, 35.0001, 5)},
+                                    {}, floored);
+        CHECK_TRUE(!prev.empty() && prev[0].coarse);
+        CHECK_TRUE(!next.empty() && !next[0].coarse);
+        const WmDiff d = wmDiff(prev, next);
+        CHECK_EQ(d.updated.size(), (size_t) 1);
+        done(before, "floor lift emits an update");
+    }
+
+    // DE-0006: region eval around a deliberately wrong first estimate -
+    // the searcher floor is max(300, 3*unc); with the fused unc
+    // collapsed the truth falls outside the square, with the coarse
+    // floor it stays inside
+    {
+        const int before = g_failures;
+        // truth at (31, 35); the biased first estimate sits ~390 m
+        // east of it (the p4b10_e_loss30 case) with a tight fused unc
+        const double off_deg = 390.0 /
+            (std::cos(31.0 * M_PI / 180.0) * WM_EARTH_R_M) * 180.0 / M_PI;
+        WmConfig floored = cfg;
+        floored.coarse_unc_m = WM_COARSE_UNC_M;
+        const auto t = wmCompute({mkDet("a", 1000, 31, 35 + off_deg, 5),
+                                  mkDet("b", 2000, 31, 35.00005 + off_deg, 5)},
+                                 {}, floored);
+        CHECK_EQ(t.size(), (size_t) 1);
+        if (!t.empty())
+        {
+            CHECK_TRUE(t[0].coarse);
+            const double side = std::max(300.0, 3.0 * t[0].uncertainty_m);
+            const double err = wmDistM(t[0].lat, t[0].lng, 31.0, 35.0);
+            CHECK_TRUE(err > 300.0);          // deliberately far off
+            CHECK_TRUE(err < side / 2.0);     // truth inside the square
+        }
+        // the same estimate without the floor loses it
+        WmConfig raw = floored;
+        raw.coarse_unc_m = 0;
+        const auto r = wmCompute({mkDet("a", 1000, 31, 35 + off_deg, 5),
+                                  mkDet("b", 2000, 31, 35.00005 + off_deg, 5)},
+                                 {}, raw);
+        CHECK_EQ(r.size(), (size_t) 1);
+        if (!r.empty())
+        {
+            const double side = std::max(300.0, 3.0 * r[0].uncertainty_m);
+            const double err = wmDistM(r[0].lat, r[0].lng, 31.0, 35.0);
+            CHECK_TRUE(err > side / 2.0);     // the old behaviour lost it
+        }
+        done(before, "coarse floor keeps truth in region");
+    }
     return passed;
 }
 
@@ -450,6 +554,10 @@ int main (int argc, char** argv)
     WmConfig cfg;
     cfg.merge_min_m = vectors["config"].value("merge_min_m", WM_MERGE_MIN_M);
     cfg.min_unc_m   = vectors["config"].value("min_unc_m", WM_MIN_UNC_M);
+    // DE-0006: the shared vectors pin the raw fused unc_m (the TS twin
+    // does not floor yet) - the coarse floor stays off unless a case
+    // asks for it; the review cases below exercise it explicitly
+    cfg.coarse_unc_m = vectors["config"].value("coarse_unc_m", 0.0);
 
     int passed = 0;
     for (const auto& c : vectors["cases"])

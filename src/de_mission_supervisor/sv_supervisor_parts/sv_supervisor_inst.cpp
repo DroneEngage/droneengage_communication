@@ -22,6 +22,9 @@ Json_de CSvInstCtx::svInstTargetJson (const std::string& tid) const
         return Json_de{{"tid", t.target_id}, {"cls", t.target_class},
                        {"pos", {t.lat, t.lng}},
                        {"unc_m", t.uncertainty_m},
+                       // GL-0102 (DE-0006): region expressions can read
+                       // target.coarse to size the search by the floor
+                       {"coarse", t.coarse},
                        {"conf", t.confidence},
                        {"st", world::wmStateName(t.state)},
                        {"members", t.member_detection_ids},

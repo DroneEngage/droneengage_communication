@@ -661,7 +661,11 @@ int main (int argc, char** argv)
             WmDetection{"a", "fire", 1, 31.0, 35.0, 10, 0.5, "u1"},
             WmDetection{"b", "fire", 2, 31.0, 35.0001, 10, 0.5, "u2"},
         };
-        const auto t = wmCompute(dets, {}, cfg);
+        // hand-checked fusion maths wants the raw fused unc - the
+        // shared vector config now pins the coarse floor (GL-0102)
+        WmConfig raw = cfg;
+        raw.coarse_unc_m = 0;
+        const auto t = wmCompute(dets, {}, raw);
         CHECK_EQ(t.size(), (size_t) 1);
         CHECK_TRUE(nearEq(t[0].lng, 35.00005, 1e-6));
         CHECK_TRUE(nearEq(t[0].uncertainty_m,

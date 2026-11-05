@@ -93,6 +93,17 @@ void CLEDs::update()
         
         de::comm::CUavosModulesManager::getInstance().forwardCommandsToModules(TYPE_AndruavMessage_GPIO_ACTION, message);
     
+        // connection_led mirrors power_led: same blink while online, off
+        // while offline. A module with no pin of that name ignores the write.
+        Json_de message_connection_led =
+        {
+            {"a", GPIO_ACTION_PORT_WRITE},
+            {"n", "connection_led"},
+            {"v", m_power_led_on}
+        };
+
+        de::comm::CUavosModulesManager::getInstance().forwardCommandsToModules(TYPE_AndruavMessage_GPIO_ACTION, message_connection_led);
+
     }
     else if (m_counter % 3 == 0)
     {

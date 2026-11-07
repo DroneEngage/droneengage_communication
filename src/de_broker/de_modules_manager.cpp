@@ -56,6 +56,42 @@ static std::mutex g_modules_list_mutex;
 static std::mutex g_i_mutex_process;
 static std::mutex g_i_mutex_process2;
 
+// DE-0097: the "module has been restarted" GCS alert is sent at most once
+// per module_id per MODULE_RESTART_ALERT_INTERVAL_US. Restarts inside the
+// interval are counted and named in the next allowed alert, so a
+// crash-looping module cannot flood the client.
+#define MODULE_RESTART_ALERT_INTERVAL_US  60000000
+
+typedef struct MODULE_RESTART_ALERT_THROTTLE_TAG
+{
+    uint64_t last_alert_sent_time = 0;  // monotonic usec; 0 = no alert sent yet
+    unsigned suppressed_restart_count = 0;
+} MODULE_RESTART_ALERT_THROTTLE;
+
+static std::map<std::string, MODULE_RESTART_ALERT_THROTTLE> g_restart_alert_throttle;
+
+/**
+ * @brief Decides if the "module has been restarted" GCS alert may be sent.
+ * @details Suppressed restarts are counted per module_id; on a send the
+ * count is returned in @p suppressed_count so the alert text can name it.
+ * @return true send the alert, false suppress it.
+ */
+static bool shouldSendRestartAlert (const std::string& module_id, const uint64_t& now, unsigned& suppressed_count)
+{
+    MODULE_RESTART_ALERT_THROTTLE& throttle = g_restart_alert_throttle[module_id];
+    if ((throttle.last_alert_sent_time != 0)
+        && ((now - throttle.last_alert_sent_time) < MODULE_RESTART_ALERT_INTERVAL_US))
+    {
+        ++throttle.suppressed_restart_count;
+        return false;
+    }
+
+    suppressed_count = throttle.suppressed_restart_count;
+    throttle.suppressed_restart_count = 0;
+    throttle.last_alert_sent_time = now;
+    return true;
+}
+
 
 /**
  * @brief the configured static unit position: the merged "location"
@@ -896,8 +932,22 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
 
             //MODULE HAS BEEN RESTARTED
             module_item->time_stamp = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();
-            andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_ALERT, std::string("Module " + module_item->module_id + " has been restarted."));
-        
+
+            unsigned suppressed_restart_count = 0;
+            if (shouldSendRestartAlert (module_item->module_id, now, suppressed_restart_count))
+            {
+                std::string alert_text = std::string("Module " + module_item->module_id + " has been restarted.");
+                if (suppressed_restart_count > 0)
+                {
+                    alert_text += " (" + std::to_string(suppressed_restart_count) + " earlier restarts not shown.)";
+                }
+                andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_ALERT, alert_text);
+            }
+            else
+            {
+                PLOG(plog::info)<<"Restart alert suppressed for module: " << module_item->module_id ;
+            }
+
             PLOG(plog::warning)<<"Module has been restarted: " << module_item->module_id ;
         }
         
@@ -1110,8 +1160,22 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
             }
 
             module_item->time_stamp = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();
-            andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_ALERT, std::string("Module " + module_item->module_id + " has been restarted."));
-        
+
+            unsigned suppressed_restart_count = 0;
+            if (shouldSendRestartAlert (module_item->module_id, now, suppressed_restart_count))
+            {
+                std::string alert_text = std::string("Module " + module_item->module_id + " has been restarted.");
+                if (suppressed_restart_count > 0)
+                {
+                    alert_text += " (" + std::to_string(suppressed_restart_count) + " earlier restarts not shown.)";
+                }
+                andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(std::string(), 0, ERROR_TYPE_ERROR_MODULE, NOTIFICATION_TYPE_ALERT, alert_text);
+            }
+            else
+            {
+                PLOG(plog::info)<<"Restart alert suppressed for module: " << module_item->module_id ;
+            }
+
             PLOG(plog::warning)<<"Module has been restarted: " << module_item->module_id ;
         }
         

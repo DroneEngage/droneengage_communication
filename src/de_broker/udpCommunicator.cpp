@@ -1,4 +1,6 @@
 #include <iostream>
+#include <chrono>
+#include <map>
 #include <cstring> 
 #include <sys/socket.h> 
 #include <arpa/inet.h> 
@@ -188,7 +190,19 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
     int n;
     __socklen_t sender_address_size = sizeof (cliaddr);
    
-    std::map<in_port_t, std::vector<std::vector<uint8_t>>> receivedChunksBySource; // Map to store concatenated chunks by source
+    // Reassembly state per source. The source port can be forged, so every limit below bounds memory.
+    struct ChunkState
+    {
+        std::vector<std::vector<uint8_t>> chunks;
+        size_t bytes = 0;
+        std::chrono::steady_clock::time_point lastSeen;
+    };
+    constexpr size_t MAX_CHUNKS_PER_SOURCE = 4096;
+    constexpr size_t MAX_BYTES_PER_SOURCE = 4u * 1024u * 1024u;
+    constexpr size_t MAX_SOURCES = 256;
+    const std::chrono::seconds CHUNK_IDLE_TTL(30);
+    std::map<in_port_t, ChunkState> receivedChunksBySource; // Map to store chunks by source
+    auto lastSweep = std::chrono::steady_clock::now();
 
     while (!m_stopped_called)
     {
@@ -196,6 +210,24 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
         n = recvfrom(m_SocketFD, (char *)m_buffer, MAXLINE,  
                 MSG_WAITALL, ( struct sockaddr *) &cliaddr, &sender_address_size);
         
+        // Sweep idle entries (recvfrom times out every second, so this runs even without traffic).
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastSweep >= std::chrono::seconds(1))
+            {
+                lastSweep = now;
+                for (auto it = receivedChunksBySource.begin(); it != receivedChunksBySource.end();)
+                {
+                    if (now - it->second.lastSeen > CHUNK_IDLE_TTL)
+                    {
+                        PLOG(plog::warning) << "CUDPCommunicator: idle chunk entry swept, port " << ntohs(it->first);
+                        it = receivedChunksBySource.erase(it);
+                    }
+                    else ++it;
+                }
+            }
+        }
+
         if (n > 0) 
         {
             try
@@ -214,7 +246,7 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
                 if (chunkNumber==0)
                 {
                     // clear any corrupted/incomplete packets
-                    receivedChunksBySource[cliaddr.sin_port].clear();
+                    receivedChunksBySource.erase(cliaddr.sin_port);
                 }
                 
                 // Last packet is always equal to 0xFFFF regardless of its actual number.
@@ -222,9 +254,27 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
 
                 // Store the received chunk in the map
                 //! IF MODULE connects and disconnects from many ports this vector will contain orphan data.
-                std::vector<std::vector<uint8_t>>& chunkVector = receivedChunksBySource[cliaddr.sin_port];
+                if (receivedChunksBySource.find(cliaddr.sin_port) == receivedChunksBySource.end()
+                    && receivedChunksBySource.size() >= MAX_SOURCES)
+                {
+                    std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "Chunk source table full (" << MAX_SOURCES << "), packet dropped" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+                    PLOG(plog::error) << "CUDPCommunicator: chunk source table full, packet dropped";
+                    continue;
+                }
+                ChunkState& state = receivedChunksBySource[cliaddr.sin_port];
+                state.lastSeen = std::chrono::steady_clock::now();
+                std::vector<std::vector<uint8_t>>& chunkVector = state.chunks;
+
+                if (chunkVector.size() >= MAX_CHUNKS_PER_SOURCE || state.bytes + (n - 2) > MAX_BYTES_PER_SOURCE)
+                {
+                    std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "Chunk cap exceeded for source port " << ntohs(cliaddr.sin_port) << ", entry dropped" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+                    PLOG(plog::error) << "CUDPCommunicator: chunk cap exceeded for port " << ntohs(cliaddr.sin_port) << ", entry dropped";
+                    receivedChunksBySource.erase(cliaddr.sin_port);
+                    continue;
+                }
 
                 chunkVector.emplace_back(m_buffer + 2 * sizeof(uint8_t), m_buffer + n);
+                state.bytes += (n - 2);
 
                 // Check if we have received all the chunks
                 if (end)
@@ -245,8 +295,8 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
                             m_callback->onReceive((const char *) concatenatedData.data(), concatenatedData.size(), &cliaddr);
                     }
 
-                    // Clear the map for the next set of chunks
-                    receivedChunksBySource[cliaddr.sin_port].clear();
+                    // Drop the entry for the next set of chunks
+                    receivedChunksBySource.erase(cliaddr.sin_port);
                 }
             }
             catch (const std::exception& e)

@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <chrono>
+#include <plog/Log.h>
 #include <iostream>
 #include <map>
 #include <vector>
@@ -218,7 +219,19 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
     struct sockaddr_un cliaddr;
     int n;
    
-    std::map<std::string, std::vector<std::vector<uint8_t>>> receivedChunksBySource;
+    // Reassembly state per source path. Limits below bound memory for a peer that never sends the terminator.
+    struct ChunkState
+    {
+        std::vector<std::vector<uint8_t>> chunks;
+        size_t bytes = 0;
+        std::chrono::steady_clock::time_point lastSeen;
+    };
+    constexpr size_t MAX_CHUNKS_PER_SOURCE = 4096;
+    constexpr size_t MAX_BYTES_PER_SOURCE = 4u * 1024u * 1024u;
+    constexpr size_t MAX_SOURCES = 256;
+    const std::chrono::seconds CHUNK_IDLE_TTL(30);
+    std::map<std::string, ChunkState> receivedChunksBySource;
+    auto lastSweep = std::chrono::steady_clock::now();
 
     while (!m_stopped_called) {
         __socklen_t sender_address_size = sizeof(cliaddr);
@@ -229,6 +242,21 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
         std::cout << _INFO_CONSOLE_TEXT << "UnixDgramCommunicator::recvfrom - received " << n << " bytes from " << cliaddr.sun_path << _NORMAL_CONSOLE_TEXT_ << std::endl;
 #endif
         
+        // Sweep idle entries (recvfrom times out every second, so this runs even without traffic).
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastSweep >= std::chrono::seconds(1)) {
+                lastSweep = now;
+                for (auto it = receivedChunksBySource.begin(); it != receivedChunksBySource.end();) {
+                    if (now - it->second.lastSeen > CHUNK_IDLE_TTL) {
+                        PLOG(plog::warning) << "CUnixDgramCommunicator: idle chunk entry swept: " << it->first;
+                        it = receivedChunksBySource.erase(it);
+                    }
+                    else ++it;
+                }
+            }
+        }
+
         if (n > 0) {
             if (n < 2) {
                 std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "Received packet too small: " << n << " bytes" << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -242,7 +270,7 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
 #endif
             if (chunkNumber == 0) {
                 // clear any corrupted/incomplete packets
-                receivedChunksBySource[cliaddr.sun_path].clear();
+                receivedChunksBySource.erase(cliaddr.sun_path);
             }
             
             // Last packet is always equal to 0xFFFF regardless of its actual number.
@@ -253,8 +281,23 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
 #endif
 
             // Store the received chunk in the map
-            std::vector<std::vector<uint8_t>>& chunkVector = receivedChunksBySource[cliaddr.sun_path];
+            if (receivedChunksBySource.find(cliaddr.sun_path) == receivedChunksBySource.end()
+                && receivedChunksBySource.size() >= MAX_SOURCES) {
+                std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "Chunk source table full (" << MAX_SOURCES << "), packet dropped" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+                PLOG(plog::error) << "CUnixDgramCommunicator: chunk source table full, packet dropped";
+                continue;
+            }
+            ChunkState& state = receivedChunksBySource[cliaddr.sun_path];
+            state.lastSeen = std::chrono::steady_clock::now();
+            std::vector<std::vector<uint8_t>>& chunkVector = state.chunks;
+            if (chunkVector.size() >= MAX_CHUNKS_PER_SOURCE || state.bytes + (n - 2) > MAX_BYTES_PER_SOURCE) {
+                std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "Chunk cap exceeded for source " << cliaddr.sun_path << ", entry dropped" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+                PLOG(plog::error) << "CUnixDgramCommunicator: chunk cap exceeded for " << cliaddr.sun_path << ", entry dropped";
+                receivedChunksBySource.erase(cliaddr.sun_path);
+                continue;
+            }
             chunkVector.emplace_back(m_buffer + 2 * sizeof(uint8_t), m_buffer + n);
+            state.bytes += (n - 2);
 
             // Check if we have received all the chunks
             if (end) {
@@ -273,8 +316,8 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
                     m_callback->onReceive((const char*) concatenatedData.data(), concatenatedData.size(), &cliaddr);
                 }
 
-                // Clear the map for the next set of chunks
-                receivedChunksBySource[cliaddr.sun_path].clear();
+                // Drop the entry for the next set of chunks
+                receivedChunksBySource.erase(cliaddr.sun_path);
             }
         }
         else {

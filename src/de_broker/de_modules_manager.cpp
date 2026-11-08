@@ -69,6 +69,9 @@ typedef struct MODULE_RESTART_ALERT_THROTTLE_TAG
 } MODULE_RESTART_ALERT_THROTTLE;
 
 static std::map<std::string, MODULE_RESTART_ALERT_THROTTLE> g_restart_alert_throttle;
+// guards g_restart_alert_throttle: the UDP and Unix-socket registration
+// handlers can run on different threads, so a parallel insert can race.
+static std::mutex g_restart_alert_throttle_mutex;
 
 /**
  * @brief Decides if the "module has been restarted" GCS alert may be sent.
@@ -78,6 +81,7 @@ static std::map<std::string, MODULE_RESTART_ALERT_THROTTLE> g_restart_alert_thro
  */
 static bool shouldSendRestartAlert (const std::string& module_id, const uint64_t& now, unsigned& suppressed_count)
 {
+    const std::lock_guard<std::mutex> throttle_lock(g_restart_alert_throttle_mutex);
     MODULE_RESTART_ALERT_THROTTLE& throttle = g_restart_alert_throttle[module_id];
     if ((throttle.last_alert_sent_time != 0)
         && ((now - throttle.last_alert_sent_time) < MODULE_RESTART_ALERT_INTERVAL_US))

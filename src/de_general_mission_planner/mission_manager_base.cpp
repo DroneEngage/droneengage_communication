@@ -336,6 +336,7 @@ bool CMissionManagerBase::acceptExternalEvent (const Json_de& cmd, const std::st
     // events without "sc" (e.g. from the GCS) are accepted by all.
     if ((m_event_scope.empty() == false)
         && validateField(cmd, "sc", Json_de::value_t::string)
+        && (cmd["sc"].get<std::string>().empty() == false)
         && (cmd["sc"].get<std::string>() != m_event_scope))
     {
         return false;

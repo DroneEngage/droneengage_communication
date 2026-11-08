@@ -3063,11 +3063,13 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
     }
 
     // stack empty (or only unresumable frames) - the run goes idle.
-    // P2-10: apply the completed mission's end_state. "hold" needs no
-    // command - the vehicle already holds in end.hold and the FC's own
-    // end_backstop runs after its timeout. "rtl"/"land" are explicit
-    // NavMode commands; the engine stays RUNNING (triggers still work)
-    // until disarm completes the run (P2-05).
+    // P2-10: apply the completed mission's end_state. "hold" commands
+    // the adapter's hold mode (NavMode "loiter") - a rover's compiled
+    // end.hold item only delays in AUTO, so without it the HOLD report
+    // comes late; the FC's own end_backstop still runs after its
+    // timeout. "rtl"/"land" are explicit NavMode commands too; the
+    // engine stays RUNNING (triggers still work) until disarm
+    // completes the run (P2-05).
     const auto it = m_package.missions.find(m_active_mission);
     if (it != m_package.missions.end())
     {
@@ -3084,6 +3086,25 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
             cmds.push_back(SvCommand::journal("mission " + m_active_mission +
                                               " end_state " + end_state +
                                               " -> NavMode"));
+        }
+        else if (end_state == "hold")
+        {
+            // "hold" leaves the vehicle in its hold mode - NavMode
+            // "loiter" is the adapter's hold mode (copter GUIDED, plane
+            // LOITER, rover HOLD->BRAKE, same as pause hold). On a rover
+            // the compiled end.hold item only delays in AUTO, so without
+            // the command the mode report arrives late and the "brake"
+            // reads as a failsafe. Expect the hold-mode reports (same
+            // set as the on_end hold path, plus "hold" itself).
+            SvCommand c;
+            c.kind = SvCmdKind::NAV_MODE;
+            c.nav_id = nextNavId();
+            c.name = "loiter";
+            cmds.push_back(c);
+            m_mode_nav_id = c.nav_id;
+            expectModes({"guided", "loiter", "brake", "hold"}, now_ms);
+            cmds.push_back(SvCommand::journal("mission " + m_active_mission +
+                                              " end_state hold -> NavMode loiter"));
         }
     }
 

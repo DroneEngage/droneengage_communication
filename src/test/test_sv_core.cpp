@@ -3138,7 +3138,9 @@ static bool test_p210_end_state ()
         sv.onNavResult(rel->nav_id, true, "", 170);
         sv.onFcCurrent(5, 200);
         cmds = sv.onFcCurrent(6, 300);   // end.hold -> main completes
-        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);  // "hold" = nothing
+        const SvCommand* hold_cmd = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(hold_cmd != nullptr);            // "hold" -> NavMode loiter
+        ASSERT_EQ(hold_cmd->name, "loiter");
         ASSERT_TRUE(sv.activeMissionId().empty());
 
         // activate alert by event, fly it to its end.hold
@@ -3175,6 +3177,62 @@ static bool test_p210_end_state ()
         const SvCommand* rg = findCmd(cmds, SvCmdKind::NAV_GOTO);
         ASSERT_TRUE(rg != nullptr);       // pops: resume goto to main
         ASSERT_EQ(rg->seq, 2);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// DE-0107: a rover reports HOLD as "brake". After a mission completes
+// with end_state "hold" that report is expected, not a failsafe; a
+// brake report with no hold behind it still goes to CONTINGENCY.
+static bool test_de0107_end_state_hold_brake ()
+{
+    std::cout << "test: DE-0107 end_state hold accepts brake ... " << std::flush;
+
+    // main has end_state "hold": completing it must not treat a later
+    // "brake" report as a failsafe
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(findCmd(cmds, SvCmdKind::NAV_GOTO)->nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onEvent("drop.ready", Json::object(), "", 100);
+        sv.onFcCurrent(1, 150);
+        cmds = sv.onFcCurrent(3, 160);   // gate releases (event latched)
+        const SvCommand* rel = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(rel != nullptr);
+        sv.onNavResult(rel->nav_id, true, "", 170);
+        sv.onFcCurrent(5, 200);
+        cmds = sv.onFcCurrent(6, 300);   // end.hold -> main completes
+        ASSERT_TRUE(sv.activeMissionId().empty());
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        // the end_state hold commands the adapter's hold mode
+        const SvCommand* hold_cmd = findCmd(cmds, SvCmdKind::NAV_MODE);
+        ASSERT_TRUE(hold_cmd != nullptr);
+        ASSERT_EQ(hold_cmd->name, "loiter");
+
+        cmds = sv.onFcMode("brake", true, false, 400);   // rover HOLD
+        ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+        ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+        ASSERT_FALSE(hasJournalContaining(cmds, "failsafe"));
+        ASSERT_FALSE(hasJournalContaining(cmds, "CONTINGENCY"));
+    }
+
+    // a "brake" report with no hold behind it is still a failsafe
+    {
+        CSupervisorCore sv;
+        const int nav_id = startRunAndGetNavId(sv);
+        sv.onNavResult(nav_id, true, "", 0);
+        sv.onFcMode("auto", true, true, 50);
+        sv.onFcCurrent(2, 200);
+        std::vector<SvCommand> cmds = sv.onFcMode("brake", true, true, 300);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "fc:brake");
+        ASSERT_TRUE(sv.missionState() == SvMissionState::CONTINGENCY);
+        ASSERT_TRUE(hasJournalContaining(cmds, "unexpected fc mode brake"));
     }
 
     std::cout << "passed" << std::endl;
@@ -5684,8 +5742,10 @@ bool test_p607_end_mission_active ()
     ASSERT_EQ(sv.activeMissionId(), "");
     ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
     ASSERT_EQ(countKind(cmds, SvCmdKind::STATUS), 1);
-    // end_state "hold" is silent on the wire (the FC already holds)
-    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    // end_state "hold" commands the adapter's hold mode (DE-0107)
+    const SvCommand* hc = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(hc != nullptr);
+    ASSERT_EQ(hc->name, "loiter");
 
     std::cout << "passed" << std::endl;
     return true;
@@ -6195,6 +6255,7 @@ int main ()
     if (!test_p210_comm_lost())                   return 1;
     if (!test_p210_geofence())                    return 1;
     if (!test_p210_end_state())                   return 1;
+    if (!test_de0107_end_state_hold_brake())      return 1;
     if (!test_p210_rtl_during_guided())           return 1;
     if (!test_p210_guided_mode_expected())        return 1;
     if (!test_p210_fault_no_fc_command())         return 1;

@@ -231,14 +231,31 @@ void CAndruavCommServerLocal::connectToCommServer (const std::string& server_ip,
             m_retired_sessions.push_back(old_session);
         }
 
-        std::atomic_store(&_cwsa_session,
-            std::shared_ptr<de::andruav_servers::CWSASession>(_cwsa_proxy.run2(m_host.c_str(), m_port.c_str(), m_url_param.c_str(), m_key, m_party_id, "d", *this)));
+        // DE-0106: build + publish the session BEFORE run(). run()
+        // blocks inside waitForAuthAck until the server answers the
+        // de_auth frame; only a session already stored in _cwsa_session
+        // is reachable by the watchdog, whose shutdown() closes the
+        // socket and unwinds that blocked read. run2() kept the session
+        // private until run() returned, so a dropped auth frame parked
+        // the connect thread forever and the watchdog only repeated
+        // "Socket Status Error" on the retired session.
+        auto new_session = std::make_shared<de::andruav_servers::CWSASession>(
+            _cwsa_proxy.io_context_2, m_host, m_port, m_url_param, *this);
+        new_session->m_auth_key = m_key;
+        new_session->m_auth_party_id = m_party_id;
+        new_session->m_auth_actor_type = "d";
+        new_session->m_use_auth_frame = true;
 
         // TASK-07: the outbound queue config rides each new session
-        const auto new_session = std::atomic_load(&_cwsa_session);
-        if (new_session)
-            new_session->setOutboundConfig(deParseOutboundConfig(
-                de::CConfigFile::getInstance().GetConfigJSON()));
+        new_session->setOutboundConfig(deParseOutboundConfig(
+            de::CConfigFile::getInstance().GetConfigJSON()));
+
+        std::atomic_store(&_cwsa_session, new_session);
+
+        // To delay the auto retry
+        m_lasttime_access = get_time_usec_monotonic();
+
+        new_session->run();
 
         // free the retired sessions nobody else holds any more (their io
         // thread was joined by shutdown) - here, on the reconnect thread

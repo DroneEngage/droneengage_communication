@@ -13,8 +13,8 @@ static constexpr size_t INVOKE_CACHE_MAX = 64;   // same as CModule's helper
 CStaticGeoProjector::CStaticGeoProjector ()
 {
     m_core.fn_now_us       = [this]() { return fn_now_us ? fn_now_us() : get_time_usec_monotonic(); };
-    m_core.fn_publish_state = [this](const Json_de& s) { publishState("detect", s); };
-    m_core.fn_fire_event   = [this](const Json_de& p) { if (fn_fire_event) fn_fire_event("detect.detected", p); };
+    m_core.fn_publish_state = [this](const Json_de& s) { publishState(de::geo::GEO_CAP_NS, s); };
+    m_core.fn_fire_event   = [this](const Json_de& p) { if (fn_fire_event) fn_fire_event(std::string(de::geo::GEO_CAP_NS) + "." + de::geo::GEO_CAP_EVENT_DETECTED, p); };
     m_core.fn_log_error    = [](const std::string& line)
     {
         std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << line << _NORMAL_CONSOLE_TEXT_ << std::endl;

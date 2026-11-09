@@ -2918,8 +2918,8 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
         geo_projector.onAdvertised(true);
 
         // publish the initial state so the GCS sees "enabled" right away
-        geo_projector.publishState("detect",
-                                 {{"enabled", geo_projector.isEnabled()}});
+        geo_projector.publishState(de::geo::GEO_CAP_NS,
+                                 {{de::geo::GEO_CAP_ENABLED, geo_projector.isEnabled()}});
         std::cout << _LOG_CONSOLE_BOLD_TEXT << "Module Found: "
                   << _SUCCESS_CONSOLE_BOLD_TEXT_ << "detect (static geo projector)"
                   << _INFO_CONSOLE_TEXT << "  id-" << m_module_id

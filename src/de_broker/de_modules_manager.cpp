@@ -1375,15 +1375,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
         }
         break;
 
-        case TYPE_AndruavMessage_Mission_Item_Sequence:
-        {
-
-            // de_mavlink still reports the FC mission item here. No module
-            // commands attach to FC waypoints, so comm consumes the report.
-            // This case stops the default branch from relaying it.
-        }
-        break;
-
         case TYPE_AndruavMessage_Sync_EventFire:
         {
             /**
@@ -1795,15 +1786,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
                 andruav_servers::CAndruavFacade::getInstance().API_sendID(target_id);
             }
             
-        }
-        break;
-
-        case TYPE_AndruavMessage_Mission_Item_Sequence:
-        {
-
-            // de_mavlink still reports the FC mission item here. No module
-            // commands attach to FC waypoints, so comm consumes the report.
-            // This case stops the default branch from relaying it.
         }
         break;
 

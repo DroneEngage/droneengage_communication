@@ -8,7 +8,7 @@
  * idempotency, class from obs.cls and per-track throttle - all through the
  * injected callbacks, no bus. Input is the obs (6546) frame; the projection,
  * throttle and advert logic is the shared core (de_common
- * helpers/geo_projector_core.hpp, covered by its own test too).
+ * de_libs/geo_projector_core.hpp, covered by its own test too).
  */
 #include <cmath>
 #include <iostream>

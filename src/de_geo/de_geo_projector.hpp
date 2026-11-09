@@ -4,7 +4,7 @@
 /**
  * @brief Static geo-referenced detections (TASK-SU-04), now a thin
  * PoseSource over the shared projector core (de_common
- * helpers/geo_projector_core.hpp).
+ * de_libs/geo_projector_core.hpp).
  *
  * On a unit WITHOUT an fcb module (de_mavlink), de_comm projects the
  * perceivers' observation frames (obs, 6546) onto the ground and fires the
@@ -32,7 +32,7 @@
 #include "../de_common/helpers/json_nlohmann.hpp"
 using Json_de = nlohmann::json;
 
-#include "../de_common/helpers/geo_projector_core.hpp"
+#include "../de_common/de_libs/geo_projector_core.hpp"
 
 namespace de
 {

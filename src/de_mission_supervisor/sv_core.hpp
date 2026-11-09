@@ -232,7 +232,7 @@ class CSupervisorCore
         /// RUNNING/PAUSED -> rejected with an Error command.
         std::vector<SvCommand> onPackageLoaded (const SvPackage& pkg);
 
-        /// back to v1: READY/COMPLETED/STOPPED/FAULT -> NO_PACKAGE.
+        /// drop the package: READY/COMPLETED/STOPPED/FAULT -> NO_PACKAGE.
         std::vector<SvCommand> onPackageUnloaded ();
 
         /// READY/COMPLETED/STOPPED -> RUNNING; clears the latch, starts a run,

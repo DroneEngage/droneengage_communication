@@ -73,7 +73,6 @@ The system consists of two main components communicating via UDP:
   - `andruav_message.cpp/hpp` - Message structures
   - `andruav_message_buffer.cpp/hpp` - Thread-safe message queue
   - `de_modules_manager.cpp` - Module lifecycle management
-- `de_general_mission_planner/` - Mission planning functionality
 - `helpers/` - Utility functions
 - `hal/` / `hal_linux/` - Hardware abstraction layer
 - `notification_module/` - Notification system
@@ -85,7 +84,6 @@ The system consists of two main components communicating via UDP:
 - `CAndruavFacade.md` - Facade pattern usage
 - `CAndruavParser.md` - Message parsing logic
 - `CConfigFile_README.md` - Configuration file format
-- `CMissionManagerBase.md` - Mission planning system
 
 ### Build Output
 - Binary: `bin/de_comm`

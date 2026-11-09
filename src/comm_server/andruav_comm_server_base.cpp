@@ -13,7 +13,6 @@
 #include "andruav_facade.hpp"
 #include "andruav_comm_server_manager.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
-#include "../de_general_mission_planner/mission_manager_base.hpp"
 #include "../de_mission_supervisor/sv_supervisor.hpp"
 
 using namespace de::andruav_servers;
@@ -66,10 +65,6 @@ void CAndruavCommServerBase::turnOnOff(const bool on_off, const uint32_t duratio
             // the comm_lost handler counts offline time from this edge)
             de::mission_supervisor::CSupervisor::getInstance().onExternalEvent(
                 DRONE_COMM_LINE_OFFLINE_REQUEST, Json_de::object(), "self");
-        }
-        else
-        {
-            de::mission::CMissionManagerBase::getInstance().fireWaitingCommands(DRONE_COMM_LINE_OFFLINE_REQUEST);
         }
     
         // Create detached thread - no need for global variable since we detach immediately

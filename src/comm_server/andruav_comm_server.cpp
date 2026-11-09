@@ -355,9 +355,9 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
             }
 
             // P2-03/P2-05: the mission supervisor may claim or drop a server
-            // message entirely (v1 mission uploads while a v2 package is
-            // active, intermodule-only types). A pass-through v1 upload
-            // unloads the v2 package inside the call, before forwarding.
+            // message entirely (removed v1 mission uploads, intermodule-only
+            // types). A pass-through FC mission clear unloads an idle v2
+            // package inside the call, before forwarding.
             if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender, jMsg))
             {
                 switch (command_type)
@@ -510,9 +510,9 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
         }
 
         // P2-03/P2-05: the mission supervisor may claim or drop a server
-        // message entirely (v1 mission uploads while a v2 package is
-        // active, intermodule-only types). A pass-through v1 upload
-        // unloads the v2 package inside the call, before forwarding.
+        // message entirely (removed v1 mission uploads, intermodule-only
+        // types). A pass-through FC mission clear unloads an idle v2
+        // package inside the call, before forwarding.
         if (!de::mission_supervisor::CSupervisor::getInstance().shouldBlockServerMessage(command_type, sender, jMsg))
         {
             switch (command_type)

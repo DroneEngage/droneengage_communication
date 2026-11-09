@@ -32,7 +32,7 @@ enum class SvCmdKind
     NAV_GUIDED,         // P2-09: guided goto/orbit, params in payload
     NAV_GUIDED_LEASE,   // P2-09: lease renewal {a:"lease", id}
     NAV_GUIDED_END,     // P2-09: immediate end {a:"guided_end", id}
-    NAV_UNLOAD,         // drop the v2 package from the nav adapter (to v1)
+    NAV_UNLOAD,         // drop the v2 package from the nav adapter
     DISPATCH_ACTION,    // run manifest "action" row via the legacy bridge
                         // (SU-02: `action`/`with` set + row_index<0 = a
                         // sensor-lane do/on_exit dispatch, no manifest row)

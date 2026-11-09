@@ -271,7 +271,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
-    cmds.push_back(SvCommand::journal("package unloaded - v1 engine active"));
+    cmds.push_back(SvCommand::journal("package unloaded"));
     engineTransition(SvEngineState::NO_PACKAGE, cmds);
     return finish(std::move(cmds));
 }

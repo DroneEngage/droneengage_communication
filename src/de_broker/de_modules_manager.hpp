@@ -7,9 +7,12 @@
 #include <netinet/in.h>
 #include <atomic>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <vector>
 #include <sys/socket.h>
 
@@ -375,8 +378,8 @@ namespace comm
             /**
              * @brief shared Sync_EventFire handling used by both
              * parseIntermoduleMessage variants and fireUnitEvent():
-             * dedupe/scope via acceptExternalEvent, then v2 supervisor or
-             * the v1 fireWaitingCommands path. allow_fleet=false (an
+             * dedupe via acceptEventDelivery, then the v2 supervisor when
+             * a package is loaded. allow_fleet=false (an
              * intermodule-only message) keeps the event off the fleet
              * bus; events never reach other units on Sync_EventFire
              * itself (GF-02).
@@ -385,6 +388,13 @@ namespace comm
              */
             bool dispatchDroneEvent (const Json& cmd, const std::string& sender,
                                      const bool allow_fleet = true);
+
+            /// false for a duplicate delivery of the same fire (sender|d|n)
+            bool acceptEventDelivery (const Json& cmd, const std::string& sender);
+
+            // bounded FIFO of seen (sender|event|nonce) keys for duplicate drops
+            std::deque<std::string>  m_received_event_keys_fifo;
+            std::set<std::string>    m_received_event_keys;
 
             /**
              * @brief GE-06: forward a locally accepted Sync_EventFire to

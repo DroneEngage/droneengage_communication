@@ -2,7 +2,6 @@
 #include <fstream>
 #include <plog/Log.h>
 
-#include "../de_general_mission_planner/mission_manager_base.hpp"
 #include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../global.hpp"
 #include "../de_common/helpers/colors.hpp"
@@ -409,59 +408,6 @@ void de::andruav_servers::CAndruavParser::parseCommand(
     }
   } break;
 
-  case TYPE_AndruavMessage_Upload_DE_Mission: {
-    /**
-     * @brief This is an important function that handles DE Mission.
-     * TYPE_AndruavMessage_Upload_DE_Mission is handled by mavlink amd
-     * can be handled by any module that wants to execute missions.
-     *
-     */
-
-    de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();
-    de::ANDRUAV_UNIT_INFO &unit_info = andruavMe.getUnitInfo();
-
-    if (unit_info.is_gcs_blocked)
-      break;
-
-    const Json_de command = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
-
-    /*
-        a : std::string serialized mission file
-    */
-    if (!validateField(command, "j", Json_de::value_t::object)) {
-      andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
-          std::string(), 0, ERROR_3DR, NOTIFICATION_TYPE_ERROR,
-          "Bad input plan file");
-
-      break;
-    }
-
-    if (validateField(command, "e", Json_de::value_t::boolean)) {
-      // de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
-    }
-
-    const Json_de plan_object = command["j"];
-
-    if (de::mission::CMissionManagerBase::getInstance().extractPlanModule(
-        plan_object) == true)
-    {
-      // echo the applied plan_hash back to the GCS (TASK-16 consistency check)
-      std::string plan_hash;
-      int items_count = 0;
-      if (de::mission::CMissionManagerBase::getInstance().takePendingPlanReport(plan_hash, items_count) == true)
-      {
-        andruav_servers::CAndruavFacade::getInstance().API_sendPlanApplied(
-            std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS), plan_hash, items_count);
-      }
-    }
-
-#ifdef DDEBUG
-    std::cout << _INFO_CONSOLE_BOLD_TEXT
-              << "DroneEngage Mission-Upload: " << plan_object.dump()
-              << std::endl;
-#endif
-  } break;
-
   case TYPE_AndruavMessage_DE_Package_Upload: {
     /**
      * @brief de.package/2 upload (P2-03). CSupervisor validates hash,
@@ -606,14 +552,6 @@ void de::andruav_servers::CAndruavParser::parseRemoteExecuteCommand(
     // supervisor status so its panel populates while the engine is idle
     mission_supervisor::CSupervisor::getInstance().onGcsSeen();
   } break;
-
-  case RemoteCommand_CLEAR_WAY_POINTS:
-
-    if (unit_info.is_gcs_blocked)
-      break;
-
-    de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
-    break;
 
   case TYPE_AndruavMessage_CameraList: {
     de::andruav_servers::CAndruavFacade::getInstance().API_sendCameraList(

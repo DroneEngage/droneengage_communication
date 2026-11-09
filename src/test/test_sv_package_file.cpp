@@ -124,7 +124,7 @@ bool test_unload_during_pending_load ()
     g.setPath(g_path);
     g.begin(true);
     writeFile(NEW_PKG);
-    fs::remove(g_path);                  // deletePackageFile (clear / v1 upload)
+    fs::remove(g_path);                  // deletePackageFile (clear)
     g.forgetPrevious();
     ASSERT_FALSE(g.rollback());
     ASSERT_FALSE(fs::exists(g_path));

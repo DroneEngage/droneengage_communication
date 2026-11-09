@@ -105,7 +105,7 @@ namespace comm
 
             /// MODULE_STATE for a ns we own -> registry + supervisor
             std::function<void(const std::string& ns, const Json_de& s)> fn_publish_state;
-            /// Sync_EventFire equivalent -> acceptExternalEvent + supervisor
+            /// Sync_EventFire equivalent -> acceptEventDelivery + supervisor
             std::function<void(const std::string& d, const Json_de& payload)> fn_fire_event;
             /// merged 6545 state of ns "gimbal" (empty when none)
             std::function<Json_de()> fn_gimbal_state;

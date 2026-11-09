@@ -6,7 +6,7 @@
  * @brief keeps de_package_file consistent with the core across a package
  * load. The new package is persisted before the FC write; if that load
  * fails the core still holds the previous READY package, so the file must
- * go back to that package (not be deleted) or the vehicle comes up v1 after
+ * go back to that package (not be deleted) or the vehicle comes up with no package after
  * a reboot. Pure (std only) - tested in src/test/test_sv_package_file.cpp.
  */
 
@@ -45,7 +45,7 @@ class SvPackageFileGuard
         }
 
         /**
-         * @brief the core dropped its package (clear, v1 upload, FC mission
+         * @brief the core dropped its package (clear, FC mission
          * replaced) while a load may still be pending: nothing to restore
          * any more - a later rollback just deletes the file.
          */

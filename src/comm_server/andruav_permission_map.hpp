@@ -38,4 +38,15 @@ uint32_t fn_getRequiredPermission(int message_type);
  */
 bool fn_checkMessagePermission(const Json_de &jsonMessage, int command_type);
 
+/**
+ * Read the sender permission mask from the "p" field of an envelope.
+ *
+ * The comm server writes "p" as a JSON number, but the JSON type is not
+ * always "unsigned": a signed value (for example -1 for 0xffffffff), a float
+ * (4294967295.0) or a hex string ("0xffffffff") all come from account
+ * stores and server builds. Each form gives the same 32-bit mask.
+ * A missing or non-numeric "p" gives 0 (deny).
+ */
+uint32_t fn_getSenderPermission(const Json_de &jsonMessage);
+
 #endif // ANDRUAV_PERMISSION_MAP_H_

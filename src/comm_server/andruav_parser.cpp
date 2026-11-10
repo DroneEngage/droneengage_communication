@@ -35,12 +35,7 @@ void de::andruav_servers::CAndruavParser::parseCommand(
   // it is NOT treated as view-mode.
   if (command_type != TYPE_AndruavMessage_ID)
   {
-    uint32_t sender_perm = 0;
-    if (validateField(jsonMessage, ANDRUAV_PROTOCOL_MESSAGE_PERMISSION,
-                      Json_de::value_t::number_unsigned))
-    {
-      sender_perm = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION].get<int>();
-    }
+    const uint32_t sender_perm = fn_getSenderPermission(jsonMessage);
     if (((sender_perm & PERMISSION_ALLOW_VIEW_MODE) == PERMISSION_ALLOW_VIEW_MODE)
         && ((sender_perm & PERMISSION_CATEGORY_ACTION_MASK) == 0))
     {
@@ -561,12 +556,7 @@ void de::andruav_servers::CAndruavParser::parseRemoteExecuteCommand(
   // category bits set so it is NOT treated as view-mode.
   if (remote_execute_command != TYPE_AndruavMessage_ID)
   {
-    uint32_t sender_perm = 0;
-    if (validateField(jsonMessage, ANDRUAV_PROTOCOL_MESSAGE_PERMISSION,
-                      Json_de::value_t::number_unsigned))
-    {
-      sender_perm = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION].get<int>();
-    }
+    const uint32_t sender_perm = fn_getSenderPermission(jsonMessage);
     if (((sender_perm & PERMISSION_ALLOW_VIEW_MODE) == PERMISSION_ALLOW_VIEW_MODE)
         && ((sender_perm & PERMISSION_CATEGORY_ACTION_MASK) == 0))
     {

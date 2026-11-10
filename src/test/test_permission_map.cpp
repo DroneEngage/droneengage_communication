@@ -138,6 +138,34 @@ int main()
                                      TYPE_AndruavMessage_DE_EVENT),
           "view-mode account rejected on 1090");
 
+    // ── Sender mask "p" JSON type (DE-0136) ──────────────────────────
+    // The mask must give the same result for unsigned, signed, float and
+    // hex-string forms. Only the unsigned form worked before.
+    {
+        Json_de m;
+        m[ANDRUAV_PROTOCOL_SENDER] = GCS;
+        m[ANDRUAV_PROTOCOL_MESSAGE_CMD] = Json_de{{"C", RemoteCommand_STREAMVIDEO}};
+        const int REXEC = TYPE_AndruavMessage_RemoteExecute;
+
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = (uint32_t)0xffffffff;
+        check(fn_checkMessagePermission(m, REXEC), "p unsigned 0xffffffff allows STREAMVIDEO");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = (int64_t)-1;
+        check(fn_checkMessagePermission(m, REXEC), "p signed -1 allows STREAMVIDEO");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = 4294967295.0;
+        check(fn_checkMessagePermission(m, REXEC), "p float 4294967295.0 allows STREAMVIDEO");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = "0xffffffff";
+        check(fn_checkMessagePermission(m, REXEC), "p hex string allows STREAMVIDEO");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = (uint32_t)0x83ffffff;
+        check(fn_checkMessagePermission(m, REXEC), "p gcs 0x83ffffff allows STREAMVIDEO");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = (uint32_t)0xa0000000;
+        check(!fn_checkMessagePermission(m, REXEC), "p view 0xa0000000 still denied");
+        m[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION] = "junk";
+        check(!fn_checkMessagePermission(m, REXEC), "p junk string denied");
+        m.erase(ANDRUAV_PROTOCOL_MESSAGE_PERMISSION);
+        check(!fn_checkMessagePermission(m, REXEC), "p missing denied");
+        check(fn_getSenderPermission(Json_de{{"p", -2147483648LL}}) == 0x80000000u, "p signed min maps to bit 31");
+    }
+
     std::printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

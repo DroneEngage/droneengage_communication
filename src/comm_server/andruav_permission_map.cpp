@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "andruav_permission_map.hpp"
 #include "../de_common/de_databus/messages.hpp"
 #include "../de_common/helpers/helpers.hpp"
@@ -115,15 +116,44 @@ uint32_t fn_getRequiredPermission(int message_type)
     return 0; // no permission required (telemetry/status/view)
 }
 
+uint32_t fn_getSenderPermission(const Json_de &jsonMessage)
+{
+    if (!jsonMessage.is_object() || !jsonMessage.contains(ANDRUAV_PROTOCOL_MESSAGE_PERMISSION))
+    {
+        return 0;
+    }
+    const Json_de &p = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION];
+    if (p.is_number_unsigned())
+    {
+        return static_cast<uint32_t>(p.get<uint64_t>());
+    }
+    if (p.is_number_integer())
+    {
+        return static_cast<uint32_t>(p.get<int64_t>());
+    }
+    if (p.is_number_float())
+    {
+        const double d = p.get<double>();
+        if (d < 0.0 || d >= 18446744073709551616.0 || d != d) return 0;
+        return static_cast<uint32_t>(static_cast<uint64_t>(d));
+    }
+    if (p.is_string())
+    {
+        const std::string str = p.get<std::string>();
+        char *end = nullptr;
+        const unsigned long long v = std::strtoull(str.c_str(), &end, 0);
+        if (end != nullptr && end != str.c_str() && *end == '\0')
+        {
+            return static_cast<uint32_t>(v);
+        }
+    }
+    return 0;
+}
+
 bool fn_checkMessagePermission(const Json_de &jsonMessage, int command_type)
 {
     // Extract the sender's permission bitmask from the "p" field.
-    uint32_t permission = 0;
-    if (validateField(jsonMessage, ANDRUAV_PROTOCOL_MESSAGE_PERMISSION,
-                      Json_de::value_t::number_unsigned))
-    {
-        permission = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION].get<int>();
-    }
+    const uint32_t permission = fn_getSenderPermission(jsonMessage);
 
     // Comm-server-originated messages always bypass permission checks.
     if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER,

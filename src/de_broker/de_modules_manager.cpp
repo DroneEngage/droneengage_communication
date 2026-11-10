@@ -41,6 +41,7 @@
 #include "andruav_message.hpp"
 #include "de_capability_registry.hpp"
 #include "de_static_location_policy.hpp"
+#include "../comm_server/andruav_permission_map.hpp"
 
 
 
@@ -2204,12 +2205,7 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (const std::s
         try
         {
             Json_de jMsg = Json_de::parse(message);
-            uint32_t sender_perm = 0;
-            if (validateField(jMsg, ANDRUAV_PROTOCOL_MESSAGE_PERMISSION,
-                              Json_de::value_t::number_unsigned))
-            {
-                sender_perm = jMsg[ANDRUAV_PROTOCOL_MESSAGE_PERMISSION].get<int>();
-            }
+            const uint32_t sender_perm = fn_getSenderPermission(jMsg);
             if (((sender_perm & PERMISSION_ALLOW_VIEW_MODE) == PERMISSION_ALLOW_VIEW_MODE)
                 && ((sender_perm & PERMISSION_CATEGORY_ACTION_MASK) == 0))
             {

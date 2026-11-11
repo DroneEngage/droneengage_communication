@@ -436,12 +436,11 @@ void CAndruavFacade::sendLocationInfo (const std::string& target_party_id) const
     ANDRUAV_UNIT_LOCATION& location_info = andruavMe.getUnitLocationInfo();
     ANDRUAV_UNIT_INFO& unit_info = andruavMe.getUnitInfo();
     
-    // Only send location if this is a control unit and location is valid.
-    // is_static: de_comm is itself the source (TASK-SU-03) — a unit with no
-    // module reporting a position still reports its configured static
-    // "location" even when it is not a control unit.
-    if ((unit_info.vehicle_type != de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT)
-            && (!location_info.is_static)) return ;
+    // DE-0145: the caller (main.cpp 1 Hz scheduler) decides with
+    // svDeCommSendsUnitGps - control unit, configured static position, or
+    // no FC telemetry linked (then no other module reports the unit GPS).
+    // Only the validity check stays here.
+    (void) unit_info;
     if (!location_info.is_valid) return ;
 
     Json_de message=

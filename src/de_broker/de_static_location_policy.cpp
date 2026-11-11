@@ -100,3 +100,19 @@ std::string de::comm::svStaticClass (const int vehicle_type, const bool declared
 
     return vt_class;
 }
+
+
+bool de::comm::svDeCommSendsUnitGps (const int vehicle_type, const bool location_valid,
+                                     const bool location_static, const bool fcb_module_alive,
+                                     const int telemetry_protocol)
+{
+    if (!location_valid) return false;
+    if (location_static) return true;
+    if (vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) return true;
+
+    // an FC with a heartbeat: de_mavlink owns the 1002 stream - do not
+    // send a second, competing one
+    const bool fc_reports_gps = fcb_module_alive
+            && (telemetry_protocol != TelemetryProtocol_No_Telemetry);
+    return !fc_reports_gps;
+}

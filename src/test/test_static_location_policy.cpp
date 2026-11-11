@@ -9,6 +9,7 @@
  */
 #include <iostream>
 #include "../de_broker/de_static_location_policy.hpp"
+#include "../comm_server/andruav_unit.hpp"   // ANDRUAV_UNIT_TYPE, TelemetryProtocol_*
 
 using namespace de::comm;
 
@@ -201,6 +202,33 @@ static bool test_declared_static_unchanged ()
     return true;
 }
 
+// DE-0145: who sends the unit GPS (1002) to the GCS
+static bool test_unit_gps_send_decision ()
+{
+    const int CU   = de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT;
+    const int UNK  = de::ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN;
+    const int QUAD = 2;   // any flyable FC type
+    const int NO_TP = TelemetryProtocol_No_Telemetry;
+    const int FC_TP = TelemetryProtocol_DroneKit_Telemetry;
+
+    // no valid location -> never
+    ASSERT_FALSE(svDeCommSendsUnitGps(CU, false, false, false, NO_TP));
+    // control unit (de_comm config default) -> yes
+    ASSERT_TRUE (svDeCommSendsUnitGps(CU, true, false, false, NO_TP));
+    // configured static position -> yes, even with an FC type
+    ASSERT_TRUE (svDeCommSendsUnitGps(QUAD, true, true, true, FC_TP));
+    // de_mavlink up, no FC ever (ID VT=0, TP=none) -> yes (was the bug)
+    ASSERT_TRUE (svDeCommSendsUnitGps(UNK, true, false, true, NO_TP));
+    // FC linked then lost (VT stays the FC type, TP=none) -> yes (was the bug)
+    ASSERT_TRUE (svDeCommSendsUnitGps(QUAD, true, false, true, NO_TP));
+    // de_mavlink dead, last TP still says FC -> yes
+    ASSERT_TRUE (svDeCommSendsUnitGps(QUAD, true, false, false, FC_TP));
+    // live FC with heartbeat -> no: de_mavlink owns the 1002 stream
+    ASSERT_FALSE(svDeCommSendsUnitGps(QUAD, true, false, true, FC_TP));
+    ASSERT_FALSE(svDeCommSendsUnitGps(UNK,  true, false, true, FC_TP));
+    return true;
+}
+
 int main ()
 {
     int failed = 0;
@@ -216,6 +244,7 @@ int main ()
     failed += test_projector_needs_declaration()         ? 0 : 1;
     failed += test_class_never_flips_after_fcb_seen()    ? 0 : 1;
     failed += test_declared_static_unchanged()           ? 0 : 1;
+    failed += test_unit_gps_send_decision()              ? 0 : 1;
 
     if (failed == 0)
     {

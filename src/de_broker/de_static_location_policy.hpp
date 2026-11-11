@@ -100,6 +100,28 @@ std::string svStaticClass (const int vehicle_type, const bool declared_static,
                            const bool fcb_ever_seen, const bool fcb_alive,
                            const std::string& vt_class);
 
+/**
+ * @brief DE-0145: must de_comm itself send the unit GPS message (1002)
+ * to the GCS from its location_info this tick?
+ *
+ * de_mavlink sends its own 1002 while an FC with a heartbeat is linked
+ * (its ID carries TP != No_Telemetry). In every other case nobody else
+ * reports the unit position to the GCS, so de_comm must - whatever
+ * vehicle type de_mavlink's ID put into unit_info (VT=0 with no FC, or
+ * the FC type after an FC was lost). The old gate (vehicle_type ==
+ * CONTROL_UNIT) stopped the phone position for good once de_mavlink
+ * sent its first ID.
+ *
+ * @param vehicle_type        unit_info.vehicle_type
+ * @param location_valid      location_info.is_valid
+ * @param location_static     location_info.is_static (configured static position)
+ * @param fcb_module_alive    an fcb-class module is alive on the bus
+ * @param telemetry_protocol  unit_info.telemetry_protocol (from the fcb ID "TP")
+ */
+bool svDeCommSendsUnitGps (const int vehicle_type, const bool location_valid,
+                           const bool location_static, const bool fcb_module_alive,
+                           const int telemetry_protocol);
+
 }
 }
 

@@ -210,7 +210,13 @@ void scheduler ()
             de::ANDRUAV_UNIT_INFO& unit_info = andruavMe.getUnitInfo();
             de::ANDRUAV_UNIT_LOCATION& location_info = andruavMe.getUnitLocationInfo();
 
-            if (unit_info.vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT && location_info.is_valid)
+            // DE-0145: also when no FC telemetry is linked - de_mavlink's ID
+            // overwrites vehicle_type (VT=0 with no FC), and the old
+            // CONTROL_UNIT-only gate then hid a phone-reported position.
+            if (de::comm::svDeCommSendsUnitGps(unit_info.vehicle_type,
+                    location_info.is_valid, location_info.is_static,
+                    cUavosModulesManager.hasAliveModuleOfClass(MODULE_CLASS_FCB),
+                    unit_info.telemetry_protocol))
             {
                 andruav_facade.sendLocationInfo("");
             }

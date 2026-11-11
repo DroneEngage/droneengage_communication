@@ -1051,9 +1051,20 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     // z:false; without our ID it never re-learns the party record and
     // never re-sends its nav-adapter hello)
     const bool module_is_new = (module_entry == m_modules_list.end());
-    if (module_is_new ||
+    const bool module_asks_resend =
         (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean) &&
-         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true))
+         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true);
+
+    // DE-0145: a fresh fcb module process (resend=true until our first
+    // reply) has no FC link yet - drop the last process's "FC telemetry"
+    // so svDeCommSendsUnitGps lets a module-reported position (phone)
+    // reach the GCS now, not ~10 s later at de_mavlink's first ID.
+    if (module_asks_resend && (module_item->module_class.find(MODULE_CLASS_FCB)==0))
+    {
+        CAndruavUnitMe::getInstance().getUnitInfo().telemetry_protocol = TelemetryProtocol_No_Telemetry;
+    }
+
+    if (module_is_new || module_asks_resend)
     {
         const Json &msg = createJSONID(false);
         std::string msg_dump = msg.dump();
@@ -1280,9 +1291,20 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     // z:false; without our ID it never re-learns the party record and
     // never re-sends its nav-adapter hello)
     const bool module_is_new = (module_entry == m_modules_list.end());
-    if (module_is_new ||
+    const bool module_asks_resend =
         (validateField(msg_cmd, JSON_INTERMODULE_RESEND, Json::value_t::boolean) &&
-         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true))
+         msg_cmd[JSON_INTERMODULE_RESEND].get<bool>() == true);
+
+    // DE-0145: a fresh fcb module process (resend=true until our first
+    // reply) has no FC link yet - drop the last process's "FC telemetry"
+    // so svDeCommSendsUnitGps lets a module-reported position (phone)
+    // reach the GCS now, not ~10 s later at de_mavlink's first ID.
+    if (module_asks_resend && (module_item->module_class.find(MODULE_CLASS_FCB)==0))
+    {
+        CAndruavUnitMe::getInstance().getUnitInfo().telemetry_protocol = TelemetryProtocol_No_Telemetry;
+    }
+
+    if (module_is_new || module_asks_resend)
     {
         const Json &msg = createJSONID(false);
         std::string msg_dump = msg.dump();
@@ -2447,6 +2469,8 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
                         ANDRUAV_UNIT_INFO& andruav_unit_info = andruav_unit_me.getUnitInfo();
                         andruav_unit_info.use_fcb = false;
                         m_status.is_fcb_module_connected(false);
+                        // DE-0145: no fcb module -> no FC telemetry owns the GPS report
+                        andruav_unit_info.telemetry_protocol = TelemetryProtocol_No_Telemetry;
                     }
                 }
                 else if (module_item->module_class.find(MODULE_CLASS_VIDEO)==0)

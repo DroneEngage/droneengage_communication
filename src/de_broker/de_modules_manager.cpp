@@ -99,6 +99,16 @@ static bool shouldSendRestartAlert (const std::string& module_id, const uint64_t
 
 
 /**
+ * @brief DE-0016: wire/log name of a module bus transport - the value
+ * reported as "tb" in the module-info (m1) payload and in journal lines.
+ */
+static const char * transportName (const TRANSPORT_TYPE& transport)
+{
+    return (transport == TRANSPORT_TYPE::UNIX_DGRAM) ? "unix" : "udp";
+}
+
+
+/**
  * @brief the configured static unit position: the merged "location"
  * (legacy alias "baselocation") parsed by the pure
  * de_static_location_policy unit - see StaticLocationCfg there.
@@ -903,7 +913,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         // insert message callback ... Module cannot update messages ids during running.
         updated |= updateModuleSubscribedMessages(module_id, message_array);
 
-        PLOG(plog::info)<<"Module Adding: " << module_item->module_id ; 
+        PLOG(plog::info)<<"Module Adding: " << module_item->module_id << " bus=" << transportName(module_item->transport) ; 
         
     }
     else
@@ -911,6 +921,10 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         // Module exists - update transport and address (handles transport switching)
         module_item = module_entry->second.get();
         module_item->is_dead = false;
+        if (module_item->transport != transport)
+        {
+            PLOG(plog::info)<<"Module " << module_item->module_id << " bus: " << transportName(module_item->transport) << " -> " << transportName(transport) ;
+        }
         module_item->transport = transport;
 
         // Update UDP socket address
@@ -1136,7 +1150,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         
         updated |= updateModuleSubscribedMessages(module_id, message_array);
 
-        PLOG(plog::info)<<"Module Adding (Unix): " << module_item->module_id ; 
+        PLOG(plog::info)<<"Module Adding (Unix): " << module_item->module_id << " bus=" << transportName(module_item->transport) ; 
         
     }
     else
@@ -1144,6 +1158,10 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         // Module exists - update transport and address (handles transport switching)
         module_item = module_entry->second.get();
         module_item->is_dead = false;
+        if (module_item->transport != transport)
+        {
+            PLOG(plog::info)<<"Module " << module_item->module_id << " bus: " << transportName(module_item->transport) << " -> " << transportName(transport) ;
+        }
         module_item->transport = transport;
 
         // Update Unix socket address
@@ -2582,6 +2600,12 @@ Json de::comm::CUavosModulesManager::getModuleListAsJSON ()
             {"d", module_item->is_dead},
             {"k", module_item->module_key}
         };
+        // DE-0016: bus transport (udp|unix) for the module info card;
+        // live modules only - the field is cleared while a module is dead.
+        if (!module_item->is_dead)
+        {
+            json_module_entry["tb"] = transportName(module_item->transport);
+        }
         modules.push_back(json_module_entry);
     }
 

@@ -13,9 +13,11 @@
  *                                                     (handled by de_mavlink's UDP proxy)
  *  - comm.set       -> Communication_Line_Set (6509) js_commands_api API_SetCommunicationChannel
  *                                                     (handled by de_comm itself)
- *  - swarm.make     -> Make_Swarm (1056)             js_commands_api API_makeSwarm
- *  - swarm.follow   -> FollowHim_Request (1054)       js_commands_api API_requestFromDroneToFollowAnother
- *                                                     (both handled by de_mavlink's swarm manager)
+ *
+ * swarm.make / swarm.follow are NOT bridged since DE-0147: de_mavlink
+ * >=7.5.11 advertises the real de.cap/1 "swarm" namespace and the invokes
+ * reach CSwarmManager directly. A unit without the advert fails loudly
+ * (unsupported action) instead of silently bridging.
  *
  * Legacy aliases: pre-P1F files wrote the telemetry/swarm commands under a
  * "p2p.*" namespace even though no p2p module serves them - the p2p.* names
@@ -178,51 +180,6 @@ SvActionDispatch de::mission_supervisor::svBuildActionCommand (const SvRow& row)
             out.result = SvBridgeResult::BAD_ARGS;
             return out;
         }
-        out.result = SvBridgeResult::OK;
-        return out;
-    }
-
-    if (action == "swarm.make")
-    {
-        // API_makeSwarm layout {a: formation, b: leader party id, h, v}
-        if (!args.contains("a") || !args["a"].is_number())
-        {
-            out.note = "swarm.make needs numeric 'with.a' (formation)";
-            out.result = SvBridgeResult::BAD_ARGS;
-            return out;
-        }
-        out.msg_type = TYPE_AndruavMessage_Make_Swarm;
-        out.cmd = {{"a", args["a"].get<int>()}};
-        if (args.contains("b") && (args["b"].is_string() || args["b"].is_number()))
-            out.cmd["b"] = args["b"];
-        if (args.contains("h") && args["h"].is_number())
-            out.cmd["h"] = args["h"].get<int>();
-        if (args.contains("v") && args["v"].is_number())
-            out.cmd["v"] = args["v"].get<int>();
-        out.result = SvBridgeResult::OK;
-        return out;
-    }
-
-    if (action == "swarm.follow")
-    {
-        // API_requestFromDroneToFollowAnother layout
-        // {a: slot index, b: leader party id, c: slave party id, f: mode}
-        if (!args.contains("a") || !args["a"].is_number()
-            || !args.contains("f") || !args["f"].is_number())
-        {
-            out.note = "swarm.follow needs numeric 'with.a' and 'with.f'";
-            out.result = SvBridgeResult::BAD_ARGS;
-            return out;
-        }
-        out.msg_type = TYPE_AndruavMessage_FollowHim_Request;
-        out.cmd = {
-            {"a", args["a"].get<int>()},
-            {"f", args["f"].get<int>()}
-        };
-        if (args.contains("b") && (args["b"].is_string() || args["b"].is_number()))
-            out.cmd["b"] = args["b"];
-        if (args.contains("c") && (args["c"].is_string() || args["c"].is_number()))
-            out.cmd["c"] = args["c"];
         out.result = SvBridgeResult::OK;
         return out;
     }

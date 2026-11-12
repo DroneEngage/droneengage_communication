@@ -293,7 +293,8 @@ bool test_gcs_full_snapshot ()
     // bridge-only namespaces present with src:bridge and no advert
     ASSERT_TRUE(ms["caps"]["telemetry"]["src"] == "bridge");
     ASSERT_FALSE(ms["caps"]["telemetry"].contains("advert"));
-    ASSERT_TRUE(ms["caps"]["swarm"]["src"] == "bridge");
+    // swarm left the bridge stubs in DE-0147 - de_mavlink advertises it
+    ASSERT_FALSE(ms["caps"].contains("swarm"));
 
     std::cout << "passed" << std::endl;
     return true;

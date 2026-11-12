@@ -14,16 +14,17 @@ namespace
     constexpr uint64_t CAP_STATE_FLUSH_MS    = 500;
 
     /**
-     * @brief bridge-only namespaces (README: telemetry/comm/swarm/p2p) are
+     * @brief bridge-only namespaces (README: telemetry/comm/p2p) are
      * served by the Phase-2 legacy bridge and never carry an advert. They
      * are still reported so the GCS can offer/validate their actions.
+     * swarm left this list in DE-0147: de_mavlink >=7.5.11 advertises the
+     * real de.cap/1 "swarm" namespace and the fleet runs it.
      */
     Json_de bridgeStubEntries ()
     {
         return Json_de {
             {"telemetry", {{"src", "bridge"}, {"actions", {"pause", "resume"}}}},
             {"comm",      {{"src", "bridge"}, {"actions", {"set"}}}},
-            {"swarm",     {{"src", "bridge"}, {"actions", {"make", "follow"}}}},
             {"p2p",       {{"src", "bridge"},
                            {"actions", {"pause_telemetry", "resume_telemetry", "make_swarm"}}}},
         };

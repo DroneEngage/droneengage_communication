@@ -225,34 +225,16 @@ bool test_bridge_actions ()
     d = svBuildActionCommand(row);
     ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
 
-    // swarm.make -> Make_Swarm
+    // swarm.make / swarm.follow are NOT bridged since DE-0147 - de_mavlink
+    // >=7.5.11 advertises the real de.cap/1 "swarm" namespace, so the
+    // bridge falls through to unsupported
     row.extra = {{"do", "swarm.make"}, {"with", {{"a", 1}, {"b", "leader1"}, {"h", 10}, {"v", 5}}}};
     d = svBuildActionCommand(row);
-    ASSERT_TRUE(d.result == SvBridgeResult::OK);
-    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_Make_Swarm);
-    ASSERT_EQ(d.cmd["a"], 1);
-    ASSERT_EQ(d.cmd["b"], "leader1");
-    ASSERT_EQ(d.cmd["h"], 10);
-    ASSERT_EQ(d.cmd["v"], 5);
+    ASSERT_TRUE(d.result == SvBridgeResult::UNSUPPORTED);
 
-    // swarm.make without formation -> BAD_ARGS
-    row.extra = {{"do", "swarm.make"}};
-    d = svBuildActionCommand(row);
-    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
-
-    // swarm.follow -> FollowHim_Request
     row.extra = {{"do", "swarm.follow"}, {"with", {{"a", 0}, {"b", "leader1"}, {"c", "drone1"}, {"f", 1}}}};
     d = svBuildActionCommand(row);
-    ASSERT_TRUE(d.result == SvBridgeResult::OK);
-    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_FollowHim_Request);
-    ASSERT_EQ(d.cmd["a"], 0);
-    ASSERT_EQ(d.cmd["c"], "drone1");
-    ASSERT_EQ(d.cmd["f"], 1);
-
-    // swarm.follow without a/f -> BAD_ARGS
-    row.extra = {{"do", "swarm.follow"}, {"with", {{"a", 0}}}};
-    d = svBuildActionCommand(row);
-    ASSERT_TRUE(d.result == SvBridgeResult::BAD_ARGS);
+    ASSERT_TRUE(d.result == SvBridgeResult::UNSUPPORTED);
 
     // payload.release / sdr.scan / visual_tracker.* / unknown p2p.* -> unsupported Phase 3
     for (const char* act : {"payload.release", "sdr.scan", "visual_tracker.track", "p2p.connect"})

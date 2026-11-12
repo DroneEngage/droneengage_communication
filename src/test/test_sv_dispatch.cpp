@@ -168,7 +168,7 @@ static void test_bridge_fallback ()
 
 static void test_bridge_only_stub_namespaces ()
 {
-    // bridge-only namespaces (telemetry/comm/swarm/p2p) carry no real
+    // bridge-only namespaces (telemetry/comm/p2p) carry no real
     // advert - even if a module advertised the ns stub-style, an action
     // the advert does not list must fall back to the bridge
     FakeRegistry reg;

@@ -114,7 +114,7 @@ SvDispatchPlan de::mission_supervisor::svPlanActionDispatch (
         return plan;
     }
 
-    // 2. Phase-2 legacy bridge (telemetry/comm/swarm/p2p always land here)
+    // 2. Phase-2 legacy bridge (telemetry/comm/p2p always land here)
     plan.bridge = svBuildActionCommand(row);
     if (plan.bridge.result == SvBridgeResult::OK)
     {
@@ -164,7 +164,9 @@ bool de::mission_supervisor::svCapabilitySatisfied (
 
 bool de::mission_supervisor::svIsBridgeOnlyNamespace (const std::string& ns)
 {
-    return ns == "telemetry" || ns == "comm" || ns == "swarm" || ns == "p2p";
+    // swarm is not bridge-only since DE-0147: de_mavlink >=7.5.11
+    // advertises the real de.cap/1 "swarm" namespace
+    return ns == "telemetry" || ns == "comm" || ns == "p2p";
 }
 
 

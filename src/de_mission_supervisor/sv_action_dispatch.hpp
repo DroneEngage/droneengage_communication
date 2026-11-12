@@ -9,7 +9,7 @@
  *   1. the capability registry owns <ns>.<act>  -> CAPABILITY_INVOKE
  *      (6543) to the owning module, deadline = advert timeout_s or 10 s;
  *   2. the Phase-2 legacy bridge has a builder  -> the v1 module command
- *      (bridge-only namespaces telemetry/comm/swarm/p2p always land here -
+ *      (bridge-only namespaces telemetry/comm/p2p always land here -
  *      their registry stubs never own an action);
  *   3. otherwise                                -> UNAVAILABLE, the caller
  *      journals an error and the mission continues (README E3).
@@ -103,11 +103,12 @@ bool svCapabilitySatisfied (const std::string& ns,
         const std::function<bool(const std::string& cls)>& any_class_present = nullptr);
 
 /**
- * @brief bridge-only namespaces (README E9: telemetry, comm, swarm, p2p).
+ * @brief bridge-only namespaces (README E9: telemetry, comm, p2p).
  * They never get an advert - the Phase-2 bridge serves them - so their
  * requirement is met by ANY live module of a mapped class (any_class_present),
  * even one that advertises other namespaces: de_mavlink stays the telemetry
- * and swarm server after it starts advertising `payload` or `detect`.
+ * server after it starts advertising `payload` or `detect`. swarm left this
+ * list in DE-0147 - de_mavlink >=7.5.11 advertises the real namespace.
  */
 bool svIsBridgeOnlyNamespace (const std::string& ns);
 

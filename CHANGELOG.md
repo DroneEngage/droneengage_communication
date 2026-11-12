@@ -4,6 +4,7 @@ Major changes to the DroneEngage communication broker (`de_comm`), newest first.
 
 ## [Unreleased]
 
+- Removed the `swarm` bridge stub and the `swarm.make`/`swarm.follow` legacy bridge builders: de_mavlink >=7.5.11 advertises the real `de.cap/1` `swarm` namespace, so `swarm.*` actions now dispatch as capability invokes. A unit without the advert fails loudly with an unsupported-action error instead of silently bridging `Make_Swarm`/`FollowHim_Request`. (DE-0147)
 - Fixed the unit position staying at (0,0) on the GCS after an FCB disconnect: de_comm now sends the unit GPS (1002) whenever no live fcb module reports FC telemetry, not only for a `control_unit`. de_mavlink's ID (VT=0 with no FC) no longer hides a position that another module (andruav_phone) reports. A fresh or dead fcb module resets the FC telemetry state, so the phone position returns about 2 s after de_mavlink restarts. (DE-0145)
 - Fixed mission progress going blind after a mid-flight `de_mavlink` restart: the nav-adapter `hello` now carries `v2` (whether the module still owns the active package); on `v2:false` while a run is RUNNING/PAUSED the supervisor sends an FC mission `check` that re-arms the adapter's v2 reporting — the run completes instead of stalling. A check mismatch takes the standard "FC mission replaced" fault path. (MP-0212)
 - `de_common` is now vendored as a git submodule (de_databus layout).

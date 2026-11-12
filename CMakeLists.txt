@@ -23,7 +23,7 @@ endif()
 
 if ( ${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_BINARY_DIR} )
 message ("${Red} In-source builds not allowed! Create a build directory and run CMake from there.  ${ColourReset}")
-message( FATAL_ERROR “In-source builds not allowed! Create a build directory and run CMake from there. ” )
+message( FATAL_ERROR "${Red}In-source builds not allowed! Create a build directory and run CMake from there.${ColourReset}" )
 exit(1)
 endif()
 
@@ -33,7 +33,7 @@ set(VERSION_FILE "${CMAKE_SOURCE_DIR}/.version")
 # Manually set major, minor, and bugfix versions (you can change these)
 set(MAJOR_VERSION 4)
 set(MINOR_VERSION 6)
-set(BUGFIX_VERSION 11)
+set(BUGFIX_VERSION 12)
 
 
 # de_common sync check: the vendored submodule must contain the commit
@@ -64,7 +64,7 @@ if (NOT SKIP_DE_COMMON_CHECK)
             endif()
         endif()
     else()
-        message(STATUS "de_common sync check skipped (no git metadata)")
+        message(STATUS "${Yellow}de_common sync check skipped (no git metadata)${ColourReset}")
     endif()
 endif()
 
@@ -84,7 +84,7 @@ if(EXISTS ${VERSION_FILE})
         # Check if major, minor, or bugfix version changed
         if(NOT (${STORED_MAJOR} EQUAL ${MAJOR_VERSION} AND ${STORED_MINOR} EQUAL ${MINOR_VERSION} AND ${STORED_BUGFIX} EQUAL ${BUGFIX_VERSION}))
             set(BUILD_VERSION 0)  # Reset build when major/minor/bugfix changes
-            message(STATUS "Version changed from ${STORED_MAJOR}.${STORED_MINOR}.${STORED_BUGFIX}.${STORED_BUILD} to ${MAJOR_VERSION}.${MINOR_VERSION}.${BUGFIX_VERSION}, resetting build to 0")
+            message(STATUS "${Yellow}Version changed from ${Green}${STORED_MAJOR}.${STORED_MINOR}.${STORED_BUGFIX}.${STORED_BUILD} ${Yellow}to ${Green}${MAJOR_VERSION}.${MINOR_VERSION}.${BUGFIX_VERSION}${Yellow}, resetting build to 0${ColourReset}")
         else()
             set(BUILD_VERSION ${STORED_BUILD})  # Continue with existing build
         endif()
@@ -98,16 +98,16 @@ endif()
 # Increment build version only for RELEASE builds
 IF(CMAKE_BUILD_TYPE MATCHES RELEASE)
     math(EXPR BUILD_VERSION "${BUILD_VERSION} + 1")
-    message(STATUS "Incrementing build version for RELEASE build")
+    message(STATUS "${Yellow}Incrementing build version for RELEASE build${ColourReset}")
 ELSE()
-    message(STATUS "Non-release build - keeping current build version")
+    message(STATUS "${Green}Non-release build - keeping current build version${ColourReset}")
 ENDIF()
 
 # Create new version string
 set(__APP__VERSION__ "${MAJOR_VERSION}.${MINOR_VERSION}.${BUGFIX_VERSION}.${BUILD_VERSION}")
 
-message(STATUS "Building version: ${__APP__VERSION__}")
-message(STATUS "To change major/minor/bugfix versions, edit MAJOR_VERSION, MINOR_VERSION, and BUGFIX_VERSION above")
+message(STATUS "${Yellow}Building version: ${Green}${__APP__VERSION__}${ColourReset}")
+message(STATUS "${Yellow}To change major/minor/bugfix versions, edit MAJOR_VERSION, MINOR_VERSION, and BUGFIX_VERSION above${ColourReset}")
 
 SET (__APP__VERSION__ "${__APP__VERSION__}")
 add_definitions( -D__APP__VERSION__="${__APP__VERSION__}")
@@ -126,7 +126,7 @@ if(DE_ANDROID)
 # Third-party deps produced by deNative/third_party (see deNative build_deps.sh).
 set(DE_THIRDPARTY_DIR "" CACHE PATH "deNative/third_party/out/<abi> output directory")
 if(NOT DE_THIRDPARTY_DIR)
-    message(FATAL_ERROR "DE_ANDROID requires -DDE_THIRDPARTY_DIR=<deNative third_party out>/<abi>")
+    message(FATAL_ERROR "${Red}DE_ANDROID requires -DDE_THIRDPARTY_DIR=<deNative third_party out>/<abi>${ColourReset}")
 endif()
 set(OPENSSL_ROOT_DIR ${DE_THIRDPARTY_DIR})
 set(OPENSSL_INCLUDE_DIR ${DE_THIRDPARTY_DIR}/include)
@@ -162,7 +162,7 @@ SET (BOOST_MIN_VERSION "1.74.0")
 # Check if we're in a conda/anaconda environment and prefer system libraries
 # This fixes static initialization issues caused by mixing conda and system libraries
 if(DEFINED ENV{CONDA_PREFIX} OR DEFINED ENV{ANACONDA_PREFIX})
-    message(STATUS "Detected conda/anaconda environment, preferring system Boost libraries")
+    message(STATUS "${Yellow}Detected conda/anaconda environment, preferring system Boost libraries${ColourReset}")
     
     # Temporarily modify search paths to prefer system directories
     set(ORIGINAL_CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH})
@@ -204,7 +204,7 @@ if(Boost_USE_STATIC_LIBS)
 else()
    message(STATUS "Linking against ${Yellow}boost dynamic libraries${ColourReset}")
 endif()
-message(STATUS "Setting up BOOST")
+message(STATUS "${Yellow}Setting up BOOST${ColourReset}")
 message(STATUS "Includes - ${Yellow}${Boost_INCLUDE_DIRS}${ColourReset}")
 message(STATUS "Library  - ${Yellow}${Boost_LIBRARY_DIRS}${ColourReset}")
 include_directories(${Boost_INCLUDE_DIRS})
@@ -220,8 +220,8 @@ ENDIF()
 
 
 message ("${Yellow}=========================================================================${ColourReset}")
-message ("CMAKE_C_COMPILER: "  ${CMAKE_C_COMPILER})
-message ("CMAKE_CXX_COMPILER: " ${CMAKE_CXX_COMPILER})
+message ("${Yellow}CMAKE_C_COMPILER: ${Green}"  ${CMAKE_C_COMPILER} "${ColourReset}")
+message ("${Yellow}CMAKE_CXX_COMPILER: ${Green}" ${CMAKE_CXX_COMPILER} "${ColourReset}")
 
 #deceide debug or release
 IF(CMAKE_BUILD_TYPE MATCHES DEBUG)
@@ -333,7 +333,7 @@ set(CPACK_INSTALL_PREFIX "\${HOME}")
 # Write version file after successful RELEASE build
 IF(CMAKE_BUILD_TYPE MATCHES RELEASE)
     file(WRITE "${VERSION_FILE}" "${__APP__VERSION__}")
-    message(STATUS "Version file updated: ${VERSION_FILE} = ${__APP__VERSION__}")
+    message(STATUS "${Yellow}Version file updated: ${Green}${VERSION_FILE} ${Yellow}= ${Green}${__APP__VERSION__}${ColourReset}")
 ENDIF()
 
 # Generate build success script for dependency report

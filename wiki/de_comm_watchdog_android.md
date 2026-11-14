@@ -59,8 +59,30 @@ unregistered link, then SIGABRT.
 - Observed deaths at ~66 s cadence while the unit sat idle:
   20:09:33, 20:10:39, 20:11:45, 20:12:51, 20:13:57, 20:15:18, 20:30:05.
 - ActivityManager shows `de_comm` dying first (`fromBinderDied`), then
-  `de_mavlink` ~1 s later — the supervisor tears the stack down, it is
-  not `de_mavlink` crashing by itself.
+  `de_mavlink` ~1 s later.
+
+## What stops :de_mavlink (AN-0179, 2026-11-15)
+
+The supervisor is NOT the killer. `DeUnitSupervisor.onModuleGone()`
+restarts only the module whose binding died — it has no stack-teardown
+path, and the code is unchanged since before the Nov-14 evidence.
+
+Controlled test on the same phone: `adb shell am crash
+ardupilot.andruav` landed on `:de_mavlink` (pid 3938). Logcat shows
+`appDiedLocked ... :de_mavlink fromBinderDied`, then
+`DeUnitSupervisor: de_mavlink died; restart 1 in 1000 ms`, and Android
+respawned it as pid 9640. `:de_comm` (pid 3930) never stopped — a
+per-module death triggers only a per-module restart.
+
+So the Nov-14 `de_mavlink` death ~1 s after `de_comm`'s SIGABRT came
+from Android itself: a native crash in a foreground app's process
+makes ActivityManager treat the app as crashed and kill the whole
+package — every sibling process dies with it. A clean per-process
+death (supervisor stop, shell-induced Java crash) does not do that.
+DE-0165 removes the trigger: `de_comm` no longer crashes at all, so the
+package-kill path cannot fire. Post-fix proof: the 2026-11-15 link-cut
+soak ran 7 watchdog resets with `:de_mavlink` pid 3938 untouched and FC
+status text streaming throughout.
 - Before each crash the log shows the register/drop churn:
   OFFLINE -> "Auth Server connection established" -> "OK:connected" ->
   drop -> OFFLINE again.

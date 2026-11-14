@@ -96,6 +96,83 @@ late instead of every 5 s, delaying the runtime-apply path.
    (e.g. 5 -> 20) so the fuse is ~2 min instead of ~30 s.
 2. Better: on Android builds do not `abort()` — keep retrying, or exit
    with a distinct code the app maps to "restart de_comm only" so
-   `de_mavlink` and the FC link survive.
+   `de_mavlink` and the FC link survive. (Done: DE-0165 in-process
+   reset, option 2 without the exit.)
 3. Also worth checking why registration drops on this phone's link —
    the abort treats the symptom.
+
+---
+
+## Root cause (AN-0178, 2026-11-15)
+
+What loses registration: the phone's cloud TCP socket goes silent while
+the `:de_comm` process is healthy. The unit pings the server every 1.5 s
+(`ping_server_rate_in_ms`) and the comm server answers every ping with
+`OK:pong`, so a live socket never stays quiet — more than ~10 s without
+inbound frames means the transport failed. The watchdog then shuts the
+socket down and reconnects; that is the OFFLINE -> auth -> OK:connected
+-> drop churn in the phone log.
+
+### Server side (andruav.com:9965, `shadow_droneengage_server`, pm2 log
+`shadow-droneengage-server-out.log`)
+
+- The server never drops an idle-but-alive session: the Rust comm server
+  has no client-facing idle or keepalive timeout. Sessions end only on a
+  client close (`deleteMemberByName: deleteMember <unit>`) or on a
+  duplicate-name kick when a new socket registers the same unit
+  (`deleteMember` + `terminateSocket` at `New Party`).
+- Unit `10252198` (the phone) shows repeated `deleteMember` ->
+  `New Party` -> `addMember` cycles: sessions of ~7-15 min while the
+  link was marginal, then the fast loop while the link was down.
+- Matching timestamps (phone +0300 -> UTC): phone death 20:13:57 ->
+  server `New Party` + `deleteMember`/`terminateSocket` ~17:14 UTC;
+  phone death 20:15:18 -> the same pair ~17:15 UTC. Each server-side
+  removal maps to a phone-side death and re-register, not to a server
+  kick.
+- Comparison unit `1958129` (account `3486xx`, different client flags
+  `prm: 4294967295` vs the phone's `1610612735`) held one session from
+  16:14 UTC through 17:1x UTC with zero drops — same server, same time
+  window. A non-phone client on the same server does not drop.
+
+### Phone side
+
+- Confirmed by the operator: during the Nov-14 events the phone had no
+  Wi-Fi — it was disconnected. The socket rode STC mobile data.
+- The phone's public source IP changes between sessions on the STC
+  mobile network: 66.118.147.52 (14:00 UTC), 66.118.137.123 (14:30),
+  66.118.141.224, 66.118.153.111 (17:13), 66.118.172.180 — a carrier
+  NAT pool that rebinds addresses. A mid-session rebind kills the
+  socket silently: no FIN, no server-side error, pongs just stop.
+- Mobile-data radios also power-manage: the modem can stall the socket
+  for seconds at a time, which starves the 1.5 s pong stream the same
+  way.
+- Post-DE-0165 verification on the same phone: with the link cut, the
+  watchdog fires `watchdog reset (off_count=6)` every ~64 s — the same
+  cadence as the old abort loop — but the process survives and
+  `:de_mavlink` keeps running.
+
+### Conclusion
+
+The server does not cause the registration loss: no idle timeout exists
+and the only removals logged are client closes and stale-name kicks at
+re-register. The drop is phone-side: the mobile-data transport stalls
+silently (STC carrier-NAT rebinding and/or modem power management), the
+pong stream
+stops, and the watchdog fuse is what converts that into the churn.
+Pre-fix, `abort()` converted the churn into the crash loop.
+
+Does a Linux unit show the same drop? The concurrent comparison session
+(`1958129`, ~1 h clean) says the same server and time window does not
+drop idle sessions — the mechanism is specific to the phone's network
+path, not to de_comm or the server. A Linux unit on a stable link does
+not drop.
+
+### Fix recommendation
+
+- DE-0165 (in-process reset) is the primary fix and is verified: the
+  phone now heals each silent period without losing `:de_comm`,
+  `:de_mavlink`, the FC link or NTRIP.
+- Follow-up worth proposing: detect the dead socket faster on Android —
+  an `ConnectivityManager.NetworkCallback` `onLost`/`onCapabilitiesChanged`
+  signal into the native layer, or TCP keepalive on the session socket,
+  would cut the ~10 s pong-silence detection window.

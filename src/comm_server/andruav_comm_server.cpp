@@ -87,7 +87,37 @@ void CAndruavCommServer::startWatchDogThread()
             std::cout  << _LOG_CONSOLE_BOLD_TEXT <<  "you are " << _ERROR_CONSOLE_BOLD_TEXT_  " OFFLINE " << _INFO_CONSOLE_TEXT << diff << _LOG_CONSOLE_BOLD_TEXT << " us" << _NORMAL_CONSOLE_TEXT_  << std::endl;
         }
         
-        if (off_count > max_offline_count) abort();
+        if (off_count > max_offline_count)
+        {
+#if defined(DE_ANDROID) || defined(DE_WATCHDOG_RESET_TEST)
+            // Android has no systemd to restart de_comm, and an abort()
+            // tombstone there takes the whole module stack down with it.
+            // Heal in process instead: drop the live session (its shutdown()
+            // also unwinds a connect attempt parked in waitForAuthAck,
+            // DE-0106), then force the next connect() past its guards so
+            // the main connect loop runs a full new attempt - fresh auth
+            // and a new socket. connect() is not called from this thread:
+            // it blocks inside run()/waitForAuthAck and would park the
+            // watchdog. off_count resets, so the fuse fires at most one
+            // reset per max_offline_count windows.
+            PLOG(plog::warning) << "watchdog reset (off_count=" << off_count << ")";
+            std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "watchdog reset (off_count=" << off_count << ")" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+            {
+                const auto cwsa = std::atomic_load(&_cwsa_session);
+                if (cwsa)
+                {
+                    cwsa->shutdown();
+                }
+            }
+            m_status = SOCKET_STATUS_ERROR;
+            m_next_connect_time = 0;
+            m_lasttime_access = get_time_usec_monotonic();
+            off_count = 0;
+#else
+            // Linux: abort so systemd restarts de_comm.
+            abort();
+#endif
+        }
         if (diff > reconnect_rate)
         {          
             off_count++;

@@ -677,7 +677,10 @@ class CSupervisorCore
         /// P2-07: resolve and apply a trigger event (activate / preempt /
         /// suppress / pend while ACTIVATING). P4B-04: candidates include
         /// templates and pass through the when/once_per gate first.
-        void evaluateTriggers (const std::string& event, const int64_t now_ms,
+        /// `seen` pins the detection to evaluate (the paused-queue replay
+        /// path, D11a); nullptr resolves the newest seen event by name.
+        void evaluateTriggers (const std::string& event,
+                               const SvEventSeen* seen, const int64_t now_ms,
                                std::vector<SvCommand>& cmds);
         /// any mission or template whose trigger event is `name` (the
         /// paused-queue check; gates are evaluated at replay time)
@@ -965,8 +968,10 @@ class CSupervisorCore
         int             m_pending_seg_start = 0;
 
         // P2-07: trigger events latched while PAUSED are replayed FIFO on
-        // resume (max SV_PAUSED_QUEUE_MAX)
-        std::deque<std::string> m_paused_events;
+        // resume (max SV_PAUSED_QUEUE_MAX). Each entry keeps the whole
+        // detection (D11a): a name-only queue would replay the newest
+        // seen row for every queued event
+        std::deque<SvEventSeen> m_paused_events;
 
         // P2-09: a guided behaviour pushed the active mission on the
         // stack and is flying in GUIDED under a lease. The 10 Hz tick

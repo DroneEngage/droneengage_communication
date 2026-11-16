@@ -2043,6 +2043,51 @@ bool test_p207_paused_queue ()
 }
 
 
+// D11a: the paused queue keeps its fixed bound - the 17th+ matching
+// event is not queued, and the drain replays exactly the kept rows.
+bool test_d11a_paused_queue_overflow ()
+{
+    std::cout << "Testing: D11a paused queue keeps its bound..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+
+    sv.onPause();
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    int queued = 0;
+    for (int i = 0; i < 20; ++i)
+    {
+        SvEventMeta meta;
+        meta.id = "e-q" + std::to_string(i);
+        std::vector<SvCommand> c =
+            sv.onEvent("ev.lo", Json::object(), "", 300 + i, meta);
+        for (const SvCommand& j : c)
+            if (j.kind == SvCmdKind::JOURNAL &&
+                j.text.find("queued while paused") != std::string::npos)
+                ++queued;
+    }
+    ASSERT_EQ(queued, 16);                     // SV_PAUSED_QUEUE_MAX
+
+    sv.onFcMode("auto", true, true, 2390);
+    const std::vector<SvCommand> cmds = sv.onResume(2400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    int replays = 0;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::JOURNAL &&
+            c.text.find("trigger ev.lo") != std::string::npos)
+            ++replays;
+    ASSERT_EQ(replays, 16);                    // every kept row replays
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p207_manual_activate ()
 {
     std::cout << "Testing: manual activation follows the priority rules..." << std::endl;
@@ -5144,6 +5189,65 @@ bool test_d8_alloc_aid_run_scoped ()
 }
 
 
+// D11a: two detections of the same event while PAUSED must replay their
+// own envelopes on resume. Before the fix the queue kept names only, so
+// each replay resolved newestEventSeen(name) - both detections played
+// back the newest target and the first detection was lost.
+bool test_d11a_paused_queue_envelopes ()
+{
+    std::cout << "Testing: D11a paused queue replays each envelope..."
+              << std::endl;
+
+    FakeInstCtx ictx;
+    ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+    // both detections pass the template's person gate
+    ictx.targets["d1"] = Json::parse(
+        R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"unc_m":2.0,"conf":0.9,"st":"confirmed","members":["x"],"srcs":["u2"]})");
+    ictx.targets["d2"] = Json::parse(
+        R"({"tid":"d2","cls":"person","pos":[30.002,31.002],"unc_m":2.0,"conf":0.9,"st":"confirmed","members":["x"],"srcs":["u2"]})");
+
+    CSupervisorCore sv;
+    sv.setInstCtx(&ictx);
+    sv.onPackageLoaded(loadP4b04Package());
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+    sv.onFcCurrent(1, 1200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    sv.onPause();
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    {
+        SvEventMeta meta; meta.id = "e-p1"; meta.fleet_time_ms = 5000;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+    }
+    {
+        SvEventMeta meta; meta.id = "e-p2"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d2"}}),
+                          "u2", 2100, meta);
+        ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+    }
+
+    sv.onFcMode("auto", true, true, 2900);
+    cmds = sv.onResume(3000);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    // the first-queued detection owns the lane: orbit_track instantiates
+    // on envelope e-p1 / target d1, not on the newest detection d2
+    ASSERT_TRUE(hasJournalContaining(cmds, "GEN orbit_track"));
+    ASSERT_EQ(sv.activeMissionId(), "orbit_track|e-p1");
+    ASSERT_TRUE(sv.onceKeys().count("orbit_track|target|d1") == 1);
+    // the second replay resolves d2 but loses on equal priority - its
+    // once key stays free
+    ASSERT_TRUE(sv.onceKeys().count("orbit_track|target|d2") == 0);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p4b04_template_lifecycle ()
 {
     std::cout << "Testing: P4B-04 template gate -> instantiate -> preempt "
@@ -6458,6 +6562,8 @@ int main ()
     if (!test_p207_contingency_clears_stack())   return 1;
     if (!test_p207_stack_overflow())             return 1;
     if (!test_p207_paused_queue())               return 1;
+    if (!test_d11a_paused_queue_envelopes())     return 1;
+    if (!test_d11a_paused_queue_overflow())      return 1;
     if (!test_p207_manual_activate())            return 1;
     if (!test_p208_paging_helpers())             return 1;
     if (!test_p208_paged_activation_budget())    return 1;

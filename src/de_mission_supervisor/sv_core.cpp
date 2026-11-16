@@ -404,7 +404,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
         maybeActivate({first, nullptr, first->priority, first->seg_start},
                       first->id, true, instCtx(nullptr), now_ms, cmds);
     else
-        evaluateTriggers("op.start", now_ms, cmds);
+        evaluateTriggers("op.start", nullptr, now_ms, cmds);
     return finish(std::move(cmds));
 }
 
@@ -614,9 +614,9 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
     // resume goto below
     while (!m_paused_events.empty())
     {
-        const std::string ev = m_paused_events.front();
+        const SvEventSeen ev = m_paused_events.front();
         m_paused_events.pop_front();
-        evaluateTriggers(ev, now_ms, cmds);
+        evaluateTriggers(ev.name, &ev, now_ms, cmds);
     }
     // an event latched while PAUSED releases a hold as soon as we resume -
     // the release goto IS the re-navigation, so no resume goto follows
@@ -793,7 +793,11 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         {
             if (m_paused_events.size() < SV_PAUSED_QUEUE_MAX)
             {
-                m_paused_events.push_back(name);
+                // D11a: queue the detection, not just its name - the seen
+                // log can age the row out before resume, and a name-only
+                // replay would resolve every queued event to the newest
+                // detection
+                m_paused_events.push_back(m_seen_events.back());
                 cmds.push_back(SvCommand::journal("trigger " + name +
                     (m_guided_active ? " queued while guided"
                                      : " queued while paused")));
@@ -807,7 +811,7 @@ std::vector<SvCommand> CSupervisorCore::onEvent (const std::string& name, const 
         return finish(std::move(cmds));
     }
 
-    evaluateTriggers(name, now_ms, cmds);
+    evaluateTriggers(name, &m_seen_events.back(), now_ms, cmds);
     evaluateHolds(now_ms, cmds);
     return finish(std::move(cmds));
 }
@@ -1868,9 +1872,9 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
         // evaluated now (same FIFO as the PAUSED queue)
         while (!m_paused_events.empty())
         {
-            const std::string ev = m_paused_events.front();
+            const SvEventSeen ev = m_paused_events.front();
             m_paused_events.pop_front();
-            evaluateTriggers(ev, now_ms, cmds);
+            evaluateTriggers(ev.name, &ev, now_ms, cmds);
         }
         evaluateHolds(now_ms, cmds);
     }
@@ -2612,7 +2616,8 @@ SvTrigCandidate CSupervisorCore::bestTriggerCandidate (const std::string& event,
 }
 
 
-void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t now_ms,
+void CSupervisorCore::evaluateTriggers (const std::string& event,
+                                        const SvEventSeen* seen, const int64_t now_ms,
                                         std::vector<SvCommand>& cmds)
 {
     // P4A-11: after OP_END no mission activates - a matching trigger is
@@ -2647,8 +2652,11 @@ void CSupervisorCore::evaluateTriggers (const std::string& event, const int64_t 
     }
 
     // P4B-04: the ctx is built once per trigger event - every candidate's
-    // `when` and the winning template's instantiation share it
-    const Json_de ctx = instCtx(newestEventSeen(event));
+    // `when` and the winning template's instantiation share it. A queued
+    // replay carries its own detection (D11a); a live trigger resolves
+    // the newest seen row by name
+    const Json_de ctx = instCtx(seen != nullptr ? seen
+                                              : newestEventSeen(event));
     const SvTrigCandidate cand = bestTriggerCandidate(event, ctx, cmds);
     if (cand.mission == nullptr && cand.tmpl == nullptr)
     {
@@ -2742,7 +2750,7 @@ void CSupervisorCore::evaluatePending (const int64_t now_ms,
     }
     else
     {
-        evaluateTriggers(key, now_ms, cmds);
+        evaluateTriggers(key, nullptr, now_ms, cmds);
     }
 }
 

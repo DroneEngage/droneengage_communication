@@ -6,6 +6,7 @@
  *
  * Build & run:  make -C src/test run-sv-package-file
  */
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,9 +15,12 @@
 #include <unistd.h>
 
 #include "../de_mission_supervisor/sv_package_file.hpp"
+#include "../de_mission_supervisor/sv_package_io.hpp"
+#include "../de_common/helpers/json_nlohmann.hpp"
 
 using namespace de::mission_supervisor;
 namespace fs = std::filesystem;
+using Json = nlohmann::json;
 
 #define ASSERT_TRUE(condition) \
     do { \
@@ -160,6 +164,72 @@ bool test_second_load_snapshots_committed ()
     return true;
 }
 
+// ----------------------------------------------------- D3 durability
+
+// D3: the write fsyncs the file before the rename and the directory
+// after it - the injected counter sees both calls
+bool test_d3_atomic_write_fsyncs ()
+{
+    int syncs = 0;
+    const auto counting_sync = [&syncs](int) -> int { ++syncs; return 0; };
+    ASSERT_TRUE(svAtomicWriteFile(g_path, NEW_PKG, counting_sync));
+    ASSERT_EQ(syncs, 2);                     // file + directory
+    ASSERT_EQ(readFile(), NEW_PKG);
+    ASSERT_FALSE(fs::exists(g_path + ".tmp"));
+    return true;
+}
+
+// D3: a failed write keeps the previous file intact - the sync failure
+// lands before the install, so nothing is rotated or renamed
+bool test_d3_failed_write_keeps_previous ()
+{
+    ASSERT_TRUE(svAtomicWriteFile(g_path, OLD_PKG));
+    int calls = 0;
+    const auto failing_sync = [&calls](int) -> int
+    {
+        ++calls;
+        return calls == 1 ? -1 : 0;        // fail the file fsync
+    };
+    errno = EIO;
+    ASSERT_FALSE(svAtomicWriteFile(g_path, NEW_PKG, failing_sync));
+    ASSERT_EQ(readFile(), OLD_PKG);
+    ASSERT_FALSE(fs::exists(g_path + ".tmp"));
+    return true;
+}
+
+// D3: a truncated or empty current file falls back to the .prev
+// generation that the atomic write kept
+bool test_d3_corrupt_falls_back_to_prev ()
+{
+    ASSERT_TRUE(svAtomicWriteFile(g_path, OLD_PKG));
+    ASSERT_TRUE(svAtomicWriteFile(g_path, NEW_PKG));
+    ASSERT_EQ(readFile(), NEW_PKG);
+
+    const auto is_json = [](const std::string& s) -> bool
+    {
+        try { Json::parse(s); return true; }
+        catch (...) { return false; }
+    };
+
+    std::string out;
+    writeFile("{\"hash\":\"trun");           // truncated JSON
+    ASSERT_TRUE(svReadFileWithFallback(g_path, out, is_json));
+    ASSERT_EQ(out, OLD_PKG);
+
+    writeFile("");                           // empty file
+    ASSERT_TRUE(svReadFileWithFallback(g_path, out, is_json));
+    ASSERT_EQ(out, OLD_PKG);
+
+    fs::remove(g_path);                      // missing file
+    ASSERT_TRUE(svReadFileWithFallback(g_path, out, is_json));
+    ASSERT_EQ(out, OLD_PKG);
+
+    fs::remove(g_path + ".prev");            // nothing left to read
+    ASSERT_FALSE(svReadFileWithFallback(g_path, out, is_json));
+    return true;
+}
+
+
 int main ()
 {
     const fs::path dir = fs::temp_directory_path() / ("sv_pkg_file_test_" + std::to_string(::getpid()));
@@ -175,6 +245,9 @@ int main ()
         {"unload during pending load",               test_unload_during_pending_load},
         {"previous active, file missing",            test_previous_active_file_missing},
         {"second load snapshots committed",          test_second_load_snapshots_committed},
+        {"D3 atomic write fsyncs file + dir",        test_d3_atomic_write_fsyncs},
+        {"D3 failed write keeps previous",           test_d3_failed_write_keeps_previous},
+        {"D3 corrupt file falls back to prev",       test_d3_corrupt_falls_back_to_prev},
     };
 
     int passed = 0, total = 0;

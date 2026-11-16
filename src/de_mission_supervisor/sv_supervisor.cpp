@@ -340,12 +340,26 @@ void CSupervisor::uninit ()
 
 void CSupervisor::loadPackageFileAtBoot ()
 {
-    std::ifstream f(m_package_file_path);
-    if (!f.is_open()) return;
+    // D3: the stored doc must parse and carry a verified package hash; a
+    // missing, empty, truncated or corrupt current file falls back to
+    // the previous durable generation (.prev)
+    const auto acceptable = [](const std::string& s) -> bool
+    {
+        try
+        {
+            const Json_de stored = Json_de::parse(s);
+            const std::string pkg_text = stored.value("pkg", "");
+            const std::string hash = stored.value("hash", "");
+            return !pkg_text.empty() && hash == svSha256Hex(pkg_text);
+        }
+        catch (...)
+        {
+            return false;
+        }
+    };
 
-    std::string text((std::istreambuf_iterator<char>(f)),
-                     std::istreambuf_iterator<char>());
-    f.close();
+    std::string text;
+    if (!svReadFileWithFallback(m_package_file_path, text, acceptable)) return;
 
     auto move_aside = [&](const char* why)
     {
@@ -357,16 +371,28 @@ void CSupervisor::loadPackageFileAtBoot ()
         std::filesystem::rename(m_package_file_path, m_package_file_path + ".bad", ec);
     };
 
+    // when .prev answered, the rejected current file still sits in place:
+    // move it aside so a later persistPackage never rotates it back into
+    // .prev (and a load rollback never restores it). A missing current
+    // file needs no cleanup.
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(m_package_file_path, ec))
+        {
+            std::ifstream cur(m_package_file_path, std::ios::binary);
+            const std::string cur_text((std::istreambuf_iterator<char>(cur)),
+                                       std::istreambuf_iterator<char>());
+            if (!acceptable(cur_text))
+                move_aside("unreadable - resumed from .prev");
+        }
+    }
+
     try
     {
         const Json_de stored = Json_de::parse(text);
         const std::string pkg_text = stored.value("pkg", "");
         const std::string hash = stored.value("hash", "");
-        if (pkg_text.empty() || hash != svSha256Hex(pkg_text))
-        {
-            move_aside("hash mismatch");
-            return;
-        }
+        // acceptable() already verified the hash and non-empty pkg
         SvPackage pkg = svPackageFromJson(Json_de::parse(pkg_text));
         pkg.hash = hash;
 

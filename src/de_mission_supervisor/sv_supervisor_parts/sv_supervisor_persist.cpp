@@ -23,17 +23,12 @@ void CSupervisor::persistPackage (const std::string& pkg_text, const std::string
             stored["op_run"] = m_op_run_id;
         }
     }
-    const std::string tmp = m_package_file_path + ".tmp";
+    // D3: tmp write + fsync + rotate-to-.prev + rename + dir fsync - a
+    // crash mid-write leaves the previous durable file, never a
+    // truncated one (svAtomicWriteFile, same as the run file below)
+    if (!svAtomicWriteFile(m_package_file_path, stored.dump()))
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        f << stored.dump();
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, m_package_file_path, ec);
-    if (ec)
-    {
-        PLOG(plog::error) << "CSupervisor: cannot persist " << m_package_file_path
-                          << ": " << ec.message();
+        PLOG(plog::error) << "CSupervisor: cannot persist " << m_package_file_path;
     }
 }
 
@@ -42,6 +37,10 @@ void CSupervisor::deletePackageFile ()
 {
     std::error_code ec;
     std::filesystem::remove(m_package_file_path, ec);
+    // D3: the .prev/.tmp generations go with it - a stale fallback must
+    // not resurrect a deleted package at the next boot
+    std::filesystem::remove(m_package_file_path + ".tmp", ec);
+    std::filesystem::remove(m_package_file_path + ".prev", ec);
     // the package is unloaded: a pending load that fails later must not
     // bring it back
     std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -72,14 +71,21 @@ void CSupervisor::rollbackPackageFile ()
 bool CSupervisor::readRunFile (const std::string& pkg_hash, Json_de& saved,
                                  std::string& reason)
 {
-    std::ifstream f(m_run_file_path);
-    if (!f.is_open())
+    // D3: a missing, empty or truncated current file falls back to the
+    // previous durable generation (.prev). A file that parses is the
+    // authority - a hash/state mismatch can never be cured by .prev
+    std::string text;
+    const bool got = svReadFileWithFallback(m_run_file_path, text,
+        [](const std::string& s)
+        {
+            try { const Json_de j = Json_de::parse(s); (void) j; return true; }
+            catch (...) { return false; }
+        });
+    if (!got)
     {
-        reason = "no run file";
+        reason = "no readable run file";
         return false;
     }
-    const std::string text((std::istreambuf_iterator<char>(f)),
-                           std::istreambuf_iterator<char>());
     try
     {
         saved = Json_de::parse(text);
@@ -367,6 +373,7 @@ void CSupervisor::deleteRunFile ()
     std::error_code ec;
     std::filesystem::remove(m_run_file_path, ec);
     std::filesystem::remove(m_run_file_path + ".tmp", ec);
+    std::filesystem::remove(m_run_file_path + ".prev", ec); // D3: no stale fallback
     std::filesystem::remove(wmLogPath(), ec);
     std::filesystem::remove(wmLogPath() + ".tmp", ec);
 }
@@ -401,6 +408,9 @@ void CSupervisor::finalizeRunFile ()
         PLOG(plog::error) << "CSupervisor: cannot rename run file to " << last
                           << ": " << ec.message();
     }
+    // D3: the finalized run left a .prev generation behind - it must not
+    // resurrect as a live run at the next boot
+    std::filesystem::remove(m_run_file_path + ".prev", ec);
     std::filesystem::remove(wmLogPath(), ec);   // the snapshot superseded it
 }
 

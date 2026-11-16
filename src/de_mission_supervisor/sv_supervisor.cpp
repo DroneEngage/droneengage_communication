@@ -453,6 +453,10 @@ void CSupervisor::loadPackageFileAtBoot ()
             // remaining time; a different boot -> new_boot, a hash drift
             // -> package_changed; the operator re-authorizes either way.
             restoreLaunchGrant(nowMs());
+            // MP-0440 (D13): an accepted-but-scheduled fleet START rides
+            // the package file's "sched" key - re-arm it so a restart
+            // between the accept and t_start still fires the run
+            restoreSchedState(stored, nowMs());
             if (have_run && saved_run.is_object())
             {
                 m_bus.setBusSeq(saved_run.value("bus_seq", (int64_t) 0));
@@ -494,6 +498,7 @@ void CSupervisor::loadPackageFileAtBoot ()
             }
             execCommands(rc);
             restoreSensorLane(saved_run);   // its on_exit runs on FAULT
+            restoreIoRunState(saved_run);   // MP-0440 (D13): alloc + approvals
         }
         else
         {
@@ -1434,6 +1439,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                                        ? " at fleet " + std::to_string(sched_fleet)
                                        : " in " + std::to_string(
                                              sched_fire - now) + " ms"));
+                        persistSchedState();    // MP-0440 (D13)
                     }
                     else
                     {
@@ -2347,7 +2353,8 @@ void CSupervisor::onTick ()
                 op_fire_mission = m_op_sched.mission;
                 op_fire_sender  = m_op_sched.sender;
                 m_op_sched.active = false;
-            }
+                persistSchedState();        // MP-0440 (D13): the fired
+            }                               // schedule leaves the file
         }
 
         // P3-03: pending capability invokes - one resend at dl+2 s, then

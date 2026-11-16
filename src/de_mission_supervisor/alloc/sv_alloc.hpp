@@ -184,6 +184,17 @@ public:
     /// run end / package unload — every allocation dies with the package
     void reset ();
 
+    /**
+     * MP-0440 (D13): the live allocation table for the run file. Mono
+     * stamps persist as ages (now_ms - t) so a reboot folds the downtime
+     * into them - the same convention as the run file's rs_age_s; a
+     * deadline that passed while down fires at once on the next tick.
+     */
+    Json_de stateJson (uint64_t now_ms) const;
+    /// rebuild the table from stateJson() output (clears first; no
+    /// hooks fire - the restored rows resume through onTick)
+    void restoreState (const Json_de& saved, uint64_t now_ms);
+
     /// P4B-07: the altitude layer our ACTIVE allocation holds (-1 =
     /// none) - the roster "al" field reports it while the sector flies
     int activeLayer () const;

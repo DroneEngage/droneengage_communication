@@ -3,6 +3,9 @@
  * @brief CSupervisor - package/run file persistence and re-sync.
  */
 
+#include <algorithm>
+#include <ctime>
+
 #include "sv_supervisor_internal.hpp"
 
 void CSupervisor::persistPackage (const std::string& pkg_text, const std::string& hash)
@@ -116,6 +119,9 @@ bool CSupervisor::readRunFile (const std::string& pkg_hash, Json_de& saved,
 
 void CSupervisor::bootResync (const Json_de& saved)
 {
+    // MP-0440 (D13): the alloc table + pending approvals restore up
+    // front - every resync outcome below resumes from them
+    restoreIoRunState(saved);
     // SU-02: no FC segments - restore without the de_mavlink hello; the
     // nav lane comes back idle and the sensor lane restores its slots
     // straight away
@@ -338,9 +344,19 @@ void CSupervisor::persistRunFileNow ()
         if (m_core.hasPackage() &&
             m_core.package().hasSensorMissions())
             j["sensor"] = m_sensor_lane.serializeState(nowMs());
+        // MP-0440 (D13): the pending-approval table - a restart while an
+        // operator decision is open keeps the request waiting (mono
+        // stamps persist as ages; the downtime counts toward the window)
+        if (!m_approval.empty())
+            j["appr"] = m_approval.stateJson(nowMs());
         // P4A-04: the per-run event sequence survives a restart (F5)
         if (m_core.hasPackage() && m_core.package().has_fleet)
         {
+            // MP-0440 (D13): allocation states + claims ride the run
+            // file - a reboot mid-allocation keeps the aid's phase,
+            // bids, accepted assign and sector claims so the state
+            // machine resumes instead of re-bidding a live sector
+            j["alloc"] = m_alloc.stateJson((uint64_t) nowMs());
             j["bus_seq"] = m_bus.busSeq();
             j["bus"] = m_bus.stateJson();   // receiver ordering + ids
             // P4F-03: fact coverage + non-detection replay copies
@@ -416,3 +432,146 @@ void CSupervisor::finalizeRunFile ()
 
 
 // ---------------------------------------------------------- SU-02 lane
+
+
+// ---------------------------------------------------------- MP-0440 (D13)
+// IO-layer run state + the scheduled fleet START
+
+
+/**
+ * @brief the run file's IO-layer rows restore here - the alloc table
+ *        and the pending approvals live on CSupervisor, so the core's
+ *        onRestoreRun never sees them. Called once from bootResync
+ *        (covers the static-package and the FC-resync paths) and once
+ *        from the FAULT restore.
+ */
+void CSupervisor::restoreIoRunState (const Json_de& saved)
+{
+    const int64_t now = nowMs();
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    if (saved.contains("alloc") && saved["alloc"].is_array())
+        m_alloc.restoreState(saved["alloc"], (uint64_t) now);
+    if (saved.contains("appr") && saved["appr"].is_object())
+        m_approval.restoreState(saved["appr"], now);
+}
+
+
+/**
+ * @brief an accepted-but-scheduled fleet START rides the package file
+ *        (the {bind,op_run} precedent) - a de_comm restart between the
+ *        START accept and t_start must still fire it. Read-modify-write
+ *        keeps pkg/hash/bind untouched; a fired or cleared schedule
+ *        removes the key. Called wherever m_op_sched changes.
+ */
+void CSupervisor::persistSchedState ()
+{
+    // the whole read-modify-write runs under m_lock: the package file's
+    // other fields (bind, op_run) are written under the same lock, so a
+    // re-armed schedule can never clobber a fresh binding
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    Json_de stored;
+    {
+        std::string text;
+        if (!svReadFileWithFallback(m_package_file_path, text,
+                [](const std::string& s)
+                {
+                    try { const Json_de j = Json_de::parse(s); (void) j; return true; }
+                    catch (...) { return false; }
+                }))
+            return;
+        try { stored = Json_de::parse(text); }
+        catch (...) { return; }
+    }
+    bool dirty = false;
+    {
+        if (m_op_sched.active)
+        {
+            Json_de s = {
+                {"run",    m_op_sched.run_id},
+                {"mis",    m_op_sched.mission},
+                {"sender", m_op_sched.sender},
+                {"at",     (int64_t) std::time(nullptr)},
+            };
+            if (m_op_sched.relative)
+            {
+                const int64_t left =
+                    std::max<int64_t>(0, m_op_sched.fire_at_mono_ms - nowMs());
+                s["rel"]     = true;
+                s["left_ms"] = left;
+            }
+            else
+            {
+                s["rel"]      = false;
+                s["fleet_ms"] = m_op_sched.start_fleet_ms;
+            }
+            if (!stored.contains("sched") || stored["sched"] != s)
+            {
+                stored["sched"] = s;
+                dirty = true;
+            }
+        }
+        else if (stored.contains("sched"))
+        {
+            stored.erase("sched");
+            dirty = true;
+        }
+    }
+    if (!dirty) return;
+    if (!svAtomicWriteFile(m_package_file_path, stored.dump()))
+        PLOG(plog::error) << "CSupervisor: cannot persist sched to "
+                          << m_package_file_path;
+}
+
+
+/**
+ * @brief the boot restore's half of persistSchedState - called with the
+ *        parsed package file after the package and the binding are back.
+ *        The absolute (fleet-ms) arm fires on the re-synced fleet clock;
+ *        the relative fallback keeps its wall-clock deadline - left_ms
+ *        minus the downtime, a passed window fires at once, never early.
+ */
+void CSupervisor::restoreSchedState (const Json_de& stored,
+                                     const int64_t now)
+{
+    if (!stored.contains("sched") || !stored["sched"].is_object()) return;
+    const Json_de& s = stored["sched"];
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    if (m_op_sched.active) return;      // a live arm wins over the file
+    if (!s.value("run", std::string()).empty())
+    {
+        m_op_sched.run_id  = s.value("run", "");
+        m_op_sched.mission = s.value("mis", "");
+        m_op_sched.sender  = s.value("sender", "");
+        if (s.value("rel", false))
+        {
+            const int64_t saved_left = s.value("left_ms", (int64_t) 0);
+            const int64_t at         = s.value("at", (int64_t) 0);
+            const int64_t down_ms    = (at > 0)
+                ? std::max<int64_t>(0,
+                        ((int64_t) std::time(nullptr) - at) * 1000)
+                : 0;
+            const int64_t left = std::max<int64_t>(0, saved_left - down_ms);
+            m_op_sched.relative        = true;
+            m_op_sched.start_fleet_ms  = 0;
+            m_op_sched.fire_at_mono_ms = now + left;
+        }
+        else
+        {
+            const int64_t fleet_ms = s.value("fleet_ms", (int64_t) 0);
+            if (fleet_ms <= 0)
+            {
+                m_op_sched = decltype(m_op_sched){};
+                return;
+            }
+            m_op_sched.relative        = false;
+            m_op_sched.start_fleet_ms  = fleet_ms;
+            m_op_sched.fire_at_mono_ms = 0;
+        }
+        m_op_sched.active = true;
+        journalAppend("fleet START " + m_op_sched.run_id +
+                      " schedule restored" +
+                      (m_op_sched.relative
+                       ? "" : " at fleet " +
+                              std::to_string(m_op_sched.start_fleet_ms)));
+    }
+}

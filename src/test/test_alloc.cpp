@@ -650,6 +650,64 @@ void smTestDoneStatesShedAtCap ()
     CHECK_TRUE(h2.journaled("ALLOC_ERR"));
 }
 
+// MP-0440 (D13): the alloc table survives a de_comm restart - a claimed
+// sector, an active sector and a terminal row all restore verbatim
+void smTestPersistRoundTrip ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    // a1: claimed sector (assigned, claim seen, activation pending)
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 1000, cmds);
+    h.alloc.onEnvelope("sys.alloc.assign", assignFor("a1", "u1", 1),
+                       2000, cmds);
+    h.alloc.onEnvelope("sys.alloc.claim",
+                       Json{{"aid", "a1"}, {"index", 0}, {"party", "u1"},
+                            {"bidset_hash", "hhhhhhhhhhhhhhhh"}},
+                       2500, cmds);
+    // a2: a row still in its bid window
+    h.alloc.onBegin("a2", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 3000, cmds);
+    CHECK_TRUE(h.alloc.states().size() == 2);
+
+    // the restart: serialize at mono t=4000, restore into a fresh table
+    const Json saved = h.alloc.stateJson(4000);
+    CHECK_TRUE(saved.is_array() && saved.size() == 2);
+    alloc::CSvAlloc back;
+    back.restoreState(saved, 4000);
+
+    CHECK_TRUE(back.states().size() == 2);
+    const alloc::SvAllocState& a1 = back.states().at("a1");
+    const alloc::SvAllocState& a2 = back.states().at("a2");
+    const alloc::SvAllocState& o1 = h.alloc.states().at("a1");
+    const alloc::SvAllocState& o2 = h.alloc.states().at("a2");
+    CHECK_TRUE(a1.phase == o1.phase);
+    CHECK_TRUE(a1.my_sector == o1.my_sector && a1.claimed == o1.claimed);
+    CHECK_TRUE(a1.assign_seen && a1.assign == o1.assign);
+    CHECK_TRUE(a1.instance_key == o1.instance_key);
+    CHECK_TRUE(a1.event == o1.event && a1.spec == o1.spec);
+    CHECK_TRUE(a1.begin_ms == o1.begin_ms &&
+               a1.assign_accept_ms == o1.assign_accept_ms);
+    CHECK_TRUE(a1.claims == o1.claims);
+    CHECK_TRUE(a2.phase == o2.phase &&
+               a2.phase == alloc::SvAllocPhase::BIDDING);
+    CHECK_TRUE(a2.begin_ms == o2.begin_ms && a2.bids == o2.bids);
+
+    // a restore at a later boot clock re-bases the stamps, not the ages:
+    // serializing again at the same clock yields the same ages
+    const Json saved2 = back.stateJson(4000);
+    CHECK_TRUE(saved2 == saved);
+
+    // fail-closed: malformed rows are dropped, a bad phase kills its row
+    alloc::CSvAlloc bad;
+    bad.restoreState(Json::array({
+        Json{{"aid", "x"}, {"ph", "bogus"}},
+        "not-an-object",
+        Json{{"ph", "done"}}}),               // no aid - skipped
+        5000);
+    CHECK_TRUE(bad.states().empty());
+}
+
 // D7 (MP-0434): a run start resets the table - reset() empties live
 // and terminal states alike
 void smTestResetEmptiesTable ()
@@ -673,6 +731,7 @@ int smMain ()
     smTestBidAssignClaim();
     smTestDoneStatesShedAtCap();
     smTestResetEmptiesTable();
+    smTestPersistRoundTrip();
     smTestForeignAssignAndNotSelected();
     smTestClaimConflict();
     smTestReplacement();

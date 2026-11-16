@@ -2043,6 +2043,82 @@ bool test_p207_paused_queue ()
 }
 
 
+// MP-0440 (D13): the paused trigger queue rides the run file - a
+// de_comm restart mid-pause restores PAUSED plus the queued rows, and
+// the resume replay drains them in order
+bool test_p440_paused_queue_persists ()
+{
+    std::cout << "Testing: D13 paused trigger queue persists..." << std::endl;
+
+    CSupervisorCore live;
+    const int nav_id = startP207RunAndGetNavId(live);
+    live.onNavResult(nav_id, true, "", 0);
+    live.onFcCurrent(1, 100);
+    live.onFcCurrent(2, 200);
+
+    live.onPause();
+    ASSERT_TRUE(live.engineState() == SvEngineState::PAUSED);
+
+    // two trigger events queue while PAUSED
+    std::vector<SvCommand> cmds =
+        live.onEvent("ev.lo", Json::object(), "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+    cmds = live.onEvent("ev.hi", Json::object(), "", 310);
+    ASSERT_TRUE(hasJournalContaining(cmds, "queued while paused"));
+
+    const Json_de saved = live.serializeRunState(nullptr, 1700000000);
+    ASSERT_TRUE(saved.contains("paused_q"));
+    ASSERT_EQ(saved["paused_q"].size(), 2u);
+    ASSERT_EQ(saved["paused_q"][0]["n"], "ev.lo");
+    ASSERT_EQ(saved["paused_q"][1]["n"], "ev.hi");
+
+    // the restart: a fresh core restores PAUSED + the queue
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+    cmds = sv.onRestoreRun(saved, "auto", true, true, 2, "", 400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+
+    // resume replays the two rows in order: lo suppressed, hi preempts
+    sv.onFcMode("auto", true, true, 490);
+    cmds = sv.onResume(500);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    int first_suppress = -1, first_activate = -1, idx = 0;
+    for (const SvCommand& c : cmds)
+    {
+        if (c.kind == SvCmdKind::JOURNAL)
+        {
+            if (first_suppress < 0 &&
+                c.text.find("for lo suppressed") != std::string::npos)
+                first_suppress = idx;
+            if (first_activate < 0 &&
+                c.text.find("activating mission hi") != std::string::npos)
+                first_activate = idx;
+        }
+        ++idx;
+    }
+    ASSERT_TRUE(first_suppress >= 0);         // ev.lo replayed first
+    ASSERT_TRUE(first_activate > first_suppress);
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+    ASSERT_EQ(sv.stack()[0].mission, "main");
+
+    // a malformed row degrades to an empty queue, not a crash
+    Json_de bad = saved;
+    bad["paused_q"] = Json::array({42, Json{{"n", ""}},
+                                   Json{{"n", "ev.lo"}}});
+    CSupervisorCore sv2;
+    sv2.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_P207)));
+    sv2.onRestoreRun(bad, "auto", true, true, 2, "", 400);
+    ASSERT_TRUE(sv2.engineState() == SvEngineState::PAUSED);
+    sv2.onFcMode("auto", true, true, 590);
+    cmds = sv2.onResume(600);
+    ASSERT_TRUE(hasJournalContaining(cmds, "for lo suppressed"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "activating mission hi"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // D11a: the paused queue keeps its fixed bound - the 17th+ matching
 // event is not queued, and the drain replays exactly the kept rows.
 bool test_d11a_paused_queue_overflow ()
@@ -6564,6 +6640,7 @@ int main ()
     if (!test_p207_paused_queue())               return 1;
     if (!test_d11a_paused_queue_envelopes())     return 1;
     if (!test_d11a_paused_queue_overflow())      return 1;
+    if (!test_p440_paused_queue_persists())      return 1;
     if (!test_p207_manual_activate())            return 1;
     if (!test_p208_paging_helpers())             return 1;
     if (!test_p208_paged_activation_budget())    return 1;

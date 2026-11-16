@@ -44,6 +44,8 @@ void CSupervisor::opResetLocked ()
     // package; both die together (unload paths all pass here)
     m_op_prepare = decltype(m_op_prepare){};
     m_op_sched   = decltype(m_op_sched){};
+    persistSchedState();                    // MP-0440 (D13): the cleared
+                                            // schedule leaves the file
     m_op_bound   = false;
     m_op_run_id.clear();
     m_op_party_roles.clear();
@@ -323,6 +325,7 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
                           (fire_fleet > 0
                            ? " at fleet " + std::to_string(fire_fleet)
                            : " in " + std::to_string(d.wait_ms) + " ms"));
+            persistSchedState();            // MP-0440 (D13)
         }
     }
     if (!check_ms.is_null())
@@ -366,6 +369,7 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
             // abort; the engine state decides the rest
             m_op_prepare = decltype(m_op_prepare){};
             m_op_sched   = decltype(m_op_sched){};
+            persistSchedState();            // MP-0440 (D13)
             const SvEngineState st = m_core.engineState();
             if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
             {

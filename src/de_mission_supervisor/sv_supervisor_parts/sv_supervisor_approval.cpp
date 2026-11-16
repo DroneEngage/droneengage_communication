@@ -149,7 +149,9 @@ void CSupervisor::approvalRaiseLocked (const SvCommand& c,
     out.push_back(SvCommand::journal("APPROVAL_REQ " + kind_s + " " +
                                      r.mission + " req=" + r.req));
     out.push_back(SvCommand::status());
-    m_status_dirty = true;
+    m_status_dirty  = true;
+    m_persist_dirty = true;     // MP-0440 (D13): the pending row joins
+                                // the run file on the next tick
 }
 
 
@@ -176,7 +178,9 @@ void CSupervisor::approvalResolveLocked (
             break;
     }
     out.push_back(SvCommand::status());
-    m_status_dirty = true;
+    m_status_dirty  = true;
+    m_persist_dirty = true;     // MP-0440 (D13): the resolution moves
+                                // into the run file's resolved list
 
     const Json_de cont = (r.ctx.is_object() && r.ctx.contains("cont"))
                        ? r.ctx["cont"] : r.ctx;

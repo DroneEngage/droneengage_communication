@@ -172,6 +172,17 @@ class CSvApproval
         /// the 1087 `approvals` array: pending rows, raise order
         Json_de pendingJson (const int64_t now_ms) const;
 
+        /**
+         * MP-0440 (D13): the pending table + the resolved set for the
+         * run file. `raised_ms` persists as an age (now_ms - t) so the
+         * reboot's downtime counts toward the deadline - the same
+         * convention as the run file's rs_age_s; a row past its window
+         * self-resolves on the first tick after the restore.
+         */
+        Json_de stateJson (const int64_t now_ms) const;
+        /// rebuild the table from stateJson() output (clears first)
+        void restoreState (const Json_de& saved, const int64_t now_ms);
+
         const SvApprovalRequest* find (const std::string& req) const;
         bool empty () const { return m_pending.empty(); }
         /// true while any request for `mission` still waits for a decision

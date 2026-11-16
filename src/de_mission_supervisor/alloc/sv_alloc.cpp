@@ -327,6 +327,155 @@ void CSvAlloc::reset ()
 }
 
 
+/* ================================================================== *
+ *  MP-0440 (D13): run-file persistence                                *
+ * ================================================================== */
+
+namespace
+{
+
+const char* svAllocPhaseName (const SvAllocPhase p)
+{
+    switch (p)
+    {
+        case SvAllocPhase::BIDDING: return "bidding";
+        case SvAllocPhase::CLAIMED: return "claimed";
+        case SvAllocPhase::ACTIVE:  return "active";
+        case SvAllocPhase::DONE:    return "done";
+    }
+    return "?";
+}
+
+SvAllocPhase svAllocPhaseFromName (const std::string& n, bool& ok)
+{
+    ok = true;
+    if (n == "bidding") return SvAllocPhase::BIDDING;
+    if (n == "claimed") return SvAllocPhase::CLAIMED;
+    if (n == "active")  return SvAllocPhase::ACTIVE;
+    if (n == "done")    return SvAllocPhase::DONE;
+    ok = false;
+    return SvAllocPhase::BIDDING;
+}
+
+/// mono t -> age in ms for the file (0 stays 0; a future stamp clamps)
+uint64_t svAgeMs (const uint64_t t, const uint64_t now_ms)
+{
+    return (t == 0 || t >= now_ms) ? 0 : now_ms - t;
+}
+
+/// file age -> mono t on this boot's clock (0 age -> now)
+uint64_t svFromAgeMs (const uint64_t age, const uint64_t now_ms)
+{
+    return (age >= now_ms) ? 0 : now_ms - age;
+}
+
+uint64_t svJsonAge (const Json_de& j, const char* key)
+{
+    return (j.contains(key) && j[key].is_number())
+         ? (uint64_t) j[key].get<int64_t>() : 0;
+}
+
+} // namespace
+
+
+Json_de CSvAlloc::stateJson (const uint64_t now_ms) const
+{
+    Json_de arr = Json_de::array();
+    for (const auto& kv : m_states)
+    {
+        const SvAllocState& s = kv.second;
+        Json_de j = {
+            {"aid",   s.aid},
+            {"mis",   s.mission_id},
+            {"key",   s.instance_key},
+            {"ev",    s.event},
+            {"spec",  s.spec},
+            {"b_age", svAgeMs(s.begin_ms, now_ms)},
+            {"own",   s.own_bid},
+            {"bids",  s.bids},
+            {"asg_on",   s.assign_seen},
+            {"asg",      s.assign},
+            {"asg_prec", s.assign_prec},
+            {"acc_age",   svAgeMs(s.assign_accept_ms, now_ms)},
+            {"first_age", svAgeMs(s.assign_first_ms, now_ms)},
+            {"coord",  s.coord_published},
+            {"wait_n", s.wait_logged_n},
+            {"sec",   s.my_sector},
+            {"clm",   s.claimed},
+            {"sec_on", s.sector_started},
+            {"ctx",   s.alloc_ctx},
+            {"ak",    s.ak},
+            {"ph",    svAllocPhaseName(s.phase)},
+            {"out",   s.outcome},
+            {"tries", s.activate_attempts},
+            {"act_age", svAgeMs(s.last_activate_ms, now_ms)},
+        };
+        // std::map<int,Json> serializes as an array of pairs - write the
+        // object form so the file keeps the {index: claim} shape
+        Json_de claims = Json_de::object();
+        for (const auto& kv : s.claims)
+            claims[std::to_string(kv.first)] = kv.second;
+        j["claims"] = claims;
+        arr.push_back(j);
+    }
+    return arr;
+}
+
+
+void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms)
+{
+    m_states.clear();
+    m_orphans.clear();
+    if (!saved.is_array()) return;
+    for (const Json_de& j : saved)
+    {
+        if (!j.is_object()) continue;
+        const std::string aid = strField(j, "aid");
+        if (aid.empty()) continue;
+        SvAllocState s;
+        s.aid          = aid;
+        s.mission_id   = strField(j, "mis");
+        s.instance_key = strField(j, "key");
+        s.event        = j.contains("ev")   ? j["ev"]   : Json_de();
+        s.spec         = j.contains("spec") ? j["spec"] : Json_de();
+        s.begin_ms     = svFromAgeMs(svJsonAge(j, "b_age"), now_ms);
+        s.own_bid      = j.value("own", false);
+        if (j.contains("bids") && j["bids"].is_object())
+            for (auto it = j["bids"].begin(); it != j["bids"].end(); ++it)
+                s.bids[it.key()] = it.value();
+        s.assign_seen  = j.value("asg_on", false);
+        s.assign       = j.contains("asg") ? j["asg"] : Json_de();
+        s.assign_prec  = j.value("asg_prec", -1);
+        s.assign_accept_ms =
+            svFromAgeMs(svJsonAge(j, "acc_age"), now_ms);
+        s.assign_first_ms =
+            svFromAgeMs(svJsonAge(j, "first_age"), now_ms);
+        s.coord_published = j.value("coord", false);
+        s.wait_logged_n   = j.value("wait_n", -1);
+        if (j.contains("claims") && j["claims"].is_object())
+            for (auto it = j["claims"].begin(); it != j["claims"].end(); ++it)
+            {
+                try { s.claims[std::stoi(it.key())] = it.value(); }
+                catch (...) { /* a bad index key is skipped */ }
+            }
+        s.my_sector      = j.value("sec", -1);
+        s.claimed        = j.value("clm", false);
+        s.sector_started = j.value("sec_on", false);
+        s.alloc_ctx      = j.contains("ctx") ? j["ctx"] : Json_de();
+        s.ak             = strField(j, "ak");
+        bool ok = false;
+        s.phase = svAllocPhaseFromName(strField(j, "ph"), ok);
+        if (!ok) continue;              // an unknown phase is not a state
+        s.outcome           = strField(j, "out");
+        s.activate_attempts = j.value("tries", 0);
+        s.last_activate_ms  =
+            svFromAgeMs(svJsonAge(j, "act_age"), now_ms);
+        if (m_states.size() >= C_MAX_STATES) break;
+        m_states[aid] = s;
+    }
+}
+
+
 int CSvAlloc::activeLayer () const
 {
     for (const auto& kv : m_states)

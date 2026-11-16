@@ -158,6 +158,88 @@ const SvApprovalRequest* CSvApproval::find (const std::string& req) const
 }
 
 
+// ------------------------------------------------- MP-0440 (D13) persist
+
+
+Json_de CSvApproval::stateJson (const int64_t now_ms) const
+{
+    Json_de j;
+    Json_de pend = Json_de::array();
+    for (const auto& req_id : m_pending_order)
+    {
+        const auto it = m_pending.find(req_id);
+        if (it == m_pending.end()) continue;
+        const SvApprovalRequest& r = it->second;
+        pend.push_back({
+            {"req",      r.req},
+            {"kind",     svApprovalKindName(r.kind)},
+            {"mis",      r.mission},
+            {"tid",      r.tid},
+            {"act",      r.action},
+            {"sum",      r.summary},
+            {"t_req",    r.t_req},
+            {"r_age",    (r.raised_ms >= now_ms) ? 0
+                                                 : now_ms - r.raised_ms},
+            {"timeout_s", r.timeout_s},
+            {"veto_s",   r.veto_s},
+            {"pol",      r.policyName()},
+            {"ctx",      r.ctx},
+            {"dedup",    r.dedup},
+        });
+    }
+    j["pend"] = pend;
+    Json_de res = Json_de::array();
+    for (const std::string& req : m_resolved_order)
+        if (m_resolved.count(req)) res.push_back(req);
+    j["resolved"] = res;
+    return j;
+}
+
+
+void CSvApproval::restoreState (const Json_de& saved, const int64_t now_ms)
+{
+    clear();
+    if (!saved.is_object()) return;
+    const auto raised_from_age = [now_ms](const Json_de& j) -> int64_t
+    {
+        const int64_t age =
+            (j.contains("r_age") && j["r_age"].is_number())
+          ? j["r_age"].get<int64_t>() : 0;
+        return (age >= now_ms) ? 0 : now_ms - age;
+    };
+    if (saved.contains("pend") && saved["pend"].is_array())
+        for (const Json_de& j : saved["pend"])
+        {
+            if (!j.is_object()) continue;
+            SvApprovalRequest r;
+            r.req       = j.value("req", "");
+            if (r.req.empty()) continue;
+            const std::string k = j.value("kind", "activate");
+            r.kind = (k == "launch") ? SvApprovalKind::LAUNCH
+                   : (k == "action") ? SvApprovalKind::ACTION
+                                     : SvApprovalKind::ACTIVATE;
+            r.mission   = j.value("mis", "");
+            r.tid       = j.value("tid", "");
+            r.action    = j.value("act", "");
+            r.summary   = j.value("sum", "");
+            r.t_req     = j.value("t_req", (int64_t) 0);
+            r.raised_ms = raised_from_age(j);
+            r.timeout_s = j.value("timeout_s", (int64_t) 120);
+            r.veto_s    = j.value("veto_s", (int64_t) 0);
+            r.policy    = (j.value("pol", "") == "auto_with_veto")
+                        ? SvApprovalPolicy::AUTO_VETO
+                        : SvApprovalPolicy::OPERATOR;
+            r.ctx       = j.contains("ctx") ? j["ctx"] : Json_de();
+            r.dedup     = j.value("dedup", "");
+            m_pending[r.req] = r;
+            m_pending_order.push_back(r.req);
+        }
+    if (saved.contains("resolved") && saved["resolved"].is_array())
+        for (const Json_de& j : saved["resolved"])
+            if (j.is_string()) noteResolved(j.get<std::string>());
+}
+
+
 void CSvApproval::noteResolved (const std::string& req)
 {
     if (req.empty() || m_resolved.count(req)) return;

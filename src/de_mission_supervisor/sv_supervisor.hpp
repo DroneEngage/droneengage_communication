@@ -586,6 +586,12 @@ class CSupervisor
         void persistRunFileNow ();      // atomic tmp+rename write
         void deleteRunFile ();
         void finalizeRunFile ();        // rename to *.last.json (terminal run)
+        // MP-0440 (D13): the IO-layer run rows (alloc table, pending
+        // approvals) restore; the scheduled fleet START rides the
+        // package file's "sched" key
+        void restoreIoRunState (const Json_de& saved);
+        void persistSchedState ();
+        void restoreSchedState (const Json_de& stored, const int64_t now);
         /// read + validate de_run_file against the package hash; the
         /// caller then decides (boot only - before READY wipes it)
         bool readRunFile (const std::string& pkg_hash, Json_de& saved,

@@ -4384,24 +4384,37 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                     " unknown_age=" + std::to_string(rr.unknown_age_count + legacy)));
         }
         // P4A-04: the persisted event log restores verbatim
+        const auto parse_seen = [](const Json_de& se, SvEventSeen& e) -> bool
+        {
+            if (!se.is_object()) return false;
+            e.name    = se.value("n", "");
+            e.source_party = se.value("src", "");
+            e.role    = se.value("role", "");
+            e.at_ms   = svJsonInt64(se, "at", 0);
+            e.fleet_time_ms = svJsonInt64(se, "t", 0);
+            e.target_id     = se.value("tgt", "");
+            e.envelope_id   = se.value("eid", "");
+            e.rl    = se.value("rl", "");       // P4F-05
+            e.via   = se.value("via", "");      // P4F-05
+            e.payload = (se.contains("p") && se["p"].is_object())
+                      ? se["p"] : Json_de::object();
+            return !e.name.empty();
+        };
         m_seen_events.clear();
         if (saved.contains("seen") && saved["seen"].is_array())
             for (const Json_de& se : saved["seen"])
             {
-                if (!se.is_object()) continue;
                 SvEventSeen e;
-                e.name    = se.value("n", "");
-                e.source_party = se.value("src", "");
-                e.role    = se.value("role", "");
-                e.at_ms   = svJsonInt64(se, "at", 0);
-                e.fleet_time_ms = svJsonInt64(se, "t", 0);
-                e.target_id     = se.value("tgt", "");
-                e.envelope_id   = se.value("eid", "");
-                e.rl    = se.value("rl", "");       // P4F-05
-                e.via   = se.value("via", "");      // P4F-05
-                e.payload = (se.contains("p") && se["p"].is_object())
-                          ? se["p"] : Json_de::object();
-                if (!e.name.empty()) m_seen_events.push_back(std::move(e));
+                if (parse_seen(se, e)) m_seen_events.push_back(std::move(e));
+            }
+        // MP-0440 (D13): the paused trigger queue restores verbatim -
+        // the resume replay still drains the rows that were waiting
+        m_paused_events.clear();
+        if (saved.contains("paused_q") && saved["paused_q"].is_array())
+            for (const Json_de& se : saved["paused_q"])
+            {
+                SvEventSeen e;
+                if (parse_seen(se, e)) m_paused_events.push_back(std::move(e));
             }
         // the restored rows were never pushed on the wire - the delta
         // cursor counts them as unsent (a smaller total than the sender's
@@ -4721,6 +4734,15 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
         for (const SvEventSeen& e : m_seen_events)
             seen.push_back(svEventSeenJson(e));
         j["seen"] = seen;
+    }
+    // MP-0440 (D13): the paused trigger queue rides too - a de_comm
+    // restart while PAUSED must not drop the detections that were
+    // waiting for the resume replay
+    {
+        Json_de pq = Json_de::array();
+        for (const SvEventSeen& e : m_paused_events)
+            pq.push_back(svEventSeenJson(e));
+        if (!pq.empty()) j["paused_q"] = pq;
     }
     if (!m_pause_reason.empty()) j["pause"] = m_pause_reason;
     if (m_pause_hold_sent)       j["hold"] = true;

@@ -224,6 +224,71 @@ static bool test_status_json ()
 }
 
 
+static bool test_persist_roundtrip ()
+{
+    // MP-0440 (D13): the pending rows + the resolved set ride the run
+    // file - a restart keeps the raise order, the deadlines and the
+    // dedup answers
+    CSvApproval q;
+    bool is_new = false;
+    SvApprovalRequest r1 = mkReq("req-1", SvApprovalKind::ACTIVATE,
+                                 SvApprovalPolicy::OPERATOR, 1000, 120);
+    r1.mission = "survey";
+    r1.ctx     = Json_de{{"cont", Json_de{{"mis", "survey"}, {"act", 4}}}};
+    q.raise(r1, is_new);
+    SvApprovalRequest r2 = mkReq("req-2", SvApprovalKind::ACTION,
+                                 SvApprovalPolicy::AUTO_VETO, 2000, 30);
+    r2.action = "gripper.release";
+    r2.mission = "m2";
+    q.raise(r2, is_new);
+    // a third row already answered - its id stays in the resolved set
+    SvApprovalResolution res;
+    SvApprovalRequest r3 = mkReq("req-3", SvApprovalKind::LAUNCH,
+                                 SvApprovalPolicy::OPERATOR, 2500, 60);
+    r3.mission = "m3";
+    q.raise(r3, is_new);
+    CHECK(q.decide("req-3", "approve", "gcs", res));
+
+    const Json_de saved = q.stateJson(3000);
+    CHECK(saved["pend"].is_array() && saved["pend"].size() == 2);
+    CHECK(saved["resolved"].is_array() && saved["resolved"].size() == 1);
+
+    // the restart: a new boot's mono clock is at 10 s - r1's deadline
+    // (raised at 1 s + 120 s) must still read ~119 s left at the same
+    // logical instant... ages re-base, so restore at now=3000 gives
+    // left_s identical to the source queue's
+    CSvApproval back;
+    back.restoreState(saved, 3000);
+    const Json_de pend = back.pendingJson(3000);
+    CHECK(pend.is_array() && pend.size() == 2);
+    CHECK(pend[0]["req"] == "req-1");        // raise order preserved
+    CHECK(pend[0]["kind"] == "activate");
+    CHECK(pend[0]["mission"] == "survey");
+    CHECK(pend[0]["left_s"].get<double>() == 118.0);
+    CHECK(pend[1]["req"] == "req-2");
+    CHECK(pend[1]["kind"] == "action");
+    CHECK(pend[1]["action"] == "gripper.release");
+    CHECK(pend[1]["left_s"].get<double>() == 29.0);
+    CHECK(back.resolvedRecently("req-3"));
+    CHECK(!back.resolvedRecently("req-1"));
+    // the restored ctx lets the wiring re-enter the continuation
+    const SvApprovalRequest* br1 = back.find("req-1");
+    CHECK(br1 != nullptr);
+    CHECK(br1->ctx["cont"]["act"] == 4);
+    // a decision on a restored row resolves it
+    CHECK(back.decide("req-1", "deny", "gcs", res));
+    CHECK(res.outcome == SvApprovalOutcome::DENIED);
+    CHECK(back.resolvedRecently("req-1"));
+    // fail-closed: malformed payloads leave an empty table
+    CSvApproval bad;
+    bad.restoreState(Json_de::parse("[1,2]"), 5000);
+    CHECK(bad.empty());
+    bad.restoreState(Json_de::parse("{\"pend\":[{\"kind\":\"activate\"}]}"),
+                     5000);
+    CHECK(bad.empty());                      // no req - row skipped
+    return true;
+}
+
 static bool test_find_and_clear ()
 {
     CSvApproval q;
@@ -253,6 +318,7 @@ int main ()
         {"veto grant deadline", test_veto_grant_at_deadline},
         {"dedup",               test_dedup},
         {"status json",         test_status_json},
+        {"persist roundtrip",   test_persist_roundtrip},
         {"find + clear",        test_find_and_clear},
     };
     for (const auto& t : tests)

@@ -149,6 +149,54 @@ bool test_schedule_relative ()
     return true;
 }
 
+// --------------------------------------------------------------- restore (DE-0194)
+
+bool test_restore_schedule ()
+{
+    // relative arm, deadline still ahead after the downtime -> kept,
+    // left_ms shrinks by the downtime
+    SvOpSchedRestore r = svOpRestoreSched(true, 5000, 0, 0, 2000);
+    ASSERT_TRUE(r.keep);
+    ASSERT_TRUE(r.relative);
+    ASSERT_EQ(r.left_ms, 3000);
+
+    // deadline passed during the downtime by less than MAX_PAST ->
+    // fires now, same as a live START inside the 1 s grace
+    r = svOpRestoreSched(true, 1000, 0, 0, 1500);
+    ASSERT_TRUE(r.keep);
+    ASSERT_EQ(r.left_ms, 0);
+
+    // deadline passed by more than MAX_PAST -> stale, dropped
+    r = svOpRestoreSched(true, 1000, 0, 0, 2500);
+    ASSERT_TRUE(!r.keep);
+    ASSERT_EQ(r.why, "restored t_start stale");
+
+    // absolute arm with a synced fleet stamp ("fat"): deadline ahead
+    // of fleet_now ~ fat + downtime -> kept
+    r = svOpRestoreSched(false, 0, 100000, 99000, 500);
+    ASSERT_TRUE(r.keep);
+    ASSERT_EQ(r.fleet_ms, 100000);
+
+    // inside the grace: fat + down passed the deadline by 500 ms -> keep
+    r = svOpRestoreSched(false, 0, 100000, 99000, 1500);
+    ASSERT_TRUE(r.keep);
+
+    // past it by 1500 ms > MAX_PAST -> stale, dropped
+    r = svOpRestoreSched(false, 0, 100000, 99000, 2500);
+    ASSERT_TRUE(!r.keep);
+
+    // no fleet stamp (unsynced save or a pre-fix file) -> unbounded,
+    // kept as before the fix
+    r = svOpRestoreSched(false, 0, 100000, 0, 999999999);
+    ASSERT_TRUE(r.keep);
+    ASSERT_EQ(r.fleet_ms, 100000);
+
+    // an absolute arm with no deadline -> dropped
+    r = svOpRestoreSched(false, 0, 0, 99000, 0);
+    ASSERT_TRUE(!r.keep);
+    return true;
+}
+
 // --------------------------------------------------------------- replies
 
 bool test_reply_shapes ()
@@ -193,6 +241,7 @@ int main ()
         {"start_parse",                test_start_parse},
         {"schedule_fleet_time",        test_schedule_fleet_time},
         {"schedule_relative",          test_schedule_relative},
+        {"restore_schedule",           test_restore_schedule},
         {"reply_shapes",               test_reply_shapes},
         {"release_reply_shape",        test_release_reply_shape},
     };

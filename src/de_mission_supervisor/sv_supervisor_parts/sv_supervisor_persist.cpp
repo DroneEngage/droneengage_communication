@@ -503,6 +503,11 @@ void CSupervisor::persistSchedState ()
             {
                 s["rel"]      = false;
                 s["fleet_ms"] = m_op_sched.start_fleet_ms;
+                // DE-0194: the synced fleet stamp bounds the restore -
+                // fleet_now ~ fat + downtime lets restoreSchedState drop
+                // a deadline that passed while de_comm was down
+                if (m_clock.clockQuality(nowMs()) >= 1)
+                    s["fat"] = m_clock.nowFleet(nowMs());
             }
             if (!stored.contains("sched") || stored["sched"] != s)
             {
@@ -528,7 +533,9 @@ void CSupervisor::persistSchedState ()
  *        parsed package file after the package and the binding are back.
  *        The absolute (fleet-ms) arm fires on the re-synced fleet clock;
  *        the relative fallback keeps its wall-clock deadline - left_ms
- *        minus the downtime, a passed window fires at once, never early.
+ *        minus the downtime. DE-0194: either arm whose deadline passed
+ *        by more than SV_OP_START_MAX_PAST_MS during the downtime is
+ *        dropped and journaled (a live START gets the same bound).
  */
 void CSupervisor::restoreSchedState (const Json_de& stored,
                                      const int64_t now)
@@ -542,29 +549,39 @@ void CSupervisor::restoreSchedState (const Json_de& stored,
         m_op_sched.run_id  = s.value("run", "");
         m_op_sched.mission = s.value("mis", "");
         m_op_sched.sender  = s.value("sender", "");
-        if (s.value("rel", false))
+        const int64_t at      = s.value("at", (int64_t) 0);
+        const int64_t down_ms = (at > 0)
+            ? std::max<int64_t>(0,
+                    ((int64_t) std::time(nullptr) - at) * 1000)
+            : 0;
+        // DE-0194: a live START refuses a t_start more than
+        // SV_OP_START_MAX_PAST_MS in the past - a restored one gets the
+        // same bound across the downtime, or a long-dead schedule would
+        // fire at once on boot
+        const SvOpSchedRestore r =
+            svOpRestoreSched(s.value("rel", false),
+                             s.value("left_ms", (int64_t) 0),
+                             s.value("fleet_ms", (int64_t) 0),
+                             s.value("fat", (int64_t) 0),
+                             down_ms);
+        if (!r.keep)
         {
-            const int64_t saved_left = s.value("left_ms", (int64_t) 0);
-            const int64_t at         = s.value("at", (int64_t) 0);
-            const int64_t down_ms    = (at > 0)
-                ? std::max<int64_t>(0,
-                        ((int64_t) std::time(nullptr) - at) * 1000)
-                : 0;
-            const int64_t left = std::max<int64_t>(0, saved_left - down_ms);
+            journalAppend("fleet START " + m_op_sched.run_id +
+                          " schedule dropped: " +
+                          (r.why.empty() ? "no deadline" : r.why));
+            m_op_sched = decltype(m_op_sched){};
+            return;
+        }
+        if (r.relative)
+        {
             m_op_sched.relative        = true;
             m_op_sched.start_fleet_ms  = 0;
-            m_op_sched.fire_at_mono_ms = now + left;
+            m_op_sched.fire_at_mono_ms = now + r.left_ms;
         }
         else
         {
-            const int64_t fleet_ms = s.value("fleet_ms", (int64_t) 0);
-            if (fleet_ms <= 0)
-            {
-                m_op_sched = decltype(m_op_sched){};
-                return;
-            }
             m_op_sched.relative        = false;
-            m_op_sched.start_fleet_ms  = fleet_ms;
+            m_op_sched.start_fleet_ms  = r.fleet_ms;
             m_op_sched.fire_at_mono_ms = 0;
         }
         m_op_sched.active = true;

@@ -27,6 +27,7 @@
  *   {a:"grant", run, grant:"<id>", st, why?, left_s?, uses_left?} (P4F-05)
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -230,6 +231,64 @@ inline SvOpStartDecision svOpScheduleStart (
     d.wait_ms = rel;
     d.why = "start relative (no fleet time)";
     return d;
+}
+
+// ---------------------------------------------------------------------------
+// DE-0194: the boot-restore decision for a persisted schedule (pure - the
+// test pins every branch)
+// ---------------------------------------------------------------------------
+
+struct SvOpSchedRestore
+{
+    bool        keep = false;
+    bool        relative = false;
+    int64_t     left_ms = 0;      // relative: remaining wait (0 = fire now)
+    int64_t     fleet_ms = 0;     // absolute: the deadline to re-arm
+    std::string   why;            // journal note when the restore is dropped
+};
+
+/**
+ * Decide whether a persisted fleet START survives a restart (DE-0194).
+ * A live START refuses a t_start more than SV_OP_START_MAX_PAST_MS in
+ * the past - a restored one gets the same bound, measured across the
+ * downtime:
+ *  - relative arm: left_ms shrank by the wall-clock downtime; a deadline
+ *    that passed by more than MAX_PAST is stale -> drop
+ *  - absolute arm: boundable only when the save rode a synced fleet
+ *    stamp (saved_fleet_ms > 0); fleet_now ~ saved + downtime, and a
+ *    deadline more than MAX_PAST behind it is stale -> drop. Without a
+ *    stamp the arm is kept, unbounded (pre-fix files, unsynced save)
+ */
+inline SvOpSchedRestore svOpRestoreSched (
+    const bool     relative,
+    const int64_t  saved_left_ms,
+    const int64_t  fleet_ms,
+    const int64_t  saved_fleet_ms,
+    const int64_t  down_ms)
+{
+    SvOpSchedRestore r;
+    if (relative)
+    {
+        if (down_ms - saved_left_ms > SV_OP_START_MAX_PAST_MS)
+        {
+            r.why = "restored t_start stale";
+            return r;
+        }
+        r.keep     = true;
+        r.relative = true;
+        r.left_ms  = std::max<int64_t>(0, saved_left_ms - down_ms);
+        return r;
+    }
+    if (fleet_ms <= 0) return r;
+    if (saved_fleet_ms > 0 &&
+        saved_fleet_ms + down_ms - fleet_ms > SV_OP_START_MAX_PAST_MS)
+    {
+        r.why = "restored t_start stale";
+        return r;
+    }
+    r.keep     = true;
+    r.fleet_ms = fleet_ms;
+    return r;
 }
 
 // ---------------------------------------------------------------------------

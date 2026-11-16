@@ -3946,14 +3946,17 @@ void CSupervisorCore::beginAllocation (const SvTemplate& tmpl,
     }
 
     // instance_key/aid - byte-identical derivation on every participant:
-    //   aid = sha256-16("<mission>|<mission>|<eid|0>")
+    //   aid = sha256-16("<run id>|<mission>|<mission>|<eid|0>")
+    // the run id scopes the aid (D8): a second run of the same package
+    // must not find a previous run's state and skip the bid
     std::string eid = "0";
     if (ctx.contains("event") && ctx["event"].is_object() &&
         ctx["event"].contains("id") && ctx["event"]["id"].is_string())
         eid = ctx["event"]["id"].get<std::string>();
     const std::string instance_key = tmpl.id + "|" + eid;
     const std::string aid =
-        svSha256Hex(tmpl.id + "|" + instance_key).substr(7, 16);
+        svSha256Hex(m_run_id + "|" + tmpl.id + "|" + instance_key)
+            .substr(7, 16);
 
     SvCommand c;
     c.kind = SvCmdKind::ALLOC_BEGIN;

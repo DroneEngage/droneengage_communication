@@ -263,7 +263,9 @@ static-location-policy: $(SLOC_TARGET)
 $(SLOC_TARGET): $(SLOC_TEST_SOURCES) $(SLOC_SOURCES) $(SRCDIR)/de_broker/de_static_location_policy.hpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -o $@ $(SLOC_TEST_SOURCES) $(SLOC_SOURCES)
 
-$(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(SV_CORE_TEST_OBJECTS)
+# MP-0435 (D8): the core test drives CSvAlloc end to end (two runs, one
+# table) so it links the alloc objects the alloc target already builds
+$(SV_CORE_TARGET): $(SV_OBJECTS) $(INST_OBJECTS) sv_sep.o $(EXPR_OBJECTS) $(GEO_OBJECTS) sv_package_io.o sv_launch_decide_t.o sv_launch_grant_t.o $(ALLOC_OBJECTS) $(SV_CORE_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lcrypto
 
 $(SV_PKG_TARGET): $(SV_PKG_OBJECTS) sv_launch_decide_t.o sv_launch_grant_t.o geo_core_lg.o $(SV_PKG_TEST_OBJECTS)

@@ -17,6 +17,7 @@
 #include "../de_mission_supervisor/sv_commands.hpp"
 #include "../de_mission_supervisor/sv_package_model.hpp"
 #include "../de_mission_supervisor/sv_core.hpp"
+#include "../de_mission_supervisor/alloc/sv_alloc.hpp"
 
 using namespace de::mission_supervisor;
 using Json = nlohmann::json;
@@ -4980,6 +4981,169 @@ bool test_p4a11_no_alloc_activation_after_op_end ()
 }
 
 
+// D8: an allocated template on the event-less op.start trigger - the
+// allocation id must differ between two runs of the same package.
+static const char* TEST_PACKAGE_D8 = R"json(
+{
+  "schema": "de.package/2.3",
+  "op": "alloc_op",
+  "role": "scout",
+  "vehicle": { "type": "copter" },
+  "requires": [],
+  "area": [[30.0, 31.0], [30.01, 31.0], [30.01, 31.01], [30.0, 31.01]],
+  "params": {},
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.1,31.1,50] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": { "type": "manual" },
+      "priority": 0,
+      "segment": { "start": 1, "end": 4 },
+      "end_state": "hold",
+      "end_backstop": { "timeout": 300, "then": "rtl" }
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "w",   "kind": "nav.wp" },
+    { "seq": 2, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 3, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 4, "mission": "main", "step": "end", "kind": "end.guard" }
+  ],
+  "templates": {
+    "survey_zone": {
+      "trigger": { "type": "op.start" },
+      "priority": 5,
+      "precheck": [],
+      "approval": "auto",
+      "allocate": { "policy": "partition", "split": "strips",
+                    "region": "${op.area}", "max_n": 3,
+                    "bid_window_s": 1 },
+      "gen": { "type": "survey",
+               "params": { "region": "${alloc.sector}", "alt": 40 } },
+      "each_point": { "actions": [] },
+      "post_items": [
+        { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+        { "c": 17, "ft": 3, "mv": [0,0,0,0,0,0,0] }
+      ],
+      "post_rows": [
+        { "seq": 1, "mission": "survey_zone", "step": "end", "kind": "end.hold" },
+        { "seq": 2, "mission": "survey_zone", "step": "end", "kind": "end.contingency" },
+        { "seq": 3, "mission": "survey_zone", "step": "end", "kind": "end.guard" }
+      ],
+      "end_state": "hold",
+      "end_backstop": { "timeout": 120, "then": "rtl" }
+    }
+  },
+  "events": {},
+  "handlers": {},
+  "hash": "sha256:0000"
+})json";
+
+
+// D8: two runs of the same package with a template that has no event id
+// both bid and allocate. Before the fix the aid was "<mid>|<mid>|<eid|0>"
+// in every run - the second run's begin found the first run's state with
+// own_bid set and never bid again.
+bool test_d8_alloc_aid_run_scoped ()
+{
+    std::cout << "Testing: D8 alloc aid carries the run id..." << std::endl;
+
+    // stands in for the IO layer's m_alloc: the table is not reset
+    // between runs, so a re-used aid hits the own_bid guard
+    alloc::CSvAlloc table;
+    std::vector<Json> published;
+    std::vector<Json> activations;
+    alloc::SvAllocHooks hooks;
+    hooks.inst_ctx = [] (const Json&)
+    {
+        return Json{{"event", nullptr}, {"target", nullptr},
+                    {"self", Json{{"pos", Json::array({30.0, 31.0, 42.0})},
+                                  {"bat", 80}, {"party", "u1"}}},
+                    {"op", Json{{"area", Json::array({Json::array({30.0, 31.0}),
+                                                     Json::array({30.01, 31.0}),
+                                                     Json::array({30.01, 31.01}),
+                                                     Json::array({30.0, 31.01})})},
+                                {"params", Json::object()}}}};
+    };
+    hooks.alt_layers = [] () { return Json{{"base", 40.0}, {"step", 20.0}}; };
+    hooks.publish = [&published] (const std::string& n, const Json& p)
+    {
+        published.push_back(Json{{"n", n}, {"p", p}});
+    };
+    // the activated sector reports itself as the active mission so the
+    // CLAIMED state's retry path does not fire a second activate
+    std::string active_instance;
+    hooks.active_mission = [&active_instance] () { return active_instance; };
+    hooks.activate = [&activations, &active_instance] (
+                         const std::string& mid, const Json& event,
+                         const Json& alloc_ctx, const std::string&)
+    {
+        activations.push_back(Json{{"mid", mid}, {"alloc", alloc_ctx}});
+        std::string eid = "0";
+        if (event.is_object() && event.contains("id") &&
+            event["id"].is_string())
+            eid = event["id"].get<std::string>();
+        active_instance = mid + "|" + eid;
+        return std::vector<SvCommand>{};
+    };
+    hooks.self_party = [] () { return std::string("u1"); };
+    hooks.flight_capable = [] () { return true; };
+    table.bind(hooks);
+
+    auto countPublished = [&published] (const std::string& n)
+    {
+        int c = 0;
+        for (const Json& e : published) if (e["n"] == n) ++c;
+        return c;
+    };
+    auto feedBegin = [&] (const Json& begin, const int64_t now_ms)
+    {
+        std::vector<SvCommand> acmds;
+        table.onBegin(begin.value("aid", ""), "survey_zone", begin["event"],
+                      begin["alloc"], begin.value("cur_prio", 0),
+                      begin.value("idle", false), now_ms, acmds);
+        // sole bidder: the coordinator publishes + accepts its own
+        // assign at window (1 s) + coord delay (1 s)
+        table.onTick(now_ms + 2000, acmds);
+    };
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_D8)));
+
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    Json begin1(nullptr);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::ALLOC_BEGIN) begin1 = c.payload;
+    ASSERT_TRUE(begin1.is_object());
+    const std::string aid1 = begin1.value("aid", "");
+    ASSERT_FALSE(aid1.empty());
+    feedBegin(begin1, 1000);
+    ASSERT_EQ(countPublished("sys.alloc.bid"), 1);
+    ASSERT_EQ(activations.size(), 1u);
+
+    sv.onStop();
+    sv.onPackageLoaded(svPackageFromJson(Json::parse(TEST_PACKAGE_D8)));
+    cmds = sv.onStart("run-2", 5000);
+    Json begin2(nullptr);
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::ALLOC_BEGIN) begin2 = c.payload;
+    ASSERT_TRUE(begin2.is_object());
+    const std::string aid2 = begin2.value("aid", "");
+    ASSERT_FALSE(aid2.empty());
+    feedBegin(begin2, 5000);
+    ASSERT_EQ(countPublished("sys.alloc.bid"), 2);   // run 2 bids again
+    ASSERT_EQ(activations.size(), 2u);               // and allocates again
+    ASSERT_TRUE(aid2 != aid1);                       // the aid is run-scoped
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p4b04_template_lifecycle ()
 {
     std::cout << "Testing: P4B-04 template gate -> instantiate -> preempt "
@@ -6353,6 +6517,7 @@ int main ()
 
     if (!test_p4b04_template_lifecycle())         return 1;
     if (!test_p4b04_persist())                    return 1;
+    if (!test_d8_alloc_aid_run_scoped())          return 1;
 
     if (!test_p4b09_launch_gate())                return 1;
     if (!test_p4b09_action_gate())                return 1;

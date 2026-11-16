@@ -4190,6 +4190,12 @@ static int svJsonInt (const Json_de& j, const char* key, const int def)
     return j.contains(key) && j[key].is_number() ? j[key].get<int>() : def;
 }
 
+// same for 64-bit fields (mono + fleet stamps cross 2^31 on long ops)
+static int64_t svJsonInt64 (const Json_de& j, const char* key, const int64_t def)
+{
+    return j.contains(key) && j[key].is_number() ? j[key].get<int64_t>() : def;
+}
+
 
 SvResyncDecision de::mission_supervisor::svDecideResync (
         const SvPackage& pkg, const Json_de& saved,
@@ -4368,8 +4374,8 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
                 e.name    = se.value("n", "");
                 e.source_party = se.value("src", "");
                 e.role    = se.value("role", "");
-                e.at_ms   = svJsonInt(se, "at", 0);
-                e.fleet_time_ms = svJsonInt(se, "t", 0);
+                e.at_ms   = svJsonInt64(se, "at", 0);
+                e.fleet_time_ms = svJsonInt64(se, "t", 0);
                 e.target_id     = se.value("tgt", "");
                 e.envelope_id   = se.value("eid", "");
                 e.rl    = se.value("rl", "");       // P4F-05

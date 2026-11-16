@@ -4786,6 +4786,41 @@ static bool test_p4a11_persist ()
 }
 
 
+// D12 (MP-0439): the run file's seen[] rows carry 64-bit times - a fleet
+// stamp above 2^31 ms must survive save + restore intact, not truncate
+// through a 32-bit reader
+static bool test_d12_restore_int64_times ()
+{
+    std::cout << "Testing: D12 restore - 64-bit seen times..." << std::endl;
+
+    const int64_t big_at_ms    = 3000000000LL;   // > 2^31 mono ms
+    const int64_t big_fleet_ms = 4000000000LL;   // > 2^31 fleet ms
+
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv.onStart("run-1", 1000);
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = big_fleet_ms;
+        sv.onEvent("ev.alert", Json::object(), "u1", big_at_ms, meta);
+        const Json_de j = sv.serializeRunState(nullptr, 1700000000, big_at_ms);
+        ASSERT_TRUE(j.contains("seen") && j["seen"].is_array() &&
+                    j["seen"].size() == 1u);
+        ASSERT_EQ(j["seen"][0]["at"].get<int64_t>(), big_at_ms);
+        ASSERT_EQ(j["seen"][0]["t"].get<int64_t>(),  big_fleet_ms);
+
+        CSupervisorCore sv2;
+        sv2.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
+        sv2.onRestoreRun(j, "auto", true, true, 1, "", big_at_ms + 1000);
+        ASSERT_EQ(sv2.eventSeen().size(), 1u);
+        ASSERT_EQ(sv2.eventSeen()[0].at_ms, big_at_ms);
+        ASSERT_EQ(sv2.eventSeen()[0].fleet_time_ms, big_fleet_ms);
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // ------------------------------------------------------------------ P4B-04
 
 // the fake ctx provider (world-model target + vehicle snapshot) the
@@ -6283,6 +6318,7 @@ int main ()
     if (!test_p4a11_peer_lost())                  return 1;
     if (!test_p4a11_fleet_comm_lost())            return 1;
     if (!test_p4a11_persist())                    return 1;
+    if (!test_d12_restore_int64_times())          return 1;
 
     if (!test_p4b04_template_lifecycle())         return 1;
     if (!test_p4b04_persist())                    return 1;

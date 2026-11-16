@@ -1371,6 +1371,18 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             m_core.setDefaultNavSpeed(ms["spd"].is_number()
                                       ? ms["spd"].get<double>() : 0.0);
         }
+        // D4: the FC failsafe report - READY/STATUS surface it so the
+        // GCS can flag a disabled FS_GCS_ENABLE before an upload
+        if (ms.contains("fs"))
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_nav_fs = ms["fs"];
+        }
+        if (ms.contains("warn") && ms["warn"].is_array())
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_lock);
+            m_nav_fs_warn = ms["warn"];
+        }
         resyncOnHello();   // P2-11: a waiting re-sync sends its check now
         navRestartRecheck(ms);   // MP-0212: module restart re-check
         return;

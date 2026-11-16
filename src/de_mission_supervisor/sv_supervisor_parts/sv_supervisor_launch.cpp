@@ -83,6 +83,12 @@ Json_de CSupervisor::launchStatusBlock (const int64_t now) const
     }
     if (!m_launch_last_refusal.empty())
         j["last_refusal"] = m_launch_last_refusal;
+    // D4: the FC failsafe report (nav hello + preflight results);
+    // absent until the adapter reports, warn absent when empty
+    if (!m_nav_fs.is_null())
+        j["fs"] = m_nav_fs;
+    if (!m_nav_fs_warn.empty())
+        j["warn"] = m_nav_fs_warn;
     return j;
 }
 
@@ -394,8 +400,14 @@ bool CSupervisor::standbyPreflightResult (const int nav_id, const bool ok,
         }
         journalAppend("STANDBY_NOT_READY " + joined);
     }
+    // D4: the preflight result also reports the FC failsafe params +
+    // the degraded-but-not-refusing warnings
+    if (ms.contains("fs"))
+        m_nav_fs = ms["fs"];
+    if (ms.contains("warn") && ms["warn"].is_array())
+        m_nav_fs_warn = ms["warn"];
     m_standby_ready   = ok;
     m_standby_reasons = reasons;
-    m_status_dirty    = true;   // ready/reasons/age_s moved
+    m_status_dirty    = true;   // ready/reasons/age_s/fs moved
     return true;
 }

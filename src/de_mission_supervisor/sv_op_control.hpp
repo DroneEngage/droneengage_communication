@@ -299,16 +299,26 @@ inline SvOpRevoke svOpParseRevoke (const Json_de& cmd)
  * P4F-05: `site_auto_launch` <0 keeps the field absent (legacy shape);
  * `launch` is the {has_envelope, envelope_hash} block for a role with a
  * launch envelope (null keeps it absent).
+ * D4: `fs` is the FC failsafe report {gcs,thr,bl,bc} from the nav
+ * adapter (null keeps it absent); `warn` carries degraded-but-not-
+ * refusing warnings such as "gcs failsafe not verified" (empty keeps it
+ * absent). A "clean" ready has `fs.gcs != 0` and no warn entries.
  */
 inline Json_de svOpReplyReady (const std::string& run, const std::string& hash,
                                const int site_auto_launch = -1,
-                               const Json_de& launch = Json_de(nullptr))
+                               const Json_de& launch = Json_de(nullptr),
+                               const Json_de& fs = Json_de(nullptr),
+                               const Json_de& warn = Json_de(nullptr))
 {
     Json_de j{{"a", "ready"}, {"run", run}, {"hash", hash}};
     if (site_auto_launch >= 0)
         j["site_auto_launch"] = (site_auto_launch != 0);
     if (launch.is_object())
         j["launch"] = launch;
+    if (fs.is_object())
+        j["fs"] = fs;
+    if (warn.is_array() && !warn.empty())
+        j["warn"] = warn;
     return j;
 }
 

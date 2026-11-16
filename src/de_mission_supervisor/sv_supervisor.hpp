@@ -877,6 +877,11 @@ class CSupervisor
 
         int         m_io_nav_counter = 100000;  // supervisor-owned nav ids
 
+        /// D4: the FC failsafe report - {gcs,thr,bl,bc} from the nav
+        /// hello + preflight results; null until the adapter reports
+        Json_de     m_nav_fs;
+        Json_de     m_nav_fs_warn = Json_de::array(); // wire: string[]
+
         // last nav-adapter "mode" status (armed gate for start, P2-05)
         bool        m_nav_hello_seen = false;
         bool        m_last_armed = false;

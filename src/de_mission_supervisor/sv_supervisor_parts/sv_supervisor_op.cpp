@@ -104,6 +104,7 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
         // P4F-04 wire: ready carries the site switch + (for a launch
         // role) the envelope fingerprint the GCS binds its grant to
         Json_de launch = Json_de(nullptr);
+        Json_de fs = Json_de(nullptr), warn = Json_de(nullptr);
         int site_auto_launch = -1;
         if (ok)
         {
@@ -112,9 +113,11 @@ void CSupervisor::opPrepareDone (const bool ok, const std::string& why)
             if (m_core.hasPackage() && m_core.hasLaunchEnvelope())
                 launch = {{"has_envelope", true},
                           {"envelope_hash", m_core.launchEnvelopeHash()}};
+            fs = m_nav_fs; warn = m_nav_fs_warn;
         }
         opReply(sender, ok ? svOpReplyReady(run, hash,
-                                          site_auto_launch, launch)
+                                          site_auto_launch, launch,
+                                          fs, warn)
                            : svOpReplyFail(run, why));
     }
 }

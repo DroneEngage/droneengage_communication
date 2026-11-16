@@ -708,6 +708,32 @@ void smTestPersistRoundTrip ()
     CHECK_TRUE(bad.states().empty());
 }
 
+// DE-0195: the reboot downtime counts toward every restored stamp - a
+// bid window that lapsed while down is in the past at boot, not given
+// the downtime extra
+void smTestPersistDowntime ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 3000, cmds);
+    // begin at mono 3000, serialized at 4000 -> b_age = 1000
+    const Json saved = h.alloc.stateJson(4000);
+
+    // 46 s of downtime: the stamp is 47 s old at the restore - the bid
+    // window (seconds) is far in the past
+    alloc::CSvAlloc back;
+    back.restoreState(saved, 50000, 46000);
+    const alloc::SvAllocState& r = back.states().at("a1");
+    CHECK_TRUE(r.begin_ms == 3000);                 // 50000 - (1000 + 46000)
+
+    // without the downtime the same file restores the stamp at 49000 -
+    // the deadline sits ahead and the row gets the downtime extra
+    alloc::CSvAlloc back2;
+    back2.restoreState(saved, 50000);
+    CHECK_TRUE(back2.states().at("a1").begin_ms == 49000);
+}
+
 // D7 (MP-0434): a run start resets the table - reset() empties live
 // and terminal states alike
 void smTestResetEmptiesTable ()
@@ -732,6 +758,7 @@ int smMain ()
     smTestDoneStatesShedAtCap();
     smTestResetEmptiesTable();
     smTestPersistRoundTrip();
+    smTestPersistDowntime();
     smTestForeignAssignAndNotSelected();
     smTestClaimConflict();
     smTestReplacement();

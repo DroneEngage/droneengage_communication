@@ -449,10 +449,20 @@ void CSupervisor::restoreIoRunState (const Json_de& saved)
 {
     const int64_t now = nowMs();
     std::lock_guard<std::recursive_mutex> lock(m_lock);
+    // DE-0195: the run file's own unix stamp ("t") dates the save - the
+    // reboot downtime counts toward every restored timer, or a deadline
+    // that passed while down gets the downtime extra
+    const int64_t at = (saved.contains("t") && saved["t"].is_number())
+                     ? saved["t"].get<int64_t>() : 0;
+    const int64_t down_ms = (at > 0)
+        ? std::max<int64_t>(0,
+              ((int64_t) std::time(nullptr) - at) * 1000)
+        : 0;
     if (saved.contains("alloc") && saved["alloc"].is_array())
-        m_alloc.restoreState(saved["alloc"], (uint64_t) now);
+        m_alloc.restoreState(saved["alloc"], (uint64_t) now,
+                             (uint64_t) down_ms);
     if (saved.contains("appr") && saved["appr"].is_object())
-        m_approval.restoreState(saved["appr"], now);
+        m_approval.restoreState(saved["appr"], now, down_ms);
 }
 
 

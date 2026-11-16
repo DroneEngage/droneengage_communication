@@ -180,8 +180,11 @@ class CSvApproval
          * self-resolves on the first tick after the restore.
          */
         Json_de stateJson (const int64_t now_ms) const;
-        /// rebuild the table from stateJson() output (clears first)
-        void restoreState (const Json_de& saved, const int64_t now_ms);
+        /// rebuild the table from stateJson() output (clears first).
+        /// down_ms is the reboot downtime, counted toward every stamp
+        /// (DE-0195)
+        void restoreState (const Json_de& saved, const int64_t now_ms,
+                           int64_t down_ms = 0);
 
         const SvApprovalRequest* find (const std::string& req) const;
         bool empty () const { return m_pending.empty(); }

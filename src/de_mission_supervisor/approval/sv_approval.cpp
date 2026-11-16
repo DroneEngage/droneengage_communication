@@ -196,16 +196,20 @@ Json_de CSvApproval::stateJson (const int64_t now_ms) const
 }
 
 
-void CSvApproval::restoreState (const Json_de& saved, const int64_t now_ms)
+void CSvApproval::restoreState (const Json_de& saved, const int64_t now_ms,
+                                const int64_t down_ms)
 {
     clear();
     if (!saved.is_object()) return;
-    const auto raised_from_age = [now_ms](const Json_de& j) -> int64_t
+    // DE-0195: the reboot downtime folds into every stamp - a request
+    // whose timeout or veto window passed while down is expired at boot
+    const auto raised_from_age = [now_ms, down_ms](const Json_de& j) -> int64_t
     {
         const int64_t age =
             (j.contains("r_age") && j["r_age"].is_number())
           ? j["r_age"].get<int64_t>() : 0;
-        return (age >= now_ms) ? 0 : now_ms - age;
+        const int64_t a = (age == 0) ? 0 : age + down_ms;
+        return (a >= now_ms) ? 0 : now_ms - a;
     };
     if (saved.contains("pend") && saved["pend"].is_array())
         for (const Json_de& j : saved["pend"])

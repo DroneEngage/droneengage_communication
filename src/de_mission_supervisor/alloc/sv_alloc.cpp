@@ -363,10 +363,13 @@ uint64_t svAgeMs (const uint64_t t, const uint64_t now_ms)
     return (t == 0 || t >= now_ms) ? 0 : now_ms - t;
 }
 
-/// file age -> mono t on this boot's clock (0 age -> now)
-uint64_t svFromAgeMs (const uint64_t age, const uint64_t now_ms)
+/// file age -> mono t on this boot's clock (0 age -> now; down_ms is
+/// the reboot downtime folded into every real stamp - DE-0195)
+uint64_t svFromAgeMs (const uint64_t age, const uint64_t now_ms,
+                      const uint64_t down_ms = 0)
 {
-    return (age >= now_ms) ? 0 : now_ms - age;
+    const uint64_t a = (age == 0) ? 0 : age + down_ms;
+    return (a >= now_ms) ? 0 : now_ms - a;
 }
 
 uint64_t svJsonAge (const Json_de& j, const char* key)
@@ -422,7 +425,8 @@ Json_de CSvAlloc::stateJson (const uint64_t now_ms) const
 }
 
 
-void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms)
+void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms,
+                             const uint64_t down_ms)
 {
     m_states.clear();
     m_orphans.clear();
@@ -438,7 +442,8 @@ void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms)
         s.instance_key = strField(j, "key");
         s.event        = j.contains("ev")   ? j["ev"]   : Json_de();
         s.spec         = j.contains("spec") ? j["spec"] : Json_de();
-        s.begin_ms     = svFromAgeMs(svJsonAge(j, "b_age"), now_ms);
+        s.begin_ms     = svFromAgeMs(svJsonAge(j, "b_age"), now_ms,
+                                     down_ms);
         s.own_bid      = j.value("own", false);
         if (j.contains("bids") && j["bids"].is_object())
             for (auto it = j["bids"].begin(); it != j["bids"].end(); ++it)
@@ -447,9 +452,9 @@ void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms)
         s.assign       = j.contains("asg") ? j["asg"] : Json_de();
         s.assign_prec  = j.value("asg_prec", -1);
         s.assign_accept_ms =
-            svFromAgeMs(svJsonAge(j, "acc_age"), now_ms);
+            svFromAgeMs(svJsonAge(j, "acc_age"), now_ms, down_ms);
         s.assign_first_ms =
-            svFromAgeMs(svJsonAge(j, "first_age"), now_ms);
+            svFromAgeMs(svJsonAge(j, "first_age"), now_ms, down_ms);
         s.coord_published = j.value("coord", false);
         s.wait_logged_n   = j.value("wait_n", -1);
         if (j.contains("claims") && j["claims"].is_object())
@@ -469,7 +474,7 @@ void CSvAlloc::restoreState (const Json_de& saved, const uint64_t now_ms)
         s.outcome           = strField(j, "out");
         s.activate_attempts = j.value("tries", 0);
         s.last_activate_ms  =
-            svFromAgeMs(svJsonAge(j, "act_age"), now_ms);
+            svFromAgeMs(svJsonAge(j, "act_age"), now_ms, down_ms);
         if (m_states.size() >= C_MAX_STATES) break;
         m_states[aid] = s;
     }

@@ -289,6 +289,55 @@ static bool test_persist_roundtrip ()
     return true;
 }
 
+// DE-0195: the reboot downtime counts toward the deadlines - a request
+// whose timeout passed while down self-resolves on the first tick
+static bool test_persist_downtime ()
+{
+    CSvApproval q;
+    bool is_new = false;
+    // raised at mono 1000, serialized at 3000 -> r_age = 2000
+    q.raise(mkReq("req-1", SvApprovalKind::ACTIVATE,
+                  SvApprovalPolicy::OPERATOR, 1000, 120), is_new);
+    const Json_de saved = q.stateJson(3000);
+
+    // 119 s of downtime: the stamp is 121 s old at the restore, so the
+    // 120 s timeout already passed - the first tick denies by timeout
+    CSvApproval back;
+    back.restoreState(saved, 200000, 119000);
+    const SvApprovalRequest* br = back.find("req-1");
+    CHECK(br != nullptr);
+    CHECK(br->raised_ms == 79000);        // 200000 - (2000 + 119000)
+    std::vector<SvApprovalResolution> out;
+    back.tick(200000, out);
+    CHECK(out.size() == 1);
+    CHECK(out[0].outcome == SvApprovalOutcome::TIMEOUT);
+
+    // an AUTO_VETO row the same: the veto window that lapsed while down
+    // grants at once
+    CSvApproval v;
+    v.raise(mkReq("req-2", SvApprovalKind::LAUNCH,
+                  SvApprovalPolicy::AUTO_VETO, 2000, 30), is_new);
+    const Json_de vsaved = v.stateJson(3000);      // r_age = 1000
+    CSvApproval vback;
+    vback.restoreState(vsaved, 50000, 32000);      // stamp: 17000,
+    std::vector<SvApprovalResolution> vout;        // deadline 47000
+    vback.tick(50000, vout);
+    CHECK(vout.size() == 1);
+    CHECK(vout[0].outcome == SvApprovalOutcome::GRANTED);
+    CHECK(vout[0].by == "auto_with_veto");
+
+    // without the downtime the same file restores fresh - deadline
+    // 120 s ahead, nothing resolves
+    CSvApproval back2;
+    back2.restoreState(saved, 200000);
+    const SvApprovalRequest* br2 = back2.find("req-1");
+    CHECK(br2 != nullptr && br2->raised_ms == 198000);
+    std::vector<SvApprovalResolution> out2;
+    back2.tick(200000, out2);
+    CHECK(out2.empty());
+    return true;
+}
+
 static bool test_find_and_clear ()
 {
     CSvApproval q;
@@ -319,6 +368,7 @@ int main ()
         {"dedup",               test_dedup},
         {"status json",         test_status_json},
         {"persist roundtrip",   test_persist_roundtrip},
+        {"persist downtime",    test_persist_downtime},
         {"find + clear",        test_find_and_clear},
     };
     for (const auto& t : tests)

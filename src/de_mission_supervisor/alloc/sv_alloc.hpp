@@ -192,8 +192,10 @@ public:
      */
     Json_de stateJson (uint64_t now_ms) const;
     /// rebuild the table from stateJson() output (clears first; no
-    /// hooks fire - the restored rows resume through onTick)
-    void restoreState (const Json_de& saved, uint64_t now_ms);
+    /// hooks fire - the restored rows resume through onTick). down_ms
+    /// is the reboot downtime, counted toward every stamp (DE-0195)
+    void restoreState (const Json_de& saved, uint64_t now_ms,
+                       uint64_t down_ms = 0);
 
     /// P4B-07: the altitude layer our ACTIVE allocation holds (-1 =
     /// none) - the roster "al" field reports it while the sector flies

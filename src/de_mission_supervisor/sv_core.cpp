@@ -3688,6 +3688,23 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
                                        const char* reason,
                                        const std::string& approved_kind)
 {
+    if (!mission.hasSegment())
+    {
+        // D9: a nav mission with no FC segment cannot activate -
+        // upload-on-activate (P2-08) is not implemented. Report the
+        // fault and leave the lane free; the old flow parked the run
+        // in ACTIVATING with no command and no deadline.
+        cmds.push_back(SvCommand::journal("mission " + mission.id +
+                                          " has no FC segment - activation "
+                                          "refused (upload-on-activate "
+                                          "not implemented, P2-08)"));
+        cmds.push_back(SvCommand::error("mission " + mission.id +
+                                        " has no FC segment - "
+                                        "activation refused"));
+        cmds.push_back(SvCommand::status());
+        return;
+    }
+
     m_active_mission = mission.id;
     m_mission_state = SvMissionState::ACTIVATING;
     m_activation_no = ++m_activation_serial;
@@ -3709,15 +3726,6 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
                                       " (activation " + std::to_string(m_activation_no) +
                                       (reason != nullptr ? std::string(", ") + reason : "") +
                                       ")"));
-
-    if (!mission.hasSegment())
-    {
-        // segment-less missions upload on activate (P2-08)
-        cmds.push_back(SvCommand::journal("mission " + mission.id +
-                                          " has no FC segment - upload-on-activate "
-                                          "not implemented (P2-08)"));
-        return;
-    }
 
     // in-layout activation: jump to the segment start (never a *.hold -
     // the compiler guarantees segment.start is a NAV item). The FC must

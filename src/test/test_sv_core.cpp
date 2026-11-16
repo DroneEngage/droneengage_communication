@@ -337,6 +337,36 @@ bool test_nav_result_failure_faults ()
 }
 
 
+bool test_segless_mission_frees_lane ()
+{
+    std::cout << "Testing: nav mission with no FC segment refuses, lane stays free..." << std::endl;
+
+    // D9 (MP-0436): drop the op.start mission's segment - the package
+    // still parses, the activation is refused with a reported fault and
+    // the lane stays NONE so the next mission activates
+    Json j = Json::parse(TEST_PACKAGE);
+    j["missions"]["main"].erase("segment");
+    CSupervisorCore sv;
+    sv.onPackageLoaded(svPackageFromJson(j));
+
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 0);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(sv.activeMissionId(), "");
+
+    // the lane is free - an event-triggered mission activates next
+    cmds = sv.onEvent("ev.alert", Json::object(), "x", 100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+    ASSERT_EQ(sv.activeMissionId(), "alert");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_event_latch ()
 {
     std::cout << "Testing: event latch (D5) semantics..." << std::endl;
@@ -6230,6 +6260,7 @@ int main ()
     if (!test_index_lookups())             return 1;
     if (!test_engine_transitions())        return 1;
     if (!test_nav_result_failure_faults()) return 1;
+    if (!test_segless_mission_frees_lane()) return 1;
     if (!test_event_latch())               return 1;
     if (!test_p206_decide_hold())               return 1;
     if (!test_p206_gate_release())              return 1;

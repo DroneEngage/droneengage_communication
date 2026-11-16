@@ -88,6 +88,18 @@ void CSvAlloc::onBegin (const std::string& aid,
     {
         if (m_states.size() >= C_MAX_STATES)
         {
+            // D7: a full table sheds terminal states first - a fresh
+            // allocation must never lose to a DONE row kept for
+            // diagnostics. A table full of live states still refuses.
+            for (auto it = m_states.begin(); it != m_states.end();)
+            {
+                if (it->second.phase == SvAllocPhase::DONE)
+                    it = m_states.erase(it);
+                else ++it;
+            }
+        }
+        if (m_states.size() >= C_MAX_STATES)
+        {
             journalLine("ALLOC_ERR", "alloc begin dropped (state cap): " + aid);
             return;
         }

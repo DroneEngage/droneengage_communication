@@ -613,10 +613,66 @@ void smTestFallbackWaitsForCap ()
     CHECK_TRUE(h.alloc.states().at("a1").phase != alloc::SvAllocPhase::BIDDING);
 }
 
+// D7 (MP-0434): a table full of DONE states sheds them for a fresh
+// begin - 40 sequential allocations all begin and finish; the cap only
+// refuses when every state is live
+void smTestDoneStatesShedAtCap ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    for (int i = 0; i < 40; ++i)
+    {
+        const std::string aid = "a" + std::to_string(i);
+        h.alloc.onBegin(aid, "search", AllocHarness::triggerEvent(),
+                        AllocHarness::spec(), 0, true, 1000 + i, cmds);
+        // a dropped begin never bids - the count proves each one ran
+        CHECK_TRUE(h.publishedCount("sys.alloc.bid") == i + 1);
+        // a foreign assign that does not select us ends the instance
+        h.alloc.onEnvelope("sys.alloc.assign", assignFor(aid, "u9", 1),
+                           1100 + i, cmds);
+        const auto it = h.alloc.states().find(aid);
+        CHECK_TRUE(it != h.alloc.states().end());
+        if (it != h.alloc.states().end())
+            CHECK_TRUE(it->second.phase == alloc::SvAllocPhase::DONE);
+    }
+    CHECK_TRUE(h.journaled("ALLOC_ERR") == false);
+    CHECK_TRUE(h.alloc.states().size() <= 32);
+    // live states are never shed: fill the table with unfinished begins
+    // and the next one still refuses at the cap
+    AllocHarness h2;
+    for (int i = 0; i < 40; ++i)
+    {
+        const std::string aid = "b" + std::to_string(i);
+        h2.alloc.onBegin(aid, "search", AllocHarness::triggerEvent(),
+                         AllocHarness::spec(), 0, true, 2000 + i, cmds);
+    }
+    CHECK_TRUE(h2.publishedCount("sys.alloc.bid") == 32);
+    CHECK_TRUE(h2.journaled("ALLOC_ERR"));
+}
+
+// D7 (MP-0434): a run start resets the table - reset() empties live
+// and terminal states alike
+void smTestResetEmptiesTable ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 3000, cmds);
+    h.alloc.onEnvelope("sys.alloc.assign", assignFor("a1", "u9", 1),
+                       3100, cmds);
+    h.alloc.onBegin("a2", "search", AllocHarness::triggerEvent(),
+                    AllocHarness::spec(), 0, true, 3200, cmds);
+    CHECK_TRUE(h.alloc.states().size() == 2);
+    h.alloc.reset();
+    CHECK_TRUE(h.alloc.states().empty());
+}
+
 int smMain ()
 {
     const int before = g_failures;
     smTestBidAssignClaim();
+    smTestDoneStatesShedAtCap();
+    smTestResetEmptiesTable();
     smTestForeignAssignAndNotSelected();
     smTestClaimConflict();
     smTestReplacement();

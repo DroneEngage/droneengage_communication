@@ -347,9 +347,30 @@ static void test_classify ()
     check(deClassify(1091, false, cfg) == DeOutClass::CRITICAL, "1091 -> critical");
     check(deClassify(1094, false, cfg) == DeOutClass::CRITICAL, "1094 -> critical");
     check(deClassify(1002, false, cfg) == DeOutClass::LATEST_WINS, "gps -> latest_wins");
-    check(deClassify(1092, false, cfg) == DeOutClass::LATEST_WINS,
-          "1092 latest_wins by table (bus overrides to critical)");
     check(deClassify(1020, false, cfg) == DeOutClass::MUST_DELIVER, "default must_deliver");
+
+    // D15 (MP-0442): the mission range on one cited table - 1085-1089
+    // must_deliver, the fleet-bus types 1090-1094 all critical (1092
+    // included: the bus forces critical and a dropped heartbeat reads
+    // as a lost peer under congestion)
+    const int mt[] = {1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094};
+    const DeOutClass want[] = {
+        DeOutClass::MUST_DELIVER,   // 1085 package upload
+        DeOutClass::MUST_DELIVER,   // 1086 supervisor action
+        DeOutClass::MUST_DELIVER,   // 1087 supervisor status
+        DeOutClass::MUST_DELIVER,   // 1088 supervisor journal
+        DeOutClass::MUST_DELIVER,   // 1089 unit capabilities
+        DeOutClass::CRITICAL,       // 1090 event
+        DeOutClass::CRITICAL,       // 1091 event ack
+        DeOutClass::CRITICAL,       // 1092 roster
+        DeOutClass::CRITICAL,       // 1093 world
+        DeOutClass::CRITICAL,       // 1094 op control
+    };
+    for (size_t i = 0; i < sizeof(mt) / sizeof(mt[0]); ++i)
+    {
+        const std::string name = "mt " + std::to_string(mt[i]) + " class";
+        check(deClassify(mt[i], false, cfg) == want[i], name.c_str());
+    }
 }
 
 

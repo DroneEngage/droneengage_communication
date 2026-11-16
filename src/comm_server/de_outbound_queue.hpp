@@ -93,11 +93,17 @@ struct DeOutboundConfig
     size_t max_bytes = 1048576;
     size_t max_messages = 4096;
     size_t critical_max_messages = 512;
-    std::set<int> critical_message_types {1008, 1084, 1090, 1091, 1093, 1094};
-    // copy of droneengage_server server.config latest_wins_message_types
+    // the one cited class table (PROTOCOL.md "de_comm send classes"):
+    // the fleet-bus types 1090-1094 are all critical - 1092 rides the
+    // critical lane on the bus path (a dropped heartbeat reads as a
+    // lost peer under congestion); on the server it is latest_wins
+    std::set<int> critical_message_types {1008, 1084, 1090, 1091, 1092,
+        1093, 1094};
+    // copy of droneengage_server server.config latest_wins_message_types,
+    // minus 1092 (see critical_message_types)
     std::set<int> latest_wins_message_types {1002, 1003, 1036, 1043, 1053,
         1059, 1078, 1083, 2022, 6001, 6502, 6503, 6506, 6507, 6508, 6510,
-        6516, 6520, 6529, 6535, 1092};
+        6516, 6520, 6529, 6535};
     std::set<int> coalesce_message_types {1002, 1003, 1036, 1053, 1059,
         6510, 6520, 6529, 6535};
     int64_t window_ms = 1000;

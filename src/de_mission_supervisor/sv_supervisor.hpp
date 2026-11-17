@@ -983,7 +983,9 @@ class CSupervisor
 
         std::thread m_tick_thread;
         std::atomic<bool> m_tick_exit {false};
-        bool        m_initialized = false;
+        // MP-0467/MP-0468: the tick thread reads this in onTick while
+        // init() is still writing it - plain bool is a TSan data race
+        std::atomic<bool> m_initialized {false};
 };
 
 } // namespace mission_supervisor

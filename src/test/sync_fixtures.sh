@@ -46,3 +46,7 @@ echo "synced sep_vectors.json -> $DST"
 # set.cam_trigg / lane-action / mid-lane-resume behaviour.
 cp "$WEBCLIENT/src/js/core/mission/test/__golden__"/pattern_survey_concave_terrain.pkg.json "$DST"/pattern_survey_concave_terrain.pkg.json
 echo "synced pattern_survey_concave_terrain.pkg.json -> $DST"
+# P4F-05: the launch-envelope package golden (de_pkg <-> compile.ts);
+# test_sv_package reads this fixture for the launch-auth checks.
+cp "$WEBCLIENT/src/js/core/mission/test/__golden__"/launch_envelope.pkg.json "$DST"/launch_envelope.pkg.json
+echo "synced launch_envelope.pkg.json -> $DST"

@@ -1,5 +1,13 @@
 
+option(DE_SIM_BUILD "Also build de_comm_sim, the sim-mode communicator" OFF)
+
 file(GLOB folder_src "./*.cpp")
+# main_sim.cpp is the sim-only entry point; the production file list must
+# not see it (its DE_EXPECT_SIM(true) marks the boundary if it is).
+# The glob may store the path in a form list(REMOVE_ITEM) does not match
+# literally, so filter on the file name suffix.
+list(FILTER folder_src EXCLUDE REGEX "main_sim\\.cpp$")
+file(GLOB folder_de_sim "./de_common/de_sim/*.cpp")
 file(GLOB folder_helpers "./de_common/helpers/*.cpp")
 file(GLOB folder_de_common "./de_common/de_databus/*.cpp")
 file(GLOB folder_common "./comm_server/*.cpp")
@@ -47,12 +55,30 @@ else()
 
 add_executable( OUTPUT_BINARY ${files})
 
-set_target_properties( OUTPUT_BINARY 
-                PROPERTIES 
+set_target_properties( OUTPUT_BINARY
+                PROPERTIES
                     OUTPUT_NAME "de_comm"
                 )
 
 target_link_libraries(OUTPUT_BINARY   OpenSSL::Crypto OpenSSL::SSL CURL::libcurl Threads::Threads )
 target_link_libraries(OUTPUT_BINARY ${Boost_LIBRARIES})
+
+# The sim build (GL-0134): same sources plus the sim entry point and the
+# de_common sim layer, with DE_SIM_BUILD=1 scoped to this target only.
+if(DE_SIM_BUILD)
+
+add_executable( OUTPUT_BINARY_SIM ${files} ${folder_de_sim} "${CMAKE_CURRENT_SOURCE_DIR}/main_sim.cpp")
+
+set_target_properties( OUTPUT_BINARY_SIM
+                PROPERTIES
+                    OUTPUT_NAME "de_comm_sim"
+                )
+
+target_compile_definitions(OUTPUT_BINARY_SIM PRIVATE DE_SIM_BUILD=1)
+
+target_link_libraries(OUTPUT_BINARY_SIM   OpenSSL::Crypto OpenSSL::SSL CURL::libcurl Threads::Threads )
+target_link_libraries(OUTPUT_BINARY_SIM ${Boost_LIBRARIES})
+
+endif()
 
 endif()

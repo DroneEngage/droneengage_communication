@@ -29,6 +29,7 @@
 #include "./de_common/helpers/shutdown_signal.hpp"
 #include "./de_common/helpers/util_rpi.hpp"
 #include "./de_common/helpers/getopt_cpp.hpp"
+#include "./de_common/helpers/de_sim_gate.hpp"
 
 #include "global.hpp"
 #include "./de_common/de_databus/messages.hpp"
@@ -794,7 +795,12 @@ void init (int argc, char *argv[])
         overrides[it.key()] = it.value();
     }
     cConfigFile.applyLocalOverrides(overrides);
-    
+
+    // GL-0134: stop here when the build mode and the sim block disagree -
+    // a production de_comm must not run with sim.enabled true, and a sim
+    // de_comm must not run without it.
+    de::sim::verifyStartup(cConfigFile.GetConfigJSON());
+
     _version();
     
     std::cout << _INFO_CONSOLE_TEXT << std::asctime(std::localtime(&instance_time_stamp)) << instance_time_stamp << _LOG_CONSOLE_BOLD_TEXT << " seconds since the Epoch" << _NORMAL_CONSOLE_TEXT_  << std::endl;
@@ -947,16 +953,7 @@ void uninit ()
 
 
 
-#ifdef DE_ANDROID
-extern "C" __attribute__((visibility("default"))) void de_module_request_stop(void)
-{
-    de::shutdown::request();
-}
-
-extern "C" __attribute__((visibility("default"))) int de_module_main(int argc, char *argv[])
-#else
-int main (int argc, char *argv[])
-#endif
+int moduleMain (int argc, char *argv[])
 {
     #ifdef DDEBUG
         std::cout << _INFO_CONSOLE_BOLD_TEXT << " ========================== D-DEBUG ENABLED =========================="   << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -968,4 +965,26 @@ int main (int argc, char *argv[])
 
     uninit();
 
+    return 0;
 }
+
+
+#ifdef DE_ANDROID
+extern "C" __attribute__((visibility("default"))) void de_module_request_stop(void)
+{
+    de::shutdown::request();
+}
+
+extern "C" __attribute__((visibility("default"))) int de_module_main(int argc, char *argv[])
+{
+    return moduleMain(argc, argv);
+}
+#elif !DE_SIM_BUILD
+// The production entry point exists in a production build only. In a sim
+// build this file still provides moduleMain(); main_sim.cpp holds main().
+DE_EXPECT_SIM(false);
+int main (int argc, char *argv[])
+{
+    return moduleMain(argc, argv);
+}
+#endif

@@ -338,6 +338,13 @@ bool test_nav_result_failure_faults ()
 }
 
 
+class SvProbeCore : public CSupervisorCore
+{
+    public:
+        bool activeTriggerIsNull () const { return m_active_trigger_event.is_null(); }
+};
+
+
 bool test_segless_mission_frees_lane ()
 {
     std::cout << "Testing: nav mission with no FC segment refuses, lane stays free..." << std::endl;
@@ -362,6 +369,34 @@ bool test_segless_mission_frees_lane ()
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 1);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
     ASSERT_EQ(sv.activeMissionId(), "alert");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+bool test_segless_activation_clears_trigger_event ()
+{
+    std::cout << "Testing: refused activation clears the trigger event..." << std::endl;
+
+    // DE-0184: an event-triggered mission with no FC segment is refused;
+    // the triggering envelope must not stay latched on the core - it used
+    // to leak into the next preemption frame's trigger_event
+    Json j = Json::parse(TEST_PACKAGE);
+    j["missions"]["main"].erase("segment");   // op.start refuses, lane stays free
+    j["missions"]["alert"].erase("segment");  // the event path refuses next
+    SvProbeCore sv;
+    sv.onPackageLoaded(svPackageFromJson(j));
+
+    const std::vector<SvCommand> start_cmds = sv.onStart("run-1", 0);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(countKind(start_cmds, SvCmdKind::ERROR_CMD), 1);
+
+    const std::vector<SvCommand> cmds = sv.onEvent("ev.alert", Json::object(), "x", 100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::NONE);
+    ASSERT_EQ(sv.activeMissionId(), "");
+    ASSERT_TRUE(sv.activeTriggerIsNull());
 
     std::cout << "passed" << std::endl;
     return true;
@@ -6605,6 +6640,7 @@ int main ()
     if (!test_engine_transitions())        return 1;
     if (!test_nav_result_failure_faults()) return 1;
     if (!test_segless_mission_frees_lane()) return 1;
+    if (!test_segless_activation_clears_trigger_event()) return 1;
     if (!test_event_latch())               return 1;
     if (!test_p206_decide_hold())               return 1;
     if (!test_p206_gate_release())              return 1;

@@ -3710,6 +3710,10 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
                                         " has no FC segment - "
                                         "activation refused"));
         cmds.push_back(SvCommand::status());
+        // DE-0184: a refused activation never ran - the triggering
+        // envelope must not stay latched and leak into the next
+        // preemption frame's trigger_event
+        m_active_trigger_event = Json_de(nullptr);
         return;
     }
 

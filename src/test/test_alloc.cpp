@@ -23,6 +23,7 @@
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "../de_mission_supervisor/alloc/alloc_assign.hpp"
 #include "../de_mission_supervisor/alloc/sv_alloc.hpp"
+#include "../de_mission_supervisor/sv_supervisor_parts/sv_restore_downtime.hpp"
 
 using Json = nlohmann::json;
 using namespace de::mission_supervisor;
@@ -728,11 +729,13 @@ void smTestPersistDowntime ()
     CHECK_TRUE(r.begin_ms == 3000);                 // 50000 - (1000 + 46000)
 
     // DE-0205: a wall-clock jump gives a huge raw down_ms. The
-    // supervisor caps it at 300000 ms (SV_RESTORE_DOWNTIME_CAP_MS in
-    // sv_supervisor_persist.cpp). The capped value keeps the stamp sane
+    // supervisor clamps it through restoreDowntimeMs
+    // (sv_restore_downtime.hpp). The capped value keeps the stamp sane
     {
         alloc::CSvAlloc cj;
-        const uint64_t capped = 300000;
+        const int64_t now_s = 40000LL * 24 * 3600;
+        const uint64_t capped = (uint64_t) restoreDowntimeMs(now_s, now_s - 40LL * 24 * 3600);   // 40 days down
+        CHECK_TRUE(capped == (uint64_t) SV_RESTORE_DOWNTIME_CAP_MS);
         cj.restoreState(saved, 1000000, capped);
         CHECK_TRUE(cj.states().at("a1").begin_ms == 1000000 - (1000 + capped));
     }

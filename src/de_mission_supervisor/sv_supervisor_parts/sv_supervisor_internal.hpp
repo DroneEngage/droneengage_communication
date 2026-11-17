@@ -125,6 +125,11 @@ inline std::string svBootId ()
 }
 
 
+// DE-0210: the restart-downtime clamp lives in sv_restore_downtime.hpp
+// (light header) so the standalone tests can call the same function
+#include "sv_restore_downtime.hpp"
+
+
 // P2-12: classify a journal line into the spec's KIND vocabulary
 inline const char* svJournalKind (const std::string& l)
 {

@@ -455,14 +455,10 @@ void CSupervisor::restoreIoRunState (const Json_de& saved)
     const int64_t at = (saved.contains("t") && saved["t"].is_number())
                      ? saved["t"].get<int64_t>() : 0;
     // DE-0205: a board with no RTC can jump the wall clock after boot.
-    // The difference is never negative (a saved time in the future gives
-    // 0) and it has an upper cap (SV_RESTORE_DOWNTIME_CAP_MS), so a clock
-    // jump cannot expire every restored timer at once
-    constexpr int64_t SV_RESTORE_DOWNTIME_CAP_MS = 300000;   // 5 min
-    const int64_t down_ms = (at > 0)
-        ? std::min<int64_t>(SV_RESTORE_DOWNTIME_CAP_MS, std::max<int64_t>(0,
-              ((int64_t) std::time(nullptr) - at) * 1000))
-        : 0;
+    // restoreDowntimeMs (sv_supervisor_internal.hpp) keeps it in
+    // [0, SV_RESTORE_DOWNTIME_CAP_MS] so a jump cannot expire every
+    // restored timer at once
+    const int64_t down_ms = restoreDowntimeMs((int64_t) std::time(nullptr), at);
     if (saved.contains("alloc") && saved["alloc"].is_array())
         m_alloc.restoreState(saved["alloc"], (uint64_t) now,
                              (uint64_t) down_ms);

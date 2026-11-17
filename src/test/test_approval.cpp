@@ -8,6 +8,7 @@
 #include <string>
 
 #include "../de_mission_supervisor/approval/sv_approval.hpp"
+#include "../de_mission_supervisor/sv_supervisor_parts/sv_restore_downtime.hpp"
 
 using namespace de::mission_supervisor;
 using namespace de::mission_supervisor::approval;
@@ -327,13 +328,13 @@ static bool test_persist_downtime ()
     CHECK(vout[0].by == "auto_with_veto");
 
     // DE-0205: a wall-clock jump (no RTC) gives a huge raw down_ms. The
-    // supervisor caps it at 300000 ms (SV_RESTORE_DOWNTIME_CAP_MS in
-    // sv_supervisor_persist.cpp) before the call. A 1 h timer with time
-    // left must then survive
+    // supervisor clamps it through restoreDowntimeMs
+    // (sv_restore_downtime.hpp) before the call. A 1 h timer with
+    // time left must then survive
     {
-        constexpr int64_t CAP = 300000;
-        const int64_t raw_jump = 40LL * 24 * 3600 * 1000;   // 40 days
-        const int64_t down = (raw_jump < CAP) ? raw_jump : CAP;
+        const int64_t now_s = 40000LL * 24 * 3600;
+        const int64_t down = restoreDowntimeMs(now_s, now_s - 40LL * 24 * 3600);   // 40 days down
+        CHECK(down == SV_RESTORE_DOWNTIME_CAP_MS);
         CSvApproval lq;
         bool nw = false;
         lq.raise(mkReq("req-long", SvApprovalKind::ACTIVATE,

@@ -10,10 +10,14 @@
  * a reboot. Pure (std only) - tested in src/test/test_sv_package_file.cpp.
  */
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace de
 {
@@ -81,11 +85,49 @@ class SvPackageFileGuard
             }
 
             const std::string tmp = m_path + ".tmp";
+            // DE-0186: same durability as svAtomicWriteFile - fsync the
+            // restored file before the rename and the directory after it,
+            // or a power cut can resurrect the failed package
+            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            bool ok = fd >= 0;
+            if (ok)
             {
-                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-                f << m_previous;
+                const char* p = m_previous.data();
+                size_t left = m_previous.size();
+                while (left > 0)
+                {
+                    const ssize_t w = ::write(fd, p, left);
+                    if (w < 0)
+                    {
+                        if (errno == EINTR) continue;
+                        ok = false;
+                        break;
+                    }
+                    p += w;
+                    left -= (size_t) w;
+                }
+                if (ok && ::fsync(fd) != 0) ok = false;
+                if (::close(fd) != 0) ok = false;
+            }
+            if (!ok)
+            {
+                std::filesystem::remove(tmp, ec);
+                m_has_previous = false;
+                m_previous.clear();
+                return false;
             }
             std::filesystem::rename(tmp, m_path, ec);
+            if (!ec)
+            {
+                const std::string dir = std::filesystem::path(m_path).parent_path().string();
+                const int dir_fd = ::open(dir.empty() ? "." : dir.c_str(),
+                                          O_RDONLY | O_DIRECTORY);
+                if (dir_fd >= 0)
+                {
+                    ::fsync(dir_fd);
+                    ::close(dir_fd);
+                }
+            }
             m_has_previous = false;
             m_previous.clear();
             return !ec;

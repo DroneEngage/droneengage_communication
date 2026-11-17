@@ -326,6 +326,27 @@ static bool test_persist_downtime ()
     CHECK(vout[0].outcome == SvApprovalOutcome::GRANTED);
     CHECK(vout[0].by == "auto_with_veto");
 
+    // DE-0205: a wall-clock jump (no RTC) gives a huge raw down_ms. The
+    // supervisor caps it at 300000 ms (SV_RESTORE_DOWNTIME_CAP_MS in
+    // sv_supervisor_persist.cpp) before the call. A 1 h timer with time
+    // left must then survive
+    {
+        constexpr int64_t CAP = 300000;
+        const int64_t raw_jump = 40LL * 24 * 3600 * 1000;   // 40 days
+        const int64_t down = (raw_jump < CAP) ? raw_jump : CAP;
+        CSvApproval lq;
+        bool nw = false;
+        lq.raise(mkReq("req-long", SvApprovalKind::ACTIVATE,
+                       SvApprovalPolicy::OPERATOR, 1000, 3600), nw);
+        const Json_de ls = lq.stateJson(3000);
+        CSvApproval lb;
+        lb.restoreState(ls, 10000000, down);
+        std::vector<SvApprovalResolution> lo;
+        lb.tick(10000000, lo);
+        CHECK(lo.empty());                    // still pending
+        CHECK(lb.find("req-long") != nullptr);
+    }
+
     // without the downtime the same file restores fresh - deadline
     // 120 s ahead, nothing resolves
     CSvApproval back2;

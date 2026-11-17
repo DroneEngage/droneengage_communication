@@ -727,6 +727,16 @@ void smTestPersistDowntime ()
     const alloc::SvAllocState& r = back.states().at("a1");
     CHECK_TRUE(r.begin_ms == 3000);                 // 50000 - (1000 + 46000)
 
+    // DE-0205: a wall-clock jump gives a huge raw down_ms. The
+    // supervisor caps it at 300000 ms (SV_RESTORE_DOWNTIME_CAP_MS in
+    // sv_supervisor_persist.cpp). The capped value keeps the stamp sane
+    {
+        alloc::CSvAlloc cj;
+        const uint64_t capped = 300000;
+        cj.restoreState(saved, 1000000, capped);
+        CHECK_TRUE(cj.states().at("a1").begin_ms == 1000000 - (1000 + capped));
+    }
+
     // without the downtime the same file restores the stamp at 49000 -
     // the deadline sits ahead and the row gets the downtime extra
     alloc::CSvAlloc back2;

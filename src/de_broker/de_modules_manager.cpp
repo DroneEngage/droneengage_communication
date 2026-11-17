@@ -41,6 +41,7 @@
 #include "../de_common/de_databus/sync_fire_events.hpp"
 #include "andruav_message.hpp"
 #include "de_capability_registry.hpp"
+#include "de_module_advert.hpp"
 #include "de_static_location_policy.hpp"
 #include "../comm_server/andruav_permission_map.hpp"
 
@@ -874,16 +875,26 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     bool updated = false;
 
     const uint64_t &now = get_time_usec_monotonic();
-            
+
+    // DE-0203: a missing or mistyped identity field used to abort
+    // de_comm (const operator[] assert / get<T>() throw) - drop the
+    // advert instead of parsing it.
+    if (!moduleAdvertWellFormed(msg_cmd))
+    {
+        PLOG(plog::warning) << "malformed module advert dropped: "
+            << msg_cmd.dump().substr(0, 200);
+        return updated;
+    }
+
     // array of message IDs
-    
+
     MODULE_ITEM_TYPE * module_item;
-    const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>()); 
+    const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>());
     /**
     * @brief insert module in @param m_modules_list
     * this is the main list of modules.
     */
-    
+
     const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST];
 
     // GL-0135: a production de_comm refuses a sim module advert; check
@@ -906,7 +917,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         module_item->module_key         = msg_cmd[JSON_INTERMODULE_MODULE_KEY].get<std::string>();
         module_item->module_id          = module_id;
         module_item->module_class       = msg_cmd[JSON_INTERMODULE_MODULE_CLASS].get<std::string>(); // fcb, video, ...etc.
-        module_item->modules_features   = msg_cmd[JSON_INTERMODULE_MODULE_FEATURES];
+        module_item->modules_features   = msg_cmd.value(JSON_INTERMODULE_MODULE_FEATURES, Json::array());
         module_item->transport          = transport;
 
         // GL-0072: a second nav adapter must not steal FC routing
@@ -922,15 +933,19 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
             }
         }
 
-        if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE))
-        {   
+        if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE)
+            && msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].is_number())
+        {
             module_item->time_stamp         = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();
         }
-        if (msg_cmd.contains(JSON_INTERMODULE_HARDWARE_ID))
+        // DE-0203: either hardware field missing or mistyped means "no
+        // licence data" - a bad advert must not throw mid-registration
+        if (validateField(msg_cmd, JSON_INTERMODULE_HARDWARE_ID, Json::value_t::string)
+            && validateField(msg_cmd, JSON_INTERMODULE_HARDWARE_TYPE, Json::value_t::number_integer))
         {
-            module_item->hardware_serial    = msg_cmd[JSON_INTERMODULE_HARDWARE_ID];
+            module_item->hardware_serial    = msg_cmd[JSON_INTERMODULE_HARDWARE_ID].get<std::string>();
             module_item->hardware_type      = msg_cmd[JSON_INTERMODULE_HARDWARE_TYPE].get<int>();
-            
+
             checkLicenseStatus(module_item);
         }
         else
@@ -938,9 +953,9 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
             module_item->licence_status = ENUM_LICENCE::LICENSE_NO_DATA;
         }
 
-        if (msg_cmd.contains(JSON_INTERMODULE_VERSION))
+        if (validateField(msg_cmd, JSON_INTERMODULE_VERSION, Json::value_t::string))
         {
-            module_item->version = msg_cmd[JSON_INTERMODULE_VERSION].get<std::string>();;
+            module_item->version = msg_cmd[JSON_INTERMODULE_VERSION].get<std::string>();
         }
         else
         {
@@ -1142,10 +1157,20 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     bool updated = false;
 
     const uint64_t &now = get_time_usec_monotonic();
-            
+
+    // DE-0203: a missing or mistyped identity field used to abort
+    // de_comm (const operator[] assert / get<T>() throw) - drop the
+    // advert instead of parsing it.
+    if (!moduleAdvertWellFormed(msg_cmd))
+    {
+        PLOG(plog::warning) << "malformed module advert dropped: "
+            << msg_cmd.dump().substr(0, 200);
+        return updated;
+    }
+
     MODULE_ITEM_TYPE * module_item;
-    const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>()); 
-    
+    const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>());
+
     const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST];
 
     // GL-0135: a production de_comm refuses a sim module advert; check
@@ -1166,7 +1191,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         module_item->module_key         = msg_cmd[JSON_INTERMODULE_MODULE_KEY].get<std::string>();
         module_item->module_id          = module_id;
         module_item->module_class       = msg_cmd[JSON_INTERMODULE_MODULE_CLASS].get<std::string>();
-        module_item->modules_features   = msg_cmd[JSON_INTERMODULE_MODULE_FEATURES];
+        module_item->modules_features   = msg_cmd.value(JSON_INTERMODULE_MODULE_FEATURES, Json::array());
         module_item->transport          = transport;
 
         // GL-0072: a second nav adapter must not steal FC routing
@@ -1180,15 +1205,19 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
             }
         }
 
-        if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE))
-        {   
+        if (msg_cmd.contains(JSON_INTERMODULE_TIMESTAMP_INSTANCE)
+            && msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].is_number())
+        {
             module_item->time_stamp         = msg_cmd[JSON_INTERMODULE_TIMESTAMP_INSTANCE].get<std::time_t>();
         }
-        if (msg_cmd.contains(JSON_INTERMODULE_HARDWARE_ID))
+        // DE-0203: either hardware field missing or mistyped means "no
+        // licence data" - a bad advert must not throw mid-registration
+        if (validateField(msg_cmd, JSON_INTERMODULE_HARDWARE_ID, Json::value_t::string)
+            && validateField(msg_cmd, JSON_INTERMODULE_HARDWARE_TYPE, Json::value_t::number_integer))
         {
-            module_item->hardware_serial    = msg_cmd[JSON_INTERMODULE_HARDWARE_ID];
+            module_item->hardware_serial    = msg_cmd[JSON_INTERMODULE_HARDWARE_ID].get<std::string>();
             module_item->hardware_type      = msg_cmd[JSON_INTERMODULE_HARDWARE_TYPE].get<int>();
-            
+
             checkLicenseStatus(module_item);
         }
         else
@@ -1196,9 +1225,9 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
             module_item->licence_status = ENUM_LICENCE::LICENSE_NO_DATA;
         }
 
-        if (msg_cmd.contains(JSON_INTERMODULE_VERSION))
+        if (validateField(msg_cmd, JSON_INTERMODULE_VERSION, Json::value_t::string))
         {
-            module_item->version = msg_cmd[JSON_INTERMODULE_VERSION].get<std::string>();;
+            module_item->version = msg_cmd[JSON_INTERMODULE_VERSION].get<std::string>();
         }
         else
         {

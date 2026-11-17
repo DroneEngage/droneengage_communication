@@ -138,6 +138,23 @@ inline bool svReadFileWithFallback (const std::string& path, std::string& out,
     return try_read(path) || try_read(path + ".prev");
 }
 
+/// DE-0185: when `path` holds a file `acceptable` rejects (or cannot
+/// read), rename it to `path + ".bad"` so a later persist never rotates
+/// the corrupt content into ".prev". Returns true when a move happened.
+/// A missing file or an acceptable one is left alone.
+inline bool svMoveUnacceptableFileAside (const std::string& path,
+                                        const std::function<bool(const std::string&)>& acceptable)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return false;
+    std::ifstream f(path, std::ios::binary);
+    const std::string s((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    if (acceptable(s)) return false;
+    std::filesystem::rename(path, path + ".bad", ec);
+    return !ec;
+}
+
 } // namespace mission_supervisor
 } // namespace de
 

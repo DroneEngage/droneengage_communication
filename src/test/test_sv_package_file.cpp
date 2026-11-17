@@ -229,6 +229,50 @@ bool test_d3_corrupt_falls_back_to_prev ()
     return true;
 }
 
+// DE-0185: when current and .prev both fail the check, the corrupt
+// current file moves aside to .bad so a later persist never rotates it
+// into .prev
+bool test_de0185_corrupt_moves_to_bad ()
+{
+    const auto is_json = [](const std::string& s) -> bool
+    {
+        try { Json::parse(s); return true; }
+        catch (...) { return false; }
+    };
+
+    // corrupt current + corrupt prev (nothing usable anywhere)
+    writeFile("{\"hash\":\"trun");
+    std::ofstream prev(g_path + ".prev", std::ios::trunc);
+    prev << "also-corrupt";
+    prev.close();
+
+    ASSERT_TRUE(svMoveUnacceptableFileAside(g_path, is_json));
+    ASSERT_FALSE(fs::exists(g_path));                 // current moved away
+    ASSERT_TRUE(fs::exists(g_path + ".bad"));         // kept for forensics
+    ASSERT_EQ(readFile(), "");                        // nothing at current
+    {
+        std::ifstream bad(g_path + ".bad");
+        const std::string bad_text((std::istreambuf_iterator<char>(bad)),
+                                   std::istreambuf_iterator<char>());
+        ASSERT_EQ(bad_text, "{\"hash\":\"trun");      // corrupt content kept
+    }
+
+    // an acceptable file is left alone
+    writeFile(NEW_PKG);
+    ASSERT_FALSE(svMoveUnacceptableFileAside(g_path, is_json));
+    ASSERT_TRUE(fs::exists(g_path));
+    ASSERT_EQ(readFile(), NEW_PKG);
+
+    // a missing file needs no cleanup
+    fs::remove(g_path);
+    fs::remove(g_path + ".bad");
+    ASSERT_FALSE(svMoveUnacceptableFileAside(g_path, is_json));
+    ASSERT_FALSE(fs::exists(g_path + ".bad"));
+
+    fs::remove(g_path + ".prev");
+    return true;
+}
+
 
 int main ()
 {
@@ -248,6 +292,7 @@ int main ()
         {"D3 atomic write fsyncs file + dir",        test_d3_atomic_write_fsyncs},
         {"D3 failed write keeps previous",           test_d3_failed_write_keeps_previous},
         {"D3 corrupt file falls back to prev",       test_d3_corrupt_falls_back_to_prev},
+        {"DE-0185 corrupt file moves to .bad",       test_de0185_corrupt_moves_to_bad},
     };
 
     int passed = 0, total = 0;

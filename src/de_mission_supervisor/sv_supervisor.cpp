@@ -359,7 +359,21 @@ void CSupervisor::loadPackageFileAtBoot ()
     };
 
     std::string text;
-    if (!svReadFileWithFallback(m_package_file_path, text, acceptable)) return;
+    if (!svReadFileWithFallback(m_package_file_path, text, acceptable))
+    {
+        // DE-0185: neither generation answered. A corrupt current file
+        // still sits in place - move it aside so a later persistPackage
+        // never rotates it into .prev.
+        if (svMoveUnacceptableFileAside(m_package_file_path, acceptable))
+        {
+            PLOG(plog::error) << "CSupervisor: bad package file " << m_package_file_path
+                              << " (unreadable - no usable generation)";
+            std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "CSupervisor: bad package file "
+                      << m_package_file_path << " (unreadable - no usable generation)"
+                      << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        }
+        return;
+    }
 
     auto move_aside = [&](const char* why)
     {
@@ -375,17 +389,8 @@ void CSupervisor::loadPackageFileAtBoot ()
     // move it aside so a later persistPackage never rotates it back into
     // .prev (and a load rollback never restores it). A missing current
     // file needs no cleanup.
-    {
-        std::error_code ec;
-        if (std::filesystem::exists(m_package_file_path, ec))
-        {
-            std::ifstream cur(m_package_file_path, std::ios::binary);
-            const std::string cur_text((std::istreambuf_iterator<char>(cur)),
-                                       std::istreambuf_iterator<char>());
-            if (!acceptable(cur_text))
-                move_aside("unreadable - resumed from .prev");
-        }
-    }
+    if (svMoveUnacceptableFileAside(m_package_file_path, acceptable))
+        move_aside("unreadable - resumed from .prev");
 
     try
     {

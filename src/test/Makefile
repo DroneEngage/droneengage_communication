@@ -94,6 +94,61 @@ NRC_TEST_SOURCES = test_sv_nav_recheck.cpp
 # TASK-SU-06: the static-location policy (pure - parse + decide + class)
 SLOC_SOURCES = $(SRCDIR)/de_broker/de_static_location_policy.cpp
 SLOC_TEST_SOURCES = test_static_location_policy.cpp
+# MP-0447: the supervisor IO shell - the real supervisor TUs linked
+# whole, with test-only fakes (fakes/fake_sv_env.cpp) for the module
+# bus, comm servers, units, config, capability registry and mission
+# store. Objects live in svshell_obj/ so a basename that another target
+# already builds (sv_core.o, ev_bus.o, ...) never collides or races.
+SVSHELL_SV_SOURCES = \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_core.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_evidence.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_package_io.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_package_model.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_sensor_lane.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_sep.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_action_bridge.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_action_dispatch.cpp \
+	$(SRCDIR)/de_mission_supervisor/alloc/alloc_assign.cpp \
+	$(SRCDIR)/de_mission_supervisor/alloc/alloc_progress.cpp \
+	$(SRCDIR)/de_mission_supervisor/alloc/sv_alloc.cpp \
+	$(SRCDIR)/de_mission_supervisor/alloc/sv_takeover.cpp \
+	$(SRCDIR)/de_mission_supervisor/approval/sv_approval.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_ack.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_bus.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_clock.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_cover.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_dedupe.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_delivery.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_envelope.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_facts.cpp \
+	$(SRCDIR)/de_mission_supervisor/bus/ev_roster.cpp \
+	$(SRCDIR)/de_mission_supervisor/expr/de_expr.cpp \
+	$(SRCDIR)/de_mission_supervisor/expr/de_expr_geo.cpp \
+	$(SRCDIR)/de_mission_supervisor/geo/geo_core.cpp \
+	$(SRCDIR)/de_mission_supervisor/geo/geo_generators.cpp \
+	$(SRCDIR)/de_mission_supervisor/inst/de_inst.cpp \
+	$(SRCDIR)/de_mission_supervisor/launch/sv_launch_decide.cpp \
+	$(SRCDIR)/de_mission_supervisor/launch/sv_launch_grant.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_alloc.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_approval.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_facts.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_fleet.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_gcs.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_inst.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_launch.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_op.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_persist.cpp \
+	$(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/sv_supervisor_world.cpp \
+	$(SRCDIR)/de_mission_supervisor/world/wm_core.cpp \
+	$(SRCDIR)/de_mission_supervisor/world/wm_model.cpp
+SVSHELL_SUPPORT_SOURCES = $(SRCDIR)/de_common/de_databus/cap_schema.cpp \
+	$(SRCDIR)/de_broker/de_static_location_policy.cpp
+SVSHELL_TEST_SOURCES = test_sv_shell.cpp fakes/fake_sv_env.cpp
+SVSHELL_OBJECTS = $(addprefix svshell_obj/,$(addsuffix .o,$(basename \
+	$(notdir $(SVSHELL_SV_SOURCES) $(SVSHELL_SUPPORT_SOURCES) \
+	$(SVSHELL_TEST_SOURCES))))) svshell_obj/helpers_sh.o
+SVSHELL_TARGET = test_sv_shell
 
 # Object files
 SV_OBJECTS = sv_package_model_core.o sv_evidence_core.o sv_core.o
@@ -175,9 +230,9 @@ JRN_TARGET = test_sv_journal
 NRC_TARGET = test_sv_nav_recheck
 SLOC_TARGET = test_static_location_policy
 
-.PHONY: all test run sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue run-sv-launch-grant run-sv-launch-decide sv-journal run-sv-journal nav-recheck run-nav-recheck static-location-policy run-static-location-policy clean help
+.PHONY: all test run sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide run-sv-core run-sv-package run-cap-registry run-sv-dispatch run-sv-package-file run-sv-sensor-lane run-ev-bus run-ev-fleet run-ev-facts run-geo-projection run-permission-map run-wm-core run-sv-op-control run-sv-fences run-sv-evidence run-expr run-geo-core run-sv-patterns run-de-inst run-alloc run-takeover run-sep run-approval run-message-buffer run-outbound-queue run-sv-launch-grant run-sv-launch-decide sv-journal run-sv-journal nav-recheck run-nav-recheck static-location-policy run-static-location-policy sv-shell run-sv-shell clean help
 
-all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal nav-recheck static-location-policy
+all: sv-core sv-package cap-registry sv-dispatch sv-package-file sv-sensor-lane ev-bus ev-fleet ev-facts geo-projection permission-map wm-core sv-op-control sv-fences sv-evidence expr geo-core sv-patterns de-inst alloc takeover sep approval message-buffer outbound-queue sv-launch-grant sv-launch-decide sv-journal nav-recheck static-location-policy sv-shell
 
 sv-core: $(SV_CORE_TARGET)
 
@@ -645,7 +700,67 @@ run-nav-recheck: $(NRC_TARGET)
 run-static-location-policy: $(SLOC_TARGET)
 	./$(SLOC_TARGET)
 
-test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(GRANT_TARGET) $(DECIDE_TARGET) $(JRN_TARGET) $(NRC_TARGET) $(SLOC_TARGET)
+# MP-0447: the supervisor IO shell. Pattern rules feed svshell_obj/ from
+# every supervisor subdir; -I../3rdparty covers the plog includes the
+# shell headers pull in (same as the main build's ./3rdparty path).
+sv-shell: $(SVSHELL_TARGET)
+
+svshell_obj:
+	mkdir -p $@
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/alloc/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/approval/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/bus/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/expr/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/geo/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/inst/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/launch/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/sv_supervisor_parts/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: $(SRCDIR)/de_mission_supervisor/world/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/cap_schema.o: $(SRCDIR)/de_common/de_databus/cap_schema.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+
+svshell_obj/de_static_location_policy.o: $(SRCDIR)/de_broker/de_static_location_policy.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+# __APP__VERSION__ stub for version.h (same as helpers.o above)
+svshell_obj/helpers_sh.o: $(SRCDIR)/de_common/helpers/helpers.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c -o $@ $<
+
+svshell_obj/%.o: fakes/%.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+svshell_obj/%.o: %.cpp | svshell_obj
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I../3rdparty -c -o $@ $<
+
+$(SVSHELL_TARGET): $(SVSHELL_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -lpthread -lcrypto
+
+run-sv-shell: $(SVSHELL_TARGET)
+	./$(SVSHELL_TARGET)
+
+test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(GRANT_TARGET) $(DECIDE_TARGET) $(JRN_TARGET) $(NRC_TARGET) $(SLOC_TARGET) $(SVSHELL_TARGET)
 	./$(SV_CORE_TARGET)
 	./$(SV_PKG_TARGET)
 	./$(CAP_TARGET)
@@ -676,11 +791,13 @@ test: $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(S
 	./$(JRN_TARGET)
 	./$(NRC_TARGET)
 	./$(SLOC_TARGET)
+	./$(SVSHELL_TARGET)
 
 run: test
 
 clean:
-	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(TKO_OBJECTS) $(TKO_TEST_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(APPR_OBJECTS) $(APPR_TEST_OBJECTS) $(MSGBUF_OBJECTS) $(MSGBUF_TEST_OBJECTS) $(OUTQ_OBJECTS) $(OUTQ_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(JRN_TARGET) $(JRN_TEST_SOURCES:.cpp=.o) $(NRC_TARGET) $(SLOC_TARGET)
+	rm -f *.d $(SV_OBJECTS) $(SV_PKG_OBJECTS) $(CAP_OBJECTS) $(SV_DISPATCH_OBJECTS) $(SV_SENSOR_OBJECTS) $(EV_BUS_OBJECTS) $(EV_FLEET_OBJECTS) $(GEO_PROJ_OBJECTS) $(PERM_OBJECTS) $(WM_CORE_OBJECTS) $(EVIDENCE_OBJECTS) $(EXPR_OBJECTS) $(GEO_OBJECTS) $(INST_OBJECTS) $(ALLOC_OBJECTS) $(TKO_OBJECTS) $(TKO_TEST_OBJECTS) $(SEP_OBJECTS) $(SEP_TEST_OBJECTS) $(APPR_OBJECTS) $(APPR_TEST_OBJECTS) $(MSGBUF_OBJECTS) $(MSGBUF_TEST_OBJECTS) $(OUTQ_OBJECTS) $(OUTQ_TEST_OBJECTS) $(SV_CORE_TEST_OBJECTS) $(SV_PKG_TEST_OBJECTS) $(CAP_TEST_OBJECTS) $(SV_DISPATCH_TEST_OBJECTS) $(SV_SENSOR_TEST_OBJECTS) $(EV_BUS_TEST_OBJECTS) $(EV_FACTS_TEST_OBJECTS) $(EV_FLEET_TEST_OBJECTS) $(GEO_PROJ_TEST_OBJECTS) $(PERM_TEST_OBJECTS) $(WM_CORE_TEST_OBJECTS) $(EVIDENCE_TEST_OBJECTS) $(EXPR_TEST_OBJECTS) $(GEO_TEST_OBJECTS) $(INST_TEST_OBJECTS) $(SV_PATTERNS_TEST_OBJECTS) $(ALLOC_TEST_OBJECTS) $(SV_CORE_TARGET) $(SV_PKG_TARGET) $(CAP_TARGET) $(SV_DISPATCH_TARGET) $(SV_PKG_FILE_TARGET) $(SV_SENSOR_TARGET) $(EV_BUS_TARGET) $(EV_FACTS_TARGET) $(EV_FLEET_TARGET) $(GEO_PROJ_TARGET) $(PERM_TARGET) $(WM_CORE_TARGET) $(SV_OPC_TARGET) $(SV_FENCES_TARGET) $(SV_EVIDENCE_TARGET) $(EXPR_TARGET) $(GEO_TARGET) $(SV_PATTERNS_TARGET) $(INST_TARGET) $(ALLOC_TARGET) $(TKO_TARGET) $(SEP_TARGET) $(APPR_TARGET) $(MSGBUF_TARGET) $(OUTQ_TARGET) $(JRN_TARGET) $(JRN_TEST_SOURCES:.cpp=.o) $(NRC_TARGET) $(SLOC_TARGET) $(SVSHELL_TARGET)
+	rm -rf svshell_obj
 
 help:
 	@echo "Available targets:"
@@ -709,9 +826,10 @@ help:
 	@echo "  run-sep        - Build and run the separation conformance test (P4B-07)"
 	@echo "  run-sv-journal - Build and run the retained-journal store test (TASK-SG-10)"
 	@echo "  run-static-location-policy - Build and run the static-location policy test (TASK-SU-06)"
+	@echo "  run-sv-shell   - Build and run the supervisor IO shell harness (MP-0447)"
 	@echo "  test           - Build and run all tests"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help message"
 
 # header dependencies recorded by -MMD
--include $(wildcard *.d)
+-include $(wildcard *.d svshell_obj/*.d)

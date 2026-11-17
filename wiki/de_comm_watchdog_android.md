@@ -154,7 +154,8 @@ socket down and reconnects; that is the OFFLINE -> auth -> OK:connected
 - Comparison unit `1958129` (account `3486xx`, different client flags
   `prm: 4294967295` vs the phone's `1610612735`) held one session from
   16:14 UTC through 17:1x UTC with zero drops — same server, same time
-  window. A non-phone client on the same server does not drop.
+  window. Its OS is not recorded in the capture, so this only proves
+  that a non-phone client on the same server does not drop.
 
 ### Phone side
 
@@ -163,8 +164,11 @@ socket down and reconnects; that is the OFFLINE -> auth -> OK:connected
 - The phone's public source IP changes between sessions on the STC
   mobile network: 66.118.147.52 (14:00 UTC), 66.118.137.123 (14:30),
   66.118.141.224, 66.118.153.111 (17:13), 66.118.172.180 — a carrier
-  NAT pool that rebinds addresses. A mid-session rebind kills the
-  socket silently: no FIN, no server-side error, pongs just stop.
+  NAT pool that rebinds addresses. A mid-session rebind would kill the
+  socket silently: no FIN, no server-side error, pongs just stop. This
+  mechanism is a hypothesis — the IP churn between sessions is on
+  record, but no phone-side capture (adb logcat, tcpdump) shows a
+  rebind landing inside a live session.
 - Mobile-data radios also power-manage: the modem can stall the socket
   for seconds at a time, which starves the 1.5 s pong stream the same
   way.
@@ -178,7 +182,8 @@ socket down and reconnects; that is the OFFLINE -> auth -> OK:connected
 The server does not cause the registration loss: no idle timeout exists
 and the only removals logged are client closes and stale-name kicks at
 re-register. The drop is phone-side: the mobile-data transport stalls
-silently (STC carrier-NAT rebinding and/or modem power management), the
+silently (hypothesis: STC carrier-NAT rebinding and/or modem power
+management — no phone-side capture proves which), the
 pong stream
 stops, and the watchdog fuse is what converts that into the churn.
 Pre-fix, `abort()` converted the churn into the crash loop.
@@ -186,8 +191,9 @@ Pre-fix, `abort()` converted the churn into the crash loop.
 Does a Linux unit show the same drop? The concurrent comparison session
 (`1958129`, ~1 h clean) says the same server and time window does not
 drop idle sessions — the mechanism is specific to the phone's network
-path, not to de_comm or the server. A Linux unit on a stable link does
-not drop.
+path, not to de_comm or the server. The comparison unit's OS is not on
+record, so the honest statement is narrower: a non-phone client on a
+stable link does not drop.
 
 ### Fix recommendation
 

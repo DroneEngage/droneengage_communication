@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <vector>
 #include <sys/socket.h>
 
@@ -366,6 +367,20 @@ namespace comm
                                             const uint64_t& now);
 
             /**
+             * @brief GL-0135: true when the advert carries the GL-0133
+             * sim flag and this is a production build. Always false in a
+             * sim build, so de_comm_sim accepts sim modules.
+             */
+            bool shouldRefuseSimAdvert (const Json_de& msg_cmd) const;
+
+            /**
+             * @brief GL-0135: log + journal + GCS alert for a refused sim
+             * module - once for each module id, not once per advert.
+             */
+            void refuseSimModule (const std::string& module_id,
+                                  const std::string& src);
+
+            /**
              * @brief fills the unit location from a module-reported 9102
              * message (la/ln degE7, a/r mm, ha mm, y cdeg) and stamps
              * m_last_module_location_time for updateStaticLocation().
@@ -477,6 +492,12 @@ namespace comm
              * module_id (monotonic usec) - throttles the journal/GCS alert.
              */
             std::map <std::string, uint64_t> m_dup_fcb_warned;
+
+            /**
+             * @brief GL-0135: module ids already refused as sim modules -
+             * one error message per module id, not one per advert.
+             */
+            std::set <std::string> m_sim_refused;
 
             /**
              * @brief monotonic usec of the last module-reported 9102.

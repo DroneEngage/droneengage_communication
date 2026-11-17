@@ -21,6 +21,7 @@
 
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
+#include "../de_common/helpers/de_sim_gate.hpp"
 
 
 #include "../de_common/de_databus/messages.hpp"
@@ -826,6 +827,41 @@ bool de::comm::CUavosModulesManager::refuseDuplicateNavAdapter (const std::strin
     return true;
 }
 
+/**
+* @brief GL-0135: true when the advert carries the GL-0133 sim flag and
+* this is a production build - a _sim binary on a real bench must not
+* register. Always false in a sim build, so de_comm_sim accepts them.
+*/
+bool de::comm::CUavosModulesManager::shouldRefuseSimAdvert (const Json& msg_cmd) const
+{
+#if DE_SIM_BUILD
+    (void)msg_cmd;
+    return false;
+#else
+    return msg_cmd.contains(JSON_INTERMODULE_SIM)
+        && msg_cmd[JSON_INTERMODULE_SIM].is_boolean()
+        && msg_cmd[JSON_INTERMODULE_SIM].get<bool>();
+#endif
+}
+
+/**
+* @brief GL-0135: refuse a sim module on a production build - log,
+* journal and warn the operator once for each module id, so repeat
+* adverts cannot flood the GCS (the DE-0097 lesson).
+*/
+void de::comm::CUavosModulesManager::refuseSimModule (const std::string& module_id, const std::string& src)
+{
+    if (!m_sim_refused.insert(module_id).second) return;
+
+    const std::string warn_text = std::string("sim module refused: ") + module_id
+        + " from " + src + " - production de_comm does not accept sim builds";
+    PLOG(plog::warning) << warn_text;
+    mission_supervisor::CSupervisor::getInstance().journalUnit(warn_text);
+    andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
+        std::string(), 0, ERROR_TYPE_ERROR_MODULE,
+        NOTIFICATION_TYPE_ALERT, warn_text);
+}
+
 bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport)
 {
 
@@ -848,10 +884,21 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     * this is the main list of modules.
     */
     
-    const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST]; 
-        
+    const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST];
+
+    // GL-0135: a production de_comm refuses a sim module advert; check
+    // every advert so a module cannot switch after registering.
+    if (shouldRefuseSimAdvert(msg_cmd))
+    {
+        char src[96];
+        snprintf(src, sizeof(src), "%s:%u",
+                 inet_ntoa(ssock->sin_addr), ntohs(ssock->sin_port));
+        refuseSimModule(module_id, src);
+        return updated;
+    }
+
     auto module_entry = m_modules_list.find(module_id);
-    if (module_entry == m_modules_list.end()) 
+    if (module_entry == m_modules_list.end())
     {
         // New Module not registered in m_modules_list
 
@@ -1099,10 +1146,19 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     MODULE_ITEM_TYPE * module_item;
     const std::string& module_id = std::string(msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>()); 
     
-    const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST]; 
-        
+    const Json& message_array = msg_cmd[JSON_INTERMODULE_MODULE_MESSAGES_LIST];
+
+    // GL-0135: a production de_comm refuses a sim module advert; check
+    // every advert so a module cannot switch after registering.
+    if (shouldRefuseSimAdvert(msg_cmd))
+    {
+        const std::string src = std::string("unix:") + ssock->sun_path;
+        refuseSimModule(module_id, src);
+        return updated;
+    }
+
     auto module_entry = m_modules_list.find(module_id);
-    if (module_entry == m_modules_list.end()) 
+    if (module_entry == m_modules_list.end())
     {
         // New Module not registered in m_modules_list
 

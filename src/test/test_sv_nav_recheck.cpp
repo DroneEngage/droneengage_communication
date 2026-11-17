@@ -88,6 +88,39 @@ int main ()
                                recheck_active),
           "boot resync active: no check");
 
+    // DE-0193: the {fs, warn} fold - a hello with fs but no warn clears
+    // the cached warn list; READY and status.launch read the same pair
+    {
+        Json_de fs = Json_de(nullptr);
+        Json_de warn = Json_de::array();
+
+        // hello{fs, warn:[a]} -> both stored
+        svNavFsFold({{"fs", {{"gcs", 1}}}, {"warn", Json_de::array({"a"})}},
+                    fs, warn);
+        CHECK(fs == Json_de({{"gcs", 1}}), "fs stored");
+        CHECK(warn == Json_de::array({"a"}), "warn stored");
+
+        // hello{fs} -> warn list cleared, fs updated
+        svNavFsFold({{"fs", {{"gcs", 0}}}}, fs, warn);
+        CHECK(fs == Json_de({{"gcs", 0}}), "fs updated");
+        CHECK(warn.empty(), "absent warn clears the old list");
+
+        // hello{warn:[b]} alone -> list set, fs untouched
+        svNavFsFold({{"warn", Json_de::array({"b"})}}, fs, warn);
+        CHECK(fs == Json_de({{"gcs", 0}}), "fs untouched by a warn-only report");
+        CHECK(warn == Json_de::array({"b"}), "warn-only report sets the list");
+
+        // hello{} -> nothing moves
+        svNavFsFold({{"e", "hello"}}, fs, warn);
+        CHECK(fs == Json_de({{"gcs", 0}}) && warn == Json_de::array({"b"}),
+              "a report without fs/warn changes nothing");
+
+        // a non-array warn next to fs still clears (defensive)
+        svNavFsFold({{"fs", {{"gcs", 2}}}, {"warn", "oops"}}, fs, warn);
+        CHECK(fs == Json_de({{"gcs", 2}}) && warn.empty(),
+              "a non-array warn clears like an absent one");
+    }
+
     if (g_fails == 0)
         std::printf("%d/%d checks passed\n", g_checks, g_checks);
     return g_fails;

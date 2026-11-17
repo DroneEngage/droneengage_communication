@@ -400,12 +400,10 @@ bool CSupervisor::standbyPreflightResult (const int nav_id, const bool ok,
         }
         journalAppend("STANDBY_NOT_READY " + joined);
     }
-    // D4: the preflight result also reports the FC failsafe params +
-    // the degraded-but-not-refusing warnings
-    if (ms.contains("fs"))
-        m_nav_fs = ms["fs"];
-    if (ms.contains("warn") && ms["warn"].is_array())
-        m_nav_fs_warn = ms["warn"];
+    // D4/DE-0193: the preflight result also reports the FC failsafe
+    // params + the degraded-but-not-refusing warnings; with fs present
+    // warn is authoritative (absent = cleared, never stale)
+    svNavFsFold(ms, m_nav_fs, m_nav_fs_warn);
     m_standby_ready   = ok;
     m_standby_reasons = reasons;
     m_status_dirty    = true;   // ready/reasons/age_s/fs moved

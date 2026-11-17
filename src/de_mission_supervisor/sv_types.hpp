@@ -105,6 +105,28 @@ inline bool svHelloNeedsRecheck (const Json_de& hello, const bool has_pkg,
 }
 
 
+/// DE-0193: fold a nav-status {fs, warn} report into the cached pair.
+/// "fs" is kept only when the field is present. When fs arrives, warn
+/// is authoritative with it - de_mavlink leaves "warn" out when the
+/// list is empty, so an absent or non-array warn clears the cached
+/// list instead of keeping a stale one. A warn alone (no fs in the
+/// same message) still updates the list.
+inline void svNavFsFold (const Json_de& ms, Json_de& fs, Json_de& warn)
+{
+    if (ms.contains("fs"))
+    {
+        fs = ms["fs"];
+        warn = (ms.contains("warn") && ms["warn"].is_array())
+               ? ms["warn"] : Json_de::array();
+        return;
+    }
+    if (ms.contains("warn") && ms["warn"].is_array())
+    {
+        warn = ms["warn"];
+    }
+}
+
+
 /// P4B-01: the once_per dedup scope on an event trigger ("target" |
 /// "event" | "run" in the package)
 enum class SvOncePer

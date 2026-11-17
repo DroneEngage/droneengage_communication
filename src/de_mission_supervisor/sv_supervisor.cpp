@@ -1265,6 +1265,11 @@ void CSupervisor::startRunNow (const std::string& sender, const std::string& mis
                 cmds.insert(cmds.end(), sc.begin(), sc.end());
                 m_persist_dirty = true;
             }
+            // P4B-05 (D7b): the alloc table is run-scoped - the aid
+            // embeds the run id, so every row a previous run left is
+            // stale; reset on every new run, not only on fleet packages
+            // (beginAllocation is not has_fleet-gated)
+            m_alloc.reset();
             // P4A-04: a fresh run restarts this unit's per-run sequence
             // at 1 (receivers reset their src ordering on a run change);
             // then the pre-START buffer flushes - matching-run events

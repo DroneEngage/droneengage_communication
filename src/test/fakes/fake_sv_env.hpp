@@ -16,6 +16,8 @@
 
 #include <functional>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -36,6 +38,10 @@ struct RecordedSend
     std::string raw;               ///< the wire text for bus sends
 };
 
+/// guards every shared recorder + table below - the supervisor tick
+/// thread pushes while the test thread reads
+extern std::mutex g_lock;
+
 extern std::vector<RecordedSend> bus_sends;      ///< processIncommingServerMessage
 extern std::vector<RecordedSend> module_sends;   ///< sendIntermoduleToModule / forwardCommandsToModules
 extern std::vector<RecordedSend> server_sends;   ///< CAndruavCommServerManager::API_sendCMD
@@ -55,11 +61,12 @@ extern std::vector<std::function<void(int)>> congestion_listeners;
 /// back to the default environment (keeps the config paths the test set)
 void reset ();
 
-/// first bus send whose cmd["a"] == action (nullptr when none)
-const RecordedSend* findBusAction (const std::string& action);
+/// first bus send whose cmd["a"] == action - a copy under the lock
+/// (nullopt when none; the vectors cannot dangle into the caller)
+std::optional<RecordedSend> findBusAction (const std::string& action);
 
-/// last server send carrying an "st" field - the 1087 status push
-const Json_de* lastStatus ();
+/// last server send carrying an "st" field - a copy under the lock
+std::optional<Json_de> lastStatus ();
 
 } // namespace sv_fake
 

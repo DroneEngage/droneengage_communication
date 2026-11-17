@@ -32,6 +32,8 @@
 namespace sv_fake
 {
 
+std::mutex g_lock;
+
 std::vector<RecordedSend> bus_sends;
 std::vector<RecordedSend> module_sends;
 std::vector<RecordedSend> server_sends;
@@ -50,6 +52,7 @@ std::vector<std::function<void(int)>> congestion_listeners;
 
 void reset ()
 {
+    std::lock_guard<std::mutex> lock(g_lock);
     bus_sends.clear();
     module_sends.clear();
     server_sends.clear();
@@ -65,20 +68,22 @@ void reset ()
     congestion_listeners.clear();
 }
 
-const RecordedSend* findBusAction (const std::string& action)
+std::optional<RecordedSend> findBusAction (const std::string& action)
 {
+    std::lock_guard<std::mutex> lock(g_lock);
     for (const RecordedSend& r : bus_sends)
         if (r.cmd.is_object() && r.cmd.value("a", "") == action)
-            return &r;
-    return nullptr;
+            return r;
+    return std::nullopt;
 }
 
-const Json_de* lastStatus ()
+std::optional<Json_de> lastStatus ()
 {
+    std::lock_guard<std::mutex> lock(g_lock);
     for (auto it = server_sends.rbegin(); it != server_sends.rend(); ++it)
         if (it->cmd.is_object() && it->cmd.contains("st"))
-            return &it->cmd;
-    return nullptr;
+            return it->cmd;
+    return std::nullopt;
 }
 
 } // namespace sv_fake
@@ -135,6 +140,7 @@ void de::comm::CUavosModulesManager::processIncommingServerMessage (
                     ? j[ANDRUAV_PROTOCOL_MESSAGE_CMD] : j;
     }
     catch (...) {}
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::bus_sends.push_back(std::move(r));
 }
 
@@ -142,6 +148,7 @@ bool de::comm::CUavosModulesManager::sendIntermoduleToModule (
         const std::string& module_id, const int message_type,
         const Json_de& ms)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::module_sends.push_back(
         sv_fake::RecordedSend{message_type, module_id, ms, std::string()});
     return true;
@@ -150,6 +157,7 @@ bool de::comm::CUavosModulesManager::sendIntermoduleToModule (
 void de::comm::CUavosModulesManager::forwardCommandsToModules (
         const int& message_type, const Json_de& message)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::module_sends.push_back(
         sv_fake::RecordedSend{message_type, "*", message, std::string()});
 }
@@ -157,6 +165,7 @@ void de::comm::CUavosModulesManager::forwardCommandsToModules (
 void de::comm::CUavosModulesManager::forwardOperatorEventToOwner (
         const std::string& d, const Json_de& payload)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::operator_events.push_back(
         sv_fake::RecordedSend{0, d, payload, std::string()});
 }
@@ -165,6 +174,7 @@ bool de::comm::CUavosModulesManager::hasAliveModuleOfClass (
         const std::string& module_class,
         const std::string& exclude_module_id) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     const auto it = sv_fake::alive_ids.find(module_class);
     if (it == sv_fake::alive_ids.end())
         return sv_fake::alive_classes.count(module_class) != 0;
@@ -177,6 +187,7 @@ bool de::comm::CUavosModulesManager::hasAliveModuleOfClass (
 std::vector<std::string> de::comm::CUavosModulesManager::aliveModuleIdsOfClass (
         const std::string& module_class) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     const auto it = sv_fake::alive_ids.find(module_class);
     return it == sv_fake::alive_ids.end()
                ? std::vector<std::string>() : it->second;
@@ -188,6 +199,7 @@ std::vector<std::string> de::comm::CUavosModulesManager::aliveModuleIdsOfClass (
 bool de::comm::CCapabilityRegistry::hasAction (const std::string& ns,
                                                const std::string& act) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     const auto it = sv_fake::cap_adverts.find(ns);
     return it != sv_fake::cap_adverts.end() &&
            it->second.contains("actions") &&
@@ -196,12 +208,14 @@ bool de::comm::CCapabilityRegistry::hasAction (const std::string& ns,
 
 Json_de de::comm::CCapabilityRegistry::advertOf (const std::string& ns) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     const auto it = sv_fake::cap_adverts.find(ns);
     return it == sv_fake::cap_adverts.end() ? Json_de() : it->second;
 }
 
 std::vector<std::string> de::comm::CCapabilityRegistry::namespaces () const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     std::vector<std::string> out;
     for (const auto& kv : sv_fake::cap_adverts) out.push_back(kv.first);
     return out;
@@ -209,12 +223,14 @@ std::vector<std::string> de::comm::CCapabilityRegistry::namespaces () const
 
 std::string de::comm::CCapabilityRegistry::ownerModule (const std::string& ns) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     const auto it = sv_fake::cap_owner.find(ns);
     return it == sv_fake::cap_owner.end() ? std::string() : it->second;
 }
 
 bool de::comm::CCapabilityRegistry::moduleAdvertised (const std::string& module_id) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     for (const auto& kv : sv_fake::cap_owner)
         if (kv.second == module_id) return true;
     return false;
@@ -231,6 +247,7 @@ de::comm::CCpuAggregator::CCpuAggregator (const CpuMonitorConfig&) {}
 de::andruav_servers::CAndruavCommServerManager::COutQueueSnapshot
 de::andruav_servers::CAndruavCommServerManager::queueStats () const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     COutQueueSnapshot s;
     s.level = sv_fake::congestion;
     return s;
@@ -238,12 +255,14 @@ de::andruav_servers::CAndruavCommServerManager::queueStats () const
 
 int de::andruav_servers::CAndruavCommServerManager::getCongestionLevel () const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     return sv_fake::congestion;
 }
 
 void de::andruav_servers::CAndruavCommServerManager::addCongestionListener (
         const std::function<void(int)>& fn)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::congestion_listeners.push_back(fn);
 }
 
@@ -251,6 +270,7 @@ void de::andruav_servers::CAndruavCommServerManager::API_sendCMD (
         const std::string& target_party_id, const int command_type,
         const Json_de& msg) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::server_sends.push_back(
         sv_fake::RecordedSend{command_type, target_party_id, msg, std::string()});
 }
@@ -259,6 +279,7 @@ void de::andruav_servers::CAndruavCommServerManager::API_sendCMD (
         const std::string& target_party_id, const int command_type,
         const Json_de& msg, const COutMeta&) const
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::server_sends.push_back(
         sv_fake::RecordedSend{command_type, target_party_id, msg, std::string()});
 }
@@ -276,6 +297,7 @@ void de::andruav_servers::CAndruavFacade::API_sendErrorMessage (
 {
     (void) target_party_id; (void) error_number;
     (void) info_type; (void) notification_type;
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::errors.push_back(description);
 }
 
@@ -283,6 +305,7 @@ void de::andruav_servers::CAndruavParser::parseCommand (
         const std::string& sender_party_id, const int& command_type,
         const Json_de&)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::parses.push_back("cmd:" + std::to_string(command_type) +
                               ":" + sender_party_id);
 }
@@ -290,6 +313,7 @@ void de::andruav_servers::CAndruavParser::parseCommand (
 void de::andruav_servers::CAndruavParser::parseRemoteExecuteCommand (
         const std::string& sender_party_id, const Json_de&)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::parses.push_back("remote:" + sender_party_id);
 }
 
@@ -311,6 +335,7 @@ void de::andruav_servers::CAndruavCommServer::onTextMessageRecieved (const std::
 void de::andruav_servers::CAndruavCommServer::API_pingServer () {}
 void de::andruav_servers::CAndruavCommServer::API_pingServer (const int64_t burst_id)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::pings.push_back(burst_id);
 }
 void de::andruav_servers::CAndruavCommServer::API_sendSystemMessage (const int, const Json_de&) const {}
@@ -334,6 +359,7 @@ void de::andruav_servers::CAndruavCommServerLocal::onTextMessageRecieved (const 
 void de::andruav_servers::CAndruavCommServerLocal::API_pingServer () {}
 void de::andruav_servers::CAndruavCommServerLocal::API_pingServer (const int64_t burst_id)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::pings.push_back(burst_id);
 }
 void de::andruav_servers::CAndruavCommServerLocal::API_sendSystemMessage (const int, const Json_de&) const {}

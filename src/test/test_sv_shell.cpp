@@ -18,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -80,14 +82,16 @@ static bool poll (const std::function<bool()>& cond, const int timeout_ms)
 }
 
 
-/// the last invoke the shell sent for <ns>.<act> (nullptr when none)
-static const sv_fake::RecordedSend* findInvoke (const std::string& act)
+/// the last invoke the shell sent for <ns>.<act> - a copy taken under
+/// the fake lock, so the tick thread can keep pushing safely
+static std::optional<sv_fake::RecordedSend> findInvoke (const std::string& act)
 {
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     for (auto it = sv_fake::module_sends.rbegin();
          it != sv_fake::module_sends.rend(); ++it)
         if (it->cmd.is_object() && it->cmd.value("act", "") == act)
-            return &*it;
-    return nullptr;
+            return *it;
+    return std::nullopt;
 }
 
 
@@ -113,12 +117,15 @@ bool test_package_load_ready ()
         {"pkg", PKG_TEXT}, {"hash", svSha256Hex(PKG_TEXT)}}));
     ASSERT_TRUE(poll([&sv]() { return sv.isV2(); }, 2000));
     ASSERT_TRUE(!sv.isV2Running());
-    ASSERT_TRUE(sv_fake::errors.empty());
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        ASSERT_TRUE(sv_fake::errors.empty());
+    }
     ASSERT_TRUE(std::filesystem::exists(g_dir / "de_package.json"));
     ASSERT_TRUE(poll([]()
     {
-        const Json_de* st = sv_fake::lastStatus();
-        return st != nullptr && st->value("st", "") == "READY";
+        const std::optional<Json_de> st = sv_fake::lastStatus();
+        return st.has_value() && st->value("st", "") == "READY";
     }, 2000));
     return true;
 }
@@ -132,7 +139,7 @@ bool test_start_running ()
     CSupervisor& sv = CSupervisor::getInstance();
     sv.onSupervisorAction("gcs1", Json::object({{"a", "start"}}));
     ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 2000));
-    ASSERT_TRUE(poll([]() { return findInvoke("scan") != nullptr; }, 2000));
+    ASSERT_TRUE(poll([]() { return findInvoke("scan").has_value(); }, 2000));
     sv.onCapabilityResult("de_sdr",
         Json::object({{"id", findInvoke("scan")->cmd.value("id", "")},
                       {"ok", true}}));
@@ -160,7 +167,7 @@ bool test_gate_release ()
     std::cout << "Testing: gate release on sdr.signal..." << std::endl;
     CSupervisor& sv = CSupervisor::getInstance();
     sv.onExternalEvent("sdr.signal", Json::object(), "sdr");
-    ASSERT_TRUE(poll([]() { return findInvoke("report") != nullptr; }, 3000));
+    ASSERT_TRUE(poll([]() { return findInvoke("report").has_value(); }, 3000));
     CSupervisor::getInstance().onCapabilityResult("de_sdr",
         Json::object({{"id", findInvoke("report")->cmd.value("id", "")},
                       {"ok", true}}));
@@ -177,8 +184,8 @@ bool test_stop ()
     ASSERT_TRUE(poll([&sv]() { return !sv.isV2Running(); }, 2000));
     ASSERT_TRUE(poll([]()
     {
-        const Json_de* st = sv_fake::lastStatus();
-        return st != nullptr && st->value("st", "") == "STOPPED";
+        const std::optional<Json_de> st = sv_fake::lastStatus();
+        return st.has_value() && st->value("st", "") == "STOPPED";
     }, 2000));
     return true;
 }
@@ -207,7 +214,11 @@ static void setupEnv ()
 
 int main (int argc, char** argv)
 {
-    g_dir = std::filesystem::temp_directory_path() / "sv_shell_run";
+    const char* dir_env = std::getenv("SV_SHELL_DIR");
+    g_dir = (dir_env != nullptr && dir_env[0] != '\0')
+          ? std::filesystem::path(dir_env)
+          : std::filesystem::temp_directory_path() /
+                ("sv_shell_run_" + std::to_string(::getpid()));
     const char* phase_env = std::getenv("SV_SHELL_PHASE");
     const std::string phase = phase_env != nullptr ? phase_env : "1";
 
@@ -238,6 +249,7 @@ int main (int argc, char** argv)
         }
         std::cout << "sv-shell: phase 1 done - re-exec for resume"
                   << std::endl;
+        ::setenv("SV_SHELL_DIR", g_dir.string().c_str(), 1);
         ::setenv("SV_SHELL_PHASE", "2", 1);
         ::execv("/proc/self/exe", argv);
         std::cerr << "exec failed" << std::endl;

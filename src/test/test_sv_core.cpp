@@ -1714,10 +1714,10 @@ bool test_p207_trigger_priority_tiebreak ()
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
     ASSERT_EQ(sv.activeMissionId(), "main");
 
-    // lower priority than the active mission -> suppressed
+    // lower priority than the active mission -> kept for the next lane
     std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 300);
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
-    ASSERT_TRUE(hasJournalContaining(cmds, "trigger ev.lo for lo suppressed (priority 5 <= active 10)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "trigger ev.lo for lo kept (priority 5 <= active 10)"));
 
     // equal-priority tie between mid [16] and midb [21] -> lower segment wins
     cmds = sv.onEvent("ev.mid", Json::object(), "", 400);
@@ -1733,10 +1733,10 @@ bool test_p207_trigger_priority_tiebreak ()
     sv.onNavResult(sv.pendingNavId(), true, "", 500);
     ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
 
-    // ev.mid again: mid is active, midb ties it -> suppressed
+    // ev.mid again: mid is active, midb ties it -> kept for the next lane
     cmds = sv.onEvent("ev.mid", Json::object(), "", 600);
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
-    ASSERT_TRUE(hasJournalContaining(cmds, "suppressed (priority 15 <= active 15)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (priority 15 <= active 15)"));
 
     // op.start matches main - which sits on the stack -> suppressed
     cmds = sv.onEvent("op.start", Json::object(), "", 700);
@@ -1887,43 +1887,183 @@ bool test_p207_preempt_at_hold_resumes_approach ()
 
 bool test_p207_pending_during_activation ()
 {
-    std::cout << "Testing: pending trigger buffer while ACTIVATING..." << std::endl;
+    std::cout << "Testing: kept trigger queue while ACTIVATING..." << std::endl;
 
-    // event during ACTIVATING is buffered and evaluated after the nav result
+    // events during ACTIVATING are kept and drain FIFO on the nav result
     {
         CSupervisorCore sv;
         startP207RunAndGetNavId(sv);
         ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
 
         std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 100);
-        ASSERT_TRUE(hasJournalContaining(cmds, "pending (activation in progress)"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
 
-        // a weaker event loses to the pending one
+        // a weaker event is kept too - it is not superseded or dropped
         cmds = sv.onEvent("ev.lo", Json::object(), "", 200);
-        ASSERT_TRUE(hasJournalContaining(cmds, "suppressed (pending hi wins)"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
 
-        // the result completes activation; the pending hi (20 > 10) preempts
+        // the result completes activation; hi (20 > 10) preempts main and
+        // lo stays queued while the lane is busy again
         cmds = sv.onNavResult(sv.pendingNavId(), true, "", 300);
         ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
         ASSERT_TRUE(hasJournalContaining(cmds, "activating mission hi"));
         ASSERT_EQ(sv.activeMissionId(), "hi");
         // preempted before any current report -> resume at the segment start
         ASSERT_EQ(sv.stack()[0].resume_seq, 1);
+
+        // hi confirms -> the kept lo re-evaluates against it and is kept
+        // again (5 <= 20): it waits for the next free lane
+        const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+        ASSERT_TRUE(go != nullptr);
+        cmds = sv.onNavResult(go->nav_id, true, "", 400);
+        ASSERT_TRUE(hasJournalContaining(cmds, "mission hi active"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "for lo kept (priority 5 <= active 20)"));
     }
 
-    // a stronger event replaces the pending one
+    // FIFO order: the first-kept trigger evaluates first, loses to the
+    // now-active main and re-keeps; the later hi then preempts
     {
         CSupervisorCore sv;
         startP207RunAndGetNavId(sv);
-        sv.onEvent("ev.lo", Json::object(), "", 100);           // pending lo
+        sv.onEvent("ev.lo", Json::object(), "", 100);           // kept
         std::vector<SvCommand> cmds = sv.onEvent("ev.hi", Json::object(), "", 200);
-        ASSERT_TRUE(hasJournalContaining(cmds, "superseded by hi"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "kept"));       // kept - not superseded
 
         cmds = sv.onNavResult(sv.pendingNavId(), true, "", 300);
-        ASSERT_EQ(sv.activeMissionId(), "hi");                  // hi won
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                    "for lo kept (priority 5 <= active 10)"));   // lo re-kept
+        ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "by hi"));        // hi won the lane
+        ASSERT_EQ(sv.activeMissionId(), "hi");
         ASSERT_EQ(sv.stack().size(), 1u);
     }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0466 (D11b): two triggers that fire while a mission is ACTIVATING
+// are both kept - the old one-slot pending buffer superseded or dropped
+// the second. The queue drains FIFO on the activation result: mid
+// evaluates first and preempts main, hi then wins against mid.
+bool test_d11b_kept_two_during_activating ()
+{
+    std::cout << "Testing: two triggers while ACTIVATING both run (D11b)..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    std::vector<SvCommand> cmds = sv.onEvent("ev.mid", Json::object(), "", 100);
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 200);
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+
+    // main's goto lands -> the queue drains: mid (first in) preempts main
+    cmds = sv.onNavResult(nav_id, true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "by mid"));
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 16);                  // mid's segment start
+
+    // mid confirms -> hi (20 > 15) preempts it
+    cmds = sv.onNavResult(go->nav_id, true, "", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission mid active"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "by hi"));
+    go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 11);                  // hi's segment start
+
+    cmds = sv.onNavResult(go->nav_id, true, "", 500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi active"));
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0466 (D11b): a trigger that loses on priority while a mission is
+// ACTIVE is kept and runs when the active mission ends - the old path
+// journaled the suppression and dropped the trigger for good.
+bool test_d11b_lower_priority_runs_after_end ()
+{
+    std::cout << "Testing: lower-priority trigger runs after the active "
+                 "mission ends (D11b)..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // lo (5 <= 10) loses to the active mission but is kept, not dropped
+    std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 300);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds, "for lo kept"));
+
+    // run main out: latch the gate event, then fly the release and the
+    // end block
+    sv.onEvent("drop.ready", Json::object(), "", 350);
+    sv.onFcCurrent(3, 360);
+    sv.onFcCurrent(4, 370);
+    cmds = sv.onFcCurrent(5, 380);           // gate releases to 7
+    const SvCommand* rel = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(rel != nullptr);
+    sv.onNavResult(rel->nav_id, true, "", 390);
+    sv.onFcCurrent(7, 395);
+    cmds = sv.onFcCurrent(8, 400);           // end.hold -> main completes
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+
+    // the kept lo trigger fires as the lane frees
+    ASSERT_TRUE(hasJournalContaining(cmds, "trigger ev.lo -> mission lo"));
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 26);                  // lo's segment start
+    ASSERT_EQ(sv.activeMissionId(), "lo");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0466 (D11b): the kept queue keeps a fixed bound - the trigger that
+// arrives past it while the lane is busy is dropped. The bound is pinned
+// at 16 (same as the paused queue's SV_PAUSED_QUEUE_MAX).
+bool test_d11b_kept_queue_overflow ()
+{
+    std::cout << "Testing: kept trigger queue keeps its bound (D11b)..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    int kept = 0, dropped = 0;
+    for (int i = 0; i < 17; ++i)                 // bound 16 + one over
+    {
+        const std::vector<SvCommand> c =
+            sv.onEvent("ev.hi", Json::object(), "", 100 + i);
+        for (const SvCommand& j : c)
+        {
+            if (j.kind != SvCmdKind::JOURNAL) continue;
+            if (j.text.find(" kept (") != std::string::npos) ++kept;
+            if (j.text.find("queue full") != std::string::npos) ++dropped;
+        }
+    }
+    ASSERT_EQ(kept, 16);
+    ASSERT_EQ(dropped, 1);
+
+    // the kept entries still drain: the first one preempts main
+    const std::vector<SvCommand> cmds = sv.onNavResult(nav_id, true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission hi"));
 
     std::cout << "passed" << std::endl;
     return true;
@@ -2050,7 +2190,7 @@ bool test_p207_paused_queue ()
     ASSERT_TRUE(sv.isLatched("random"));                          // latched
     ASSERT_FALSE(hasJournalContaining(cmds, "queued"));           // not queued
 
-    // resume drains the queue in order: lo suppressed (5<=10), hi preempts
+    // resume drains the queue in order: lo kept (5<=10), hi preempts
     sv.onFcMode("auto", true, true, 390);
     cmds = sv.onResume(400);
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
@@ -2060,7 +2200,7 @@ bool test_p207_paused_queue ()
         if (c.kind == SvCmdKind::JOURNAL)
         {
             if (first_suppress < 0 &&
-                c.text.find("for lo suppressed") != std::string::npos)
+                c.text.find("for lo kept") != std::string::npos)
                 first_suppress = idx;
             if (first_activate < 0 &&
                 c.text.find("activating mission hi") != std::string::npos)
@@ -2113,7 +2253,7 @@ bool test_p440_paused_queue_persists ()
     cmds = sv.onRestoreRun(saved, "auto", true, true, 2, "", 400);
     ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
 
-    // resume replays the two rows in order: lo suppressed, hi preempts
+    // resume replays the two rows in order: lo kept, hi preempts
     sv.onFcMode("auto", true, true, 490);
     cmds = sv.onResume(500);
     ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
@@ -2123,7 +2263,7 @@ bool test_p440_paused_queue_persists ()
         if (c.kind == SvCmdKind::JOURNAL)
         {
             if (first_suppress < 0 &&
-                c.text.find("for lo suppressed") != std::string::npos)
+                c.text.find("for lo kept") != std::string::npos)
                 first_suppress = idx;
             if (first_activate < 0 &&
                 c.text.find("activating mission hi") != std::string::npos)
@@ -2146,7 +2286,7 @@ bool test_p440_paused_queue_persists ()
     ASSERT_TRUE(sv2.engineState() == SvEngineState::PAUSED);
     sv2.onFcMode("auto", true, true, 590);
     cmds = sv2.onResume(600);
-    ASSERT_TRUE(hasJournalContaining(cmds, "for lo suppressed"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "for lo kept"));
     ASSERT_FALSE(hasJournalContaining(cmds, "activating mission hi"));
 
     std::cout << "passed" << std::endl;
@@ -2209,10 +2349,10 @@ bool test_p207_manual_activate ()
     sv.onFcCurrent(1, 100);
     sv.onFcCurrent(2, 200);
 
-    // lower priority than active -> suppressed
+    // lower priority than active -> kept for the next free lane (D11b)
     std::vector<SvCommand> cmds = sv.onActivateMission("lo", 300);
     ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
-    ASSERT_TRUE(hasJournalContaining(cmds, "suppressed"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept"));
 
     // unknown mission -> error
     ASSERT_EQ(countKind(sv.onActivateMission("ghost", 310), SvCmdKind::ERROR_CMD), 1);
@@ -6671,6 +6811,9 @@ int main ()
     if (!test_p207_stale_report_is_mission_scoped()) return 1;
     if (!test_p207_preempt_at_hold_resumes_approach()) return 1;
     if (!test_p207_pending_during_activation())  return 1;
+    if (!test_d11b_kept_two_during_activating())   return 1;
+    if (!test_d11b_lower_priority_runs_after_end()) return 1;
+    if (!test_d11b_kept_queue_overflow())          return 1;
     if (!test_p207_contingency_clears_stack())   return 1;
     if (!test_p207_stack_overflow())             return 1;
     if (!test_p207_paused_queue())               return 1;

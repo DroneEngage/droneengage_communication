@@ -218,6 +218,23 @@ SvResyncDecision svDecideResync (const SvPackage& pkg, const Json_de& saved,
                                  bool flying, int cur_seq);
 
 
+// MP-0466 (D11b): max triggers kept while the mission lane is busy
+// (same bound as the paused queue's SV_PAUSED_QUEUE_MAX)
+constexpr size_t SV_KEPT_TRIGGER_MAX = 16;
+
+/// MP-0466 (D11b): one kept trigger - an event trigger keeps its own
+/// detection (name + envelope id, the m_paused_events shape) so the
+/// replay resolves its own envelope, not the newest event with the same
+/// name; a manual keep is a mission or template id in `cause`.
+struct SvKeptTrigger
+{
+    bool        manual = false;   ///< cause is a mission/template id
+    std::string cause;            ///< event name, or mission/template id
+    SvEventSeen seen;             ///< the detection (has_seen only)
+    bool        has_seen = false;
+};
+
+
 class CSupervisorCore
 {
     public:
@@ -701,9 +718,18 @@ class CSupervisorCore
                             const bool manual, const Json_de& ctx,
                             const int64_t now_ms, std::vector<SvCommand>& cmds,
                             const std::string& approved_kind = std::string());
-        /// evaluate the one-slot pending trigger after an activation
-        /// confirms (nav result or, P2-09, a guided-end current match)
-        void evaluatePending (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// MP-0466 (D11b): re-evaluate the kept triggers FIFO while the
+        /// lane can take a candidate - a free lane activates the first
+        /// entry, an ACTIVE/ENDING one makes each compete on priority
+        /// (losers re-keep); ACTIVATING/CONTINGENCY keeps them for the
+        /// next drain. Runs only while the engine is RUNNING.
+        void drainKeptTriggers (const int64_t now_ms, std::vector<SvCommand>& cmds);
+        /// MP-0466 (D11b): keep a suppressed trigger for the next
+        /// lane-free re-evaluation (bounded: SV_KEPT_TRIGGER_MAX, FIFO)
+        void keepTrigger (const std::string& cause, const bool manual,
+                          const Json_de& ctx, const std::string& cand_id,
+                          const std::string& why,
+                          std::vector<SvCommand>& cmds);
         /// the FC reported current == the awaited segment start: the
         /// activation is confirmed (clears the deadline; a guided-end
         /// resume has no nav result, so ACTIVE completes here)
@@ -957,15 +983,13 @@ class CSupervisorCore
         uint64_t                m_seen_epoch = 0;
         std::vector<SvFrame>  m_preemption_stack;
 
-        // P2-07: one-slot pending trigger while a mission is ACTIVATING
-        // (evaluated after the nav result); a second event during the wait
-        // replaces it only when its candidate has higher priority.
-        bool            m_pending_valid = false;
-        bool            m_pending_manual = false; // key is a mission id, not event
-        std::string     m_pending_key;
-        std::string     m_pending_mission;
-        int             m_pending_priority = 0;
-        int             m_pending_seg_start = 0;
+        // MP-0466 (D11b): triggers kept while the lane is busy - while a
+        // mission is ACTIVATING, or while a same/higher-priority mission
+        // holds the lane. FIFO, bounded (SV_KEPT_TRIGGER_MAX), drained
+        // when the active mission ends or the lane frees. Replaces the
+        // P2-07 one-slot pending buffer, which superseded or dropped a
+        // second trigger.
+        std::deque<SvKeptTrigger> m_kept_triggers;
 
         // P2-07: trigger events latched while PAUSED are replayed FIFO on
         // resume (max SV_PAUSED_QUEUE_MAX). Each entry keeps the whole

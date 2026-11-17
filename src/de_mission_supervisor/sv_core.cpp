@@ -151,7 +151,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
@@ -235,7 +235,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
@@ -320,7 +320,7 @@ std::vector<SvCommand> CSupervisorCore::onStart (const std::string& run_id, cons
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
@@ -437,7 +437,7 @@ std::vector<SvCommand> CSupervisorCore::onStop ()
     m_arrive_pending = false;              // P4A-10
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     clearGuided();
     m_expected_modes.clear();
@@ -692,6 +692,9 @@ std::vector<SvCommand> CSupervisorCore::onResume (const int64_t now_ms)
             (m_paged_uploads ? pagedActivationTimeoutMs()
                              : SV_ACTIVATION_TIMEOUT_MS);
     }
+    // MP-0466: a park while PAUSED left kept triggers unevaluated - the
+    // resume is the first RUNNING moment they can try again
+    drainKeptTriggers(now_ms, cmds);
     return finish(std::move(cmds));
 }
 
@@ -1089,7 +1092,7 @@ std::vector<SvCommand> CSupervisorCore::onVehicleDisarmed (const int64_t now_ms)
     m_arrive_pending = false;              // P4A-10
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     clearGuided();
 
@@ -1237,7 +1240,7 @@ void CSupervisorCore::applyOpEnd (const std::string& policy,
     // no queued trigger replays, no gate release waits for a retry
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
-    m_pending_valid = false;
+    m_kept_triggers.clear();
     m_paused_events.clear();
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
@@ -1567,13 +1570,12 @@ std::vector<SvCommand> CSupervisorCore::onNavResult (const int nav_id, const boo
                 m_current_seq == m_awaiting_start_seq)
                 confirmActivationStart(now_ms, cmds);
 
-            // P2-07: a trigger event buffered while ACTIVATING is
-            // evaluated now that the new mission is ACTIVE
-            evaluatePending(now_ms, cmds);
+            // P2-07/MP-0466: triggers kept while ACTIVATING re-evaluate
+            // now that the new mission is ACTIVE
+            drainKeptTriggers(now_ms, cmds);
         }
         else
         {
-            m_pending_valid = false;
             if (m_engine != SvEngineState::RUNNING)
             {
                 // P4B-11: the activation was superseded while the run was
@@ -1748,7 +1750,6 @@ std::vector<SvCommand> CSupervisorCore::onGuidedRequest (const Json_de& params,
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
 
@@ -1830,6 +1831,9 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
         cmds.push_back(SvCommand::journal("guided ended - preemption stack empty"));
         m_active_mission.clear();
         m_mission_state = SvMissionState::NONE;
+        // MP-0466: the lane is free - kept triggers re-evaluate (a pause
+        // keeps them for the resume)
+        drainKeptTriggers(now_ms, cmds);
         cmds.push_back(SvCommand::status());
         return finish(std::move(cmds));
     }
@@ -1844,7 +1848,6 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
     m_hold_since_ms = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
 
     // "mode" = pilot changed the FC mode; "depilot" = the operator switched
     // DE-Pilot (the owner of DE-driven GUIDED flight) to another operation
@@ -1907,6 +1910,9 @@ std::vector<SvCommand> CSupervisorCore::onGuidedEnded (const std::string& why,
             expectModes({"guided", "loiter", "brake"}, now_ms);
         }
     }
+    // MP-0466: a parked lane is free - kept triggers re-evaluate while
+    // RUNNING; a pauseRun above keeps them for the resume instead
+    drainKeptTriggers(now_ms, cmds);
     cmds.push_back(SvCommand::status());
     return finish(std::move(cmds));
 }
@@ -2271,9 +2277,11 @@ std::vector<SvCommand> CSupervisorCore::onActivationAborted (
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_pending_nav_id = -1;
-    m_pending_valid = false;
     m_awaiting_start_seq = -1;
     m_activation_deadline_ms = -1;
+    // MP-0466: the lane is free - kept triggers re-evaluate now (the
+    // abort comment above is exactly the "try again" they get)
+    drainKeptTriggers(now_ms, cmds);
     cmds.push_back(SvCommand::status());
     return finish(std::move(cmds));
 }
@@ -2706,7 +2714,7 @@ void CSupervisorCore::confirmActivationStart (const int64_t now_ms,
                                       std::to_string(m_current_seq)));
     // P2-09: a guided-end resume sends no goto, so no nav result ever
     // arrives - the current report itself completes the activation and
-    // drains the pending trigger slot.
+    // drains the kept trigger queue.
     if (m_mission_state == SvMissionState::ACTIVATING &&
         m_pending_nav_id < 0)
     {
@@ -2715,42 +2723,101 @@ void CSupervisorCore::confirmActivationStart (const int64_t now_ms,
                                           " active (activation " +
                                           std::to_string(m_activation_no) + ")"));
         cmds.push_back(SvCommand::status());
-        evaluatePending(now_ms, cmds);
+        drainKeptTriggers(now_ms, cmds);
     }
 }
 
 
-void CSupervisorCore::evaluatePending (const int64_t now_ms,
-                                       std::vector<SvCommand>& cmds)
+/// MP-0466 (D11b): rebuild the firing detection from an instantiation
+/// ctx's "event" block (the fields instCtx writes: id,n,p,src,t,tgt,
+/// rl,via). A ctx without an event envelope (manual, op.start) returns
+/// false - the keep then replays by name like the old pending slot did.
+static bool svEventSeenFromCtx (const Json_de& ctx, SvEventSeen& out)
 {
-    if (!m_pending_valid) return;
-    const std::string key = m_pending_key;
-    const bool manual = m_pending_manual;
-    const std::string mid = m_pending_mission;
-    m_pending_valid = false;
-    if (manual)
+    if (!ctx.contains("event") || !ctx["event"].is_object()) return false;
+    const Json_de& e = ctx["event"];
+    if (!e.contains("n") || !e["n"].is_string() ||
+        e["n"].get<std::string>().empty())
+        return false;
+    out = SvEventSeen();
+    out.name = e["n"].get<std::string>();
+    if (e.contains("id") && e["id"].is_string())
+        out.envelope_id = e["id"].get<std::string>();
+    if (e.contains("p") && e["p"].is_object())
+        out.payload = e["p"];
+    if (e.contains("src") && e["src"].is_string())
+        out.source_party = e["src"].get<std::string>();
+    if (e.contains("t") && e["t"].is_number())
+        out.fleet_time_ms = e["t"].get<int64_t>();
+    if (e.contains("tgt") && e["tgt"].is_string())
+        out.target_id = e["tgt"].get<std::string>();
+    if (e.contains("rl") && e["rl"].is_string())
+        out.rl = e["rl"].get<std::string>();
+    if (e.contains("via") && e["via"].is_string())
+        out.via = e["via"].get<std::string>();
+    return true;
+}
+
+
+void CSupervisorCore::keepTrigger (const std::string& cause, const bool manual,
+                                   const Json_de& ctx, const std::string& cand_id,
+                                   const std::string& why,
+                                   std::vector<SvCommand>& cmds)
+{
+    // the queue is bounded - past the cap the trigger drops, same as the
+    // paused queue's overflow policy
+    if (m_kept_triggers.size() >= SV_KEPT_TRIGGER_MAX)
     {
-        const auto it = m_package.missions.find(mid);
-        if (it != m_package.missions.end() && !it->second.is_dynamic)
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
+                                          " dropped - trigger queue full"));
+        return;
+    }
+    SvKeptTrigger k;
+    k.manual   = manual;
+    k.cause    = cause;
+    k.has_seen = !manual && svEventSeenFromCtx(ctx, k.seen);
+    m_kept_triggers.push_back(k);
+    cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
+                                      " kept (" + why + ")"));
+}
+
+
+void CSupervisorCore::drainKeptTriggers (const int64_t now_ms,
+                                         std::vector<SvCommand>& cmds)
+{
+    // the run must be RUNNING - a park while PAUSED (or a fault) keeps
+    // the queue for the next drain, the same rule live events obey
+    if (m_engine != SvEngineState::RUNNING) return;
+    // each entry evaluates at most once per call - an entry that
+    // re-keeps waits for the next lane change, so the loop can never
+    // chase a re-queued tail forever
+    std::size_t left = m_kept_triggers.size();
+    while (left-- > 0 && !m_kept_triggers.empty() &&
+           m_mission_state != SvMissionState::ACTIVATING &&
+           m_mission_state != SvMissionState::CONTINGENCY)
+    {
+        const SvKeptTrigger k = m_kept_triggers.front();
+        m_kept_triggers.pop_front();
+        if (k.manual)
         {
-            const Json_de ctx = instCtx(nullptr);
-            maybeActivate({&it->second, nullptr, it->second.priority,
-                           it->second.seg_start}, mid, true, ctx, now_ms, cmds);
-        }
-        else
-        {
-            const auto tt = m_package.templates.find(mid);
-            if (tt != m_package.templates.end())
+            const auto it = m_package.missions.find(k.cause);
+            if (it != m_package.missions.end() && !it->second.is_dynamic)
             {
-                const Json_de ctx = instCtx(nullptr);
-                maybeActivate({nullptr, &tt->second, tt->second.priority, 0},
-                              mid, true, ctx, now_ms, cmds);
+                maybeActivate({&it->second, nullptr, it->second.priority,
+                               it->second.seg_start},
+                              k.cause, true, instCtx(nullptr), now_ms, cmds);
+            }
+            else
+            {
+                const auto tt = m_package.templates.find(k.cause);
+                if (tt != m_package.templates.end())
+                    maybeActivate({nullptr, &tt->second, tt->second.priority, 0},
+                                  k.cause, true, instCtx(nullptr), now_ms, cmds);
             }
         }
-    }
-    else
-    {
-        evaluateTriggers(key, nullptr, now_ms, cmds);
+        else
+            evaluateTriggers(k.cause, k.has_seen ? &k.seen : nullptr,
+                             now_ms, cmds);
     }
 }
 
@@ -2831,44 +2898,14 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
         return;
     }
 
-    // P2-07 #6: while a goto result is awaited the trigger is held in a
-    // one-slot pending buffer; a competing event replaces it only when
-    // its own candidate outranks the pending one.
+    // MP-0466 (D11b): while a goto result is awaited every trigger is
+    // kept in a bounded FIFO queue and re-evaluated when the lane frees
+    // (was: a one-slot pending buffer that superseded or dropped a
+    // second trigger)
     if (m_mission_state == SvMissionState::ACTIVATING)
     {
-        if (!m_pending_valid)
-        {
-            m_pending_valid = true;
-            m_pending_manual = manual;
-            m_pending_key = cause;
-            m_pending_mission = cand_id;
-            m_pending_priority = cand.priority;
-            m_pending_seg_start = cand.order;
-            cmds.push_back(SvCommand::journal("trigger " + cause + " -> " +
-                                              cand_id + " pending (activation in progress)"));
-            return;
-        }
-        const bool replace =
-            cand.priority > m_pending_priority ||
-            (cand.priority == m_pending_priority && cand.order < m_pending_seg_start);
-        if (replace)
-        {
-            cmds.push_back(SvCommand::journal("trigger " + m_pending_key + " for " +
-                                              m_pending_mission +
-                                              " superseded by " + cand_id +
-                                              " (higher priority)"));
-            m_pending_manual = manual;
-            m_pending_key = cause;
-            m_pending_mission = cand_id;
-            m_pending_priority = cand.priority;
-            m_pending_seg_start = cand.order;
-        }
-        else
-        {
-            cmds.push_back(SvCommand::journal("trigger " + cause + " for " +
-                                              cand_id + " suppressed (pending " +
-                                              m_pending_mission + " wins)"));
-        }
+        keepTrigger(cause, manual, ctx, cand_id,
+                    "activation in progress", cmds);
         return;
     }
 
@@ -2942,12 +2979,14 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // ACTIVE (or ENDING): preempt only on strictly higher priority
     const auto it = m_package.missions.find(m_active_mission);
     const int cur_prio = (it != m_package.missions.end()) ? it->second.priority : 0;
+    // MP-0466 (D11b): a trigger that does not outrank the active (or
+    // ENDING) mission is kept, not dropped - it re-evaluates when the
+    // active mission ends or a higher winner frees the lane
     if (cand.priority <= cur_prio)
     {
-        cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
-                                          " suppressed (priority " +
-                                          std::to_string(cand.priority) +
-                                          " <= active " + std::to_string(cur_prio) + ")"));
+        keepTrigger(cause, manual, ctx, cand_id,
+                    "priority " + std::to_string(cand.priority) +
+                    " <= active " + std::to_string(cur_prio), cmds);
         return;
     }
 
@@ -3119,6 +3158,9 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_current_step.clear();
+    // MP-0466: the lane is free - triggers kept while this mission held
+    // it re-evaluate now (a winning one activates on its own envelope)
+    drainKeptTriggers(now_ms, cmds);
     cmds.push_back(SvCommand::status());
 }
 
@@ -3731,7 +3773,9 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     m_last_reached_seq = -1;
     m_release_nav_id = -1;
     m_release_retry_at_ms = -1;
-    m_pending_valid = false;
+    // MP-0466: the kept trigger queue survives the new activation - the
+    // entries wait for the next free lane (the old one-slot pending
+    // buffer was dropped here)
     m_paused_events.clear();
 
     cmds.push_back(SvCommand::journal("activating mission " + mission.id +

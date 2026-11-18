@@ -312,7 +312,7 @@ void CSupervisor::init ()
                 if (srel >= 0 && (rel < 0 || srel < rel)) rel = srel;
                 if (rel >= 0 && rel - n <= 1500) sleep_ms = 20;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            de::clock::sleepSimUsec(static_cast<uint64_t>(sleep_ms) * 1000);
             onTick();
         }
     });
@@ -3359,8 +3359,8 @@ void CSupervisor::restoreSensorLane (const Json_de& saved)
 
 int64_t CSupervisor::nowMs () const
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // GL-0192: the sim clock seam - all mission timing rides simNowUsec.
+    return static_cast<int64_t>(de::clock::simNowUsec() / 1000);
 }
 
 

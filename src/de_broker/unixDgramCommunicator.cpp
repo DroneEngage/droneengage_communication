@@ -190,7 +190,7 @@ void CUnixDgramCommunicator::SendMsg(const char* message, const std::size_t data
             {
                 // fast sending causes packet loss even on Unix domain sockets
                 // (bounded SO_RCVBUF can overflow just like UDP).
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wall-clock: bus socket pacing between chunks
             }
 
             offset += chunkLength;
@@ -231,6 +231,7 @@ void CUnixDgramCommunicator::InternalReceiverEntry() {
     constexpr size_t MAX_SOURCES = 256;
     const std::chrono::seconds CHUNK_IDLE_TTL(30);
     std::map<std::string, ChunkState> receivedChunksBySource;
+    // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
     auto lastSweep = std::chrono::steady_clock::now();
 
     while (!m_stopped_called) {

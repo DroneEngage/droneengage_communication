@@ -5,6 +5,7 @@
 #include "../global.hpp"
 #include "../de_common/helpers/colors.hpp"
 #include "andruav_comm_ws.hpp"
+#include "../de_common/helpers/de_clock.hpp"
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include <boost/beast/websocket.hpp>
 #include <boost/asio.hpp>
@@ -195,8 +196,8 @@ void de::andruav_servers::CWSASession::doRead()
 
 int64_t de::andruav_servers::CWSASession::monoNowMs ()
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // GL-0192: the sim clock seam - same base as CSupervisor::nowMs.
+    return static_cast<int64_t>(de::clock::simNowUsec() / 1000);
 }
 
 

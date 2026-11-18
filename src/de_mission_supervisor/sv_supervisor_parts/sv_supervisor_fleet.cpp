@@ -694,6 +694,7 @@ void CSupervisor::clockJournalLocked (const int64_t now)
     // [gps_ms=<g>]" - gps_ms is the FC's SYSTEM_TIME unix ms, carried
     // for comparison only (GPS is never a clock source)
     const int64_t fleet = m_clock.nowFleet(now);
+    // wall-clock: journal stamp per GL-0122 decision 7 - comparison vs unix ms
     const int64_t unix_ms = (int64_t) std::chrono::duration_cast<
         std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();

@@ -202,6 +202,7 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
     constexpr size_t MAX_SOURCES = 256;
     const std::chrono::seconds CHUNK_IDLE_TTL(30);
     std::map<in_port_t, ChunkState> receivedChunksBySource; // Map to store chunks by source
+    // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
     auto lastSweep = std::chrono::steady_clock::now();
 
     while (!m_stopped_called)
@@ -368,7 +369,7 @@ void de::comm::CUDPCommunicator::SendMsg(const char * message, const std::size_t
             if (remainingLength!=0) 
             {
                 // fast sending causes packet loss.
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wall-clock: bus socket pacing between chunks
             }
             offset += chunkLength;
             chunk_number++;

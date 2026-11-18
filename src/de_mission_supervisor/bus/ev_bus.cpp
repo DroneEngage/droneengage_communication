@@ -4,6 +4,7 @@
  */
 
 #include <chrono>
+#include "../../de_common/helpers/de_clock.hpp"
 
 #include "../../de_common/de_databus/messages.hpp"
 #include "ev_bus.hpp"
@@ -14,8 +15,8 @@ using namespace de::mission_supervisor::bus;
 int64_t CEventBus::now () const
 {
     if (now_mono) return now_mono();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // GL-0192: the sim clock seam - same base as CSupervisor::nowMs.
+    return static_cast<int64_t>(de::clock::simNowUsec() / 1000);
 }
 
 

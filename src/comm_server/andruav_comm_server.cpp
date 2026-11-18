@@ -644,10 +644,9 @@ void CAndruavCommServer::API_pingServer(const int64_t burst_id)
     // groups the 3-ping bursts whose minimum-RTT sample wins
     Json_de message =  {
         {"t", get_time_usec()},
-        // steady_clock: the same clock the supervisor's pong side reads
-        // (and thread-safe - the pong side reads the same wall clock)
-        {"tm", (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch()).count()}
+        // sim clock: the same clock the supervisor's pong side reads
+        // (and thread-safe - the pong side reads the same clock)
+        {"tm", (int64_t) (de::clock::simNowUsec() / 1000)}
     };
     if (burst_id != 0) message["b"] = burst_id;
 

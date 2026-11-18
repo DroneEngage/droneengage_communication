@@ -340,6 +340,7 @@ void CSupervisor::journalAppend (const std::string& line)
     std::lock_guard<std::recursive_mutex> lock(m_lock);
     // P2-12 journal line format:
     //   <unix_ms> <engine_state> <mission|-> <seq|-> <KIND> <message>
+    // wall-clock: journal line stamp per GL-0122 decision 7
     const int64_t unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string mis = m_core.activeMissionId();

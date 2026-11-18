@@ -18,6 +18,7 @@
  */
 
 #include <chrono>
+#include "../de_common/helpers/de_clock.hpp"
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -134,8 +135,8 @@ inline std::string deCoalesceKey(const int mt, const std::string& target,
 /// evStampAge use (same base as CSupervisor::nowMs)
 inline int64_t deOutboundMonoNowMs ()
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // GL-0192: the sim clock seam - same base as CSupervisor::nowMs.
+    return static_cast<int64_t>(de::clock::simNowUsec() / 1000);
 }
 
 /// TASK-07 A6: build the deferred-wire finalize a bus message carries.

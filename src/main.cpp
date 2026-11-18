@@ -339,7 +339,7 @@ void scheduler ()
         }
         
         try {
-            std::this_thread::sleep_for(std::chrono::microseconds(100000)); // 10Hz
+            de::clock::sleepSimUsec(100000); // 10Hz on the sim clock
         } catch (const std::system_error& e) {
              std::cerr << "Error joining thread Schedule: " << e.what() << std::endl;
                 return ; //exit 
@@ -896,7 +896,7 @@ void loop() {
         }
 
         try {
-            std::this_thread::sleep_for(std::chrono::seconds(1)); 
+            std::this_thread::sleep_for(std::chrono::seconds(1)); // wall-clock: server reconnect pacing, not sim timing
         } catch (const std::system_error& e) {
             std::cerr << "Sleep interrupted by signal: " << e.what() << std::endl;
             return ; //exit
@@ -925,7 +925,7 @@ void uninit ()
     
     try {
     if (m_scheduler.joinable()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // Short wait
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // wall-clock: shutdown sequencing, not sim timing // Short wait
         m_scheduler.join();
     }
     } catch (const std::system_error& e) {

@@ -1944,8 +1944,10 @@ void CSupervisor::onCapabilityResult (const std::string& module_id,
 
     if (found)
     {
-        journalAppend("ACTION_RESULT " + id + (ok ? " ok" : " err: " + err) +
-                      (label.empty() ? "" : " (" + label + ")"));
+        // DE-0023: a result that carries data journals it too - the line
+        // shows {"text":"hi"} for test_echo.echo instead of bare "ok"
+        const Json_de* data = ms.contains("data") ? &ms["data"] : nullptr;
+        journalAppend(svActionResultLine(id, ok, err, label, data));
         if (!ok)
             errorToGcs("action " + (label.empty() ? id : label) +
                        " failed: " + err, NOTIFICATION_TYPE_WARNING);

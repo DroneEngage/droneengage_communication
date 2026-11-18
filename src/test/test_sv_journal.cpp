@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../de_mission_supervisor/sv_journal_store.hpp"
+#include "../de_mission_supervisor/sv_journal_line.hpp"
 
 using namespace de::mission_supervisor;
 namespace fs = std::filesystem;
@@ -187,6 +188,40 @@ bool test_page_beyond_end ()
     return true;
 }
 
+// DE-0023: a result carrying data journals it as compact JSON on the
+// ACTION_RESULT line - {text:'hi'} shows as {"text":"hi"}
+static bool test_action_result_line_with_data ()
+{
+    const Json_de data = Json_de::parse(R"({"text":"hi"})");
+    const std::string line = svActionResultLine("a1", true, "", "echo", &data);
+    ASSERT_TRUE(line.find("ACTION_RESULT a1 ok (echo)") != std::string::npos);
+    ASSERT_TRUE(line.find(R"({"text":"hi"})") != std::string::npos);
+    return true;
+}
+
+// DE-0023: a result with no data keeps the pre-DE-0023 line unchanged
+static bool test_action_result_line_without_data ()
+{
+    ASSERT_EQ(svActionResultLine("a1", true, "", "echo", nullptr),
+              "ACTION_RESULT a1 ok (echo)");
+    ASSERT_EQ(svActionResultLine("a2", false, "denied", "", nullptr),
+              "ACTION_RESULT a2 err: denied");
+    return true;
+}
+
+// DE-0023: oversized data is cut, not dropped, so a bad module cannot
+// flood the journal
+static bool test_action_result_line_truncates ()
+{
+    const Json_de data = Json_de::parse(
+        R"({"text":")" + std::string(SV_JOURNAL_DATA_MAX + 50, 'x') + R"("})");
+    const std::string line = svActionResultLine("a1", true, "", "", &data);
+    ASSERT_TRUE(line.find("...") != std::string::npos);
+    ASSERT_TRUE(line.size() < std::string("ACTION_RESULT a1 ok ").size() +
+                            SV_JOURNAL_DATA_MAX + 8);
+    return true;
+}
+
 int main ()
 {
     g_dir = fs::temp_directory_path() / ("sv_journal_test_" + std::to_string(::getpid()));
@@ -197,6 +232,9 @@ int main ()
         {"pruned/unknown run -> not_retained",  test_pruned_or_unknown_run},
         {"de_journal_keep prune keeps newest",  test_prune_keeps_newest},
         {"page beyond end is an empty page",    test_page_beyond_end},
+        {"ACTION_RESULT line carries data",     test_action_result_line_with_data},
+        {"ACTION_RESULT line unchanged w/o data", test_action_result_line_without_data},
+        {"ACTION_RESULT data is truncated",     test_action_result_line_truncates},
     };
 
     int passed = 0, total = 0;

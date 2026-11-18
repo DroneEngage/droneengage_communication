@@ -22,6 +22,7 @@
 #include "../sv_fences.hpp"
 #include "../sv_action_bridge.hpp"
 #include "../sv_action_dispatch.hpp"
+#include "../sv_journal_line.hpp"
 #include "../sv_op_control.hpp"
 
 #include "../../de_broker/de_capability_registry.hpp"

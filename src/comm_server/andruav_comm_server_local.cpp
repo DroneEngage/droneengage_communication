@@ -940,7 +940,7 @@ void CAndruavCommServerLocal::reconnectToCommServer(const std::string server_ip,
                 
             // if (m_on_off_delay != 0)
             // {
-            //     std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay));
+            //     std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay));  // wall-clock: disabled restart delay, not sim timing
             //     std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "LWS Module:" << _LOG_CONSOLE_TEXT << "Set Communication Line " << _ERROR_CONSOLE_BOLD_TEXT_ <<  " Restart" <<  _NORMAL_CONSOLE_TEXT_ << std::endl;
                     
             //     // re-enable.

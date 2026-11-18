@@ -203,7 +203,7 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
     const std::chrono::seconds CHUNK_IDLE_TTL(30);
     std::map<in_port_t, ChunkState> receivedChunksBySource; // Map to store chunks by source
     // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
-    auto lastSweep = std::chrono::steady_clock::now();
+    auto lastSweep = std::chrono::steady_clock::now();  // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
 
     while (!m_stopped_called)
     {
@@ -213,7 +213,7 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
         
         // Sweep idle entries (recvfrom times out every second, so this runs even without traffic).
         {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();  // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
             if (now - lastSweep >= std::chrono::seconds(1))
             {
                 lastSweep = now;
@@ -263,7 +263,7 @@ void de::comm::CUDPCommunicator::InternalReceiverEntry()
                     continue;
                 }
                 ChunkState& state = receivedChunksBySource[cliaddr.sin_port];
-                state.lastSeen = std::chrono::steady_clock::now();
+                state.lastSeen = std::chrono::steady_clock::now();  // wall-clock: chunk-reassembly TTL bookkeeping, not sim timing
                 std::vector<std::vector<uint8_t>>& chunkVector = state.chunks;
 
                 if (chunkVector.size() >= MAX_CHUNKS_PER_SOURCE || state.bytes + (n - 2) > MAX_BYTES_PER_SOURCE)

@@ -697,7 +697,7 @@ void CSupervisor::clockJournalLocked (const int64_t now)
     // wall-clock: journal stamp per GL-0122 decision 7 - comparison vs unix ms
     const int64_t unix_ms = (int64_t) std::chrono::duration_cast<
         std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+            std::chrono::system_clock::now().time_since_epoch()).count();  // wall-clock: journal stamp per GL-0122 decision 7 - wall epoch, not sim time
     std::string line = "CLOCK tq=" + std::to_string(m_clock.clockQuality(now)) +
         " err_ms=" + std::to_string(m_clock.errMs(now)) +
         " fleet_minus_unix_ms=" + std::to_string(fleet - unix_ms);

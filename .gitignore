@@ -62,3 +62,4 @@ src/test/test_cpu_monitor
 .playwright-mcp/
 src/test/test_sv_shell
 src/test/svshell_obj/
+src/test/test_module_advert

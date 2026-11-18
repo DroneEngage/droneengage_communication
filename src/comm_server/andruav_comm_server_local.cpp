@@ -122,7 +122,6 @@ void CAndruavCommServerLocal::startWatchDogThread()
         {          
             off_count++;
             m_lasttime_access = de::clock::wallNowUsec();
-            std::cout << "BOFT:" << diff << std::endl;
             const auto cwsa = std::atomic_load(&_cwsa_session);
             if (cwsa) 
             {

@@ -534,8 +534,10 @@ void CSupervisor::persistSchedState ()
     }
     if (!dirty) return;
     if (!svAtomicWriteFile(m_package_file_path, stored.dump()))
+    {
         PLOG(plog::error) << "CSupervisor: cannot persist sched to "
                           << m_package_file_path;
+    }
 }
 
 

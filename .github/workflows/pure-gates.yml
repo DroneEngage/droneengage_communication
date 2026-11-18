@@ -73,3 +73,25 @@ jobs:
           path: droneengage_common
       - name: check direct clock calls
         run: droneengage_common/tools/check_clock_use.sh droneengage_communication
+
+  sim-build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: toolchain
+      run: sudo apt-get update && sudo apt-get install -y build-essential cmake libssl-dev libcurl4-openssl-dev libboost-all-dev zlib1g-dev
+    - name: de_common at the gitlink
+      env:
+        DE_COMMON_REPO: ${{ vars.DE_COMMON_REPO || 'DroneEngage/droneengage_common' }}
+      run: |
+        sha=$(git ls-tree HEAD src/de_common | awk '{print $3}')
+        rm -rf src/de_common
+        git clone "https://github.com/$DE_COMMON_REPO.git" src/de_common
+        git -C src/de_common checkout "$sha"
+    - name: build production and sim targets
+      run: ./build.sh DE_SIM_BUILD=ON
+    - name: marker only in the sim binary
+      run: |
+        src/de_common/tools/check_no_sim.sh bin/de_comm
+        rc=0; src/de_common/tools/check_no_sim.sh bin/de_comm_sim || rc=$?
+        test "$rc" -eq 1

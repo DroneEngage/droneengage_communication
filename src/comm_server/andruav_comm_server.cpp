@@ -15,6 +15,7 @@
 
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
+#include "../de_common/helpers/de_clock.hpp"
 #include "../de_common/helpers/util_rpi.hpp"
 #include "../de_common/de_databus/messages.hpp"
 #include "../de_common/de_databus/configFile.hpp"
@@ -69,10 +70,10 @@ void CAndruavCommServer::startWatchDogThread()
 
     reconnect_rate = (reconnect_rate < MIN_RECONNECT_RATE_US)?MIN_RECONNECT_RATE_US:reconnect_rate;
   
-    m_lasttime_access = get_time_usec_monotonic();
+    m_lasttime_access = de::clock::wallNowUsec();
     while (!m_exit)
     {
-        const uint64_t diff =  get_time_usec_monotonic() - m_lasttime_access;
+        const uint64_t diff =  de::clock::wallNowUsec() - m_lasttime_access;
         
         if (m_status == SOCKET_STATUS_REGISTERED)
         {
@@ -111,7 +112,7 @@ void CAndruavCommServer::startWatchDogThread()
             }
             m_status = SOCKET_STATUS_ERROR;
             m_next_connect_time = 0;
-            m_lasttime_access = get_time_usec_monotonic();
+            m_lasttime_access = de::clock::wallNowUsec();
             off_count = 0;
 #else
             // Linux: abort so systemd restarts de_comm.
@@ -121,7 +122,7 @@ void CAndruavCommServer::startWatchDogThread()
         if (diff > reconnect_rate)
         {          
             off_count++;
-            m_lasttime_access = get_time_usec_monotonic();
+            m_lasttime_access = de::clock::wallNowUsec();
             std::cout << "BOFT:" << diff << std::endl;
             const auto cwsa = std::atomic_load(&_cwsa_session);
             if (cwsa) 
@@ -130,7 +131,7 @@ void CAndruavCommServer::startWatchDogThread()
                 onSocketError();    
             }
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(ping_server_rate_in_us));
+        std::this_thread::sleep_for(std::chrono::microseconds(ping_server_rate_in_us)); // wall-clock: the ping loop paces real sockets, not sim time
     }
 
 	return ;
@@ -174,7 +175,7 @@ void CAndruavCommServer::connect ()
             return ;
         }
 
-        const uint64_t now_time = get_time_usec_monotonic();
+        const uint64_t now_time = de::clock::wallNowUsec();
         
         
         
@@ -272,7 +273,7 @@ void CAndruavCommServer::connectToCommServer (const std::string& server_ip, cons
         std::atomic_store(&_cwsa_session, new_session);
 
         // To delay the auto retry
-        m_lasttime_access = get_time_usec_monotonic();
+        m_lasttime_access = de::clock::wallNowUsec();
 
         new_session->run();
 
@@ -285,7 +286,7 @@ void CAndruavCommServer::connectToCommServer (const std::string& server_ip, cons
             m_retired_sessions.end());
         
         // To delay the auto retry
-        m_lasttime_access = get_time_usec_monotonic();
+        m_lasttime_access = de::clock::wallNowUsec();
 
         #ifdef DEBUG
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: connectToCommServer" << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -337,7 +338,7 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
 {
     try
     {
-        m_lasttime_access = get_time_usec_monotonic();
+        m_lasttime_access = de::clock::wallNowUsec();
 
         #ifdef DEBUG
             std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: onBinaryMessageRecieved " << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -427,7 +428,7 @@ void CAndruavCommServer::onBinaryMessageRecieved (const char * message, const st
  */
 void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
 {
-    m_lasttime_access = get_time_usec_monotonic();
+    m_lasttime_access = de::clock::wallNowUsec();
 
     #if defined(DDEBUG) || defined(DDEBUG_PARSER)
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: onMessageRecieved " << jsonMessage << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -454,7 +455,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
     { // if not OK then TYPE_AndruavSystem_ConnectedCommServer will have not OK and will set it back. 
         std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << "Communication Server ReConnected: Success "  << _NORMAL_CONSOLE_TEXT_ << std::endl;
         m_status = SOCKET_STATUS_REGISTERED;
-        m_lasttime_access = get_time_usec_monotonic();
+        m_lasttime_access = de::clock::wallNowUsec();
         de::comm::CUavosModulesManager::getInstance().handleOnAndruavServerConnection (m_status);
     }
 
@@ -475,7 +476,7 @@ void CAndruavCommServer::onTextMessageRecieved(const std::string& jsonMessage)
                     PLOG(plog::info) << "Communication Server Connected: Success ";
                     
                     m_status = SOCKET_STATUS_REGISTERED;
-                    m_lasttime_access = get_time_usec_monotonic();
+                    m_lasttime_access = de::clock::wallNowUsec();
                     CAndruavFacade::getInstance().API_requestID(std::string());
                     // P4A-07 (CLOCK.md T2.1): the server stamps "ts" -
                     // a coarse fleet sync + the immediate ping burst
@@ -644,7 +645,7 @@ void CAndruavCommServer::API_pingServer(const int64_t burst_id)
     Json_de message =  {
         {"t", get_time_usec()},
         // steady_clock: the same clock the supervisor's pong side reads
-        // (and thread-safe - get_time_usec_monotonic shares a static)
+        // (and thread-safe - the pong side reads the same wall clock)
         {"tm", (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch()).count()}
     };
@@ -703,7 +704,7 @@ void CAndruavCommServer::API_sendCMD (const std::string& target_name, const int 
     meta.mt = command_type;
     meta.target = target_name;
     if (cwsa->writeText(json_msg.dump(), meta) != DeOutPushResult::DROPPED_SELF)
-        m_last_send_time.store(get_time_usec_monotonic());
+        m_last_send_time.store(de::clock::wallNowUsec());
 
 }
 
@@ -755,7 +756,7 @@ void CAndruavCommServer::API_sendCMD (const std::string& target_name, const int 
     }
 
     if (cwsa->writeText(data, meta) != DeOutPushResult::DROPPED_SELF)
-        m_last_send_time.store(get_time_usec_monotonic());
+        m_last_send_time.store(de::clock::wallNowUsec());
 }
 
 
@@ -855,7 +856,7 @@ void CAndruavCommServer::API_sendBinaryCMD (const std::string& target_party_id, 
         meta.mt = command_type;
         meta.target = target_party_id;
         if (cwsa->writeBinary(msg_ptr, json_msg.length() + 1 + bmsg_length, meta) != DeOutPushResult::DROPPED_SELF)
-            m_last_send_time.store(get_time_usec_monotonic());
+            m_last_send_time.store(de::clock::wallNowUsec());
     }
 
     delete[] msg_ptr;

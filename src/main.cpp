@@ -26,6 +26,7 @@
 #include "version.h"
 #include "./de_common/helpers/colors.hpp"
 #include "./de_common/helpers/helpers.hpp"
+#include "./de_common/helpers/de_clock.hpp"
 #include "./de_common/helpers/shutdown_signal.hpp"
 #include "./de_common/helpers/util_rpi.hpp"
 #include "./de_common/helpers/getopt_cpp.hpp"
@@ -188,7 +189,7 @@ void scheduler ()
             // offline after 20 seconds of silence, so keep the gap well below that.
             if (status.is_online())
             {
-                const uint64_t idle_usec = get_time_usec_monotonic() - de::andruav_servers::CAndruavCommServer::getInstance().getLastSendTime();
+                const uint64_t idle_usec = de::clock::wallNowUsec() - de::andruav_servers::CAndruavCommServer::getInstance().getLastSendTime();
                 if (idle_usec >= 10000000)
                 {
                     andruav_facade.API_sendID("");

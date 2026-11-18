@@ -39,7 +39,7 @@ void CAndruavCommServerBase::turnOnOff(const bool on_off, const uint32_t duratio
                 m_exit = false;
                 if (m_on_off_delay != 0)
                 {
-                    std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay));
+                    std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay)); // wall-clock: the on/off cycle gates real connection attempts
                     // Switch offline again after delay
                     std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WS Module:" << _LOG_CONSOLE_TEXT << "Set Communication Line " << _ERROR_CONSOLE_BOLD_TEXT_ <<  " Switched Offline" <<  _NORMAL_CONSOLE_TEXT_ << std::endl;
                     uninit(true);
@@ -76,13 +76,13 @@ void CAndruavCommServerBase::turnOnOff(const bool on_off, const uint32_t duratio
         std::thread([this]() { 
             try
             {
-                std::this_thread::sleep_for(std::chrono::seconds(1)); // wait for message to be sent.
+                std::this_thread::sleep_for(std::chrono::seconds(1)); // wall-clock: wait for the message to be sent on a real socket
                         
                 uninit(true);
                     
                 if (m_on_off_delay != 0)
                 {
-                    std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay));
+                    std::this_thread::sleep_for(std::chrono::seconds(m_on_off_delay)); // wall-clock: the on/off cycle gates real connection attempts
                     std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "WS Module:" << _LOG_CONSOLE_TEXT << "Set Communication Line " << _ERROR_CONSOLE_BOLD_TEXT_ <<  " Restart" <<  _NORMAL_CONSOLE_TEXT_ << std::endl;
                         
                     // re-enable.

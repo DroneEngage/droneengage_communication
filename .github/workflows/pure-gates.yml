@@ -60,3 +60,16 @@ jobs:
           git diff --exit-code src/test/fixtures && \
           test -z "$(git status --porcelain src/test/fixtures)" || {
               echo "sync produced untracked fixture files"; exit 1; }
+
+  clock-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: droneengage_communication
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DE_COMMON_REPO || 'DroneEngage/droneengage_common' }}
+          path: droneengage_common
+      - name: check direct clock calls
+        run: droneengage_common/tools/check_clock_use.sh droneengage_communication

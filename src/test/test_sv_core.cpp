@@ -2070,6 +2070,91 @@ bool test_d11b_kept_queue_overflow ()
 }
 
 
+// MP-0466 review: a kept trigger that wins the lane when the active
+// mission completes must not share the batch with the completed
+// mission's end_state NavMode. The old order sent mode loiter and the
+// activation goto in one batch; expectModes ended on {"auto"} and the
+// FC's report of the commanded hold mode read as unexpected - the run
+// paused on its own command
+bool test_d11b_end_state_skipped_when_kept_wins ()
+{
+    std::cout << "Testing: kept trigger wins the lane - end_state sends "
+                 "no mode command (D11b)..." << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startP207RunAndGetNavId(sv);
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(1, 100);
+    sv.onFcCurrent(2, 200);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // lo (5 <= 10) loses to the active mission but is kept, not dropped
+    std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "for lo kept"));
+
+    // run main out: latch the gate event, then fly the release and the
+    // end block
+    sv.onEvent("drop.ready", Json::object(), "", 350);
+    sv.onFcCurrent(3, 360);
+    sv.onFcCurrent(4, 370);
+    cmds = sv.onFcCurrent(5, 380);           // gate releases to 7
+    const SvCommand* rel = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(rel != nullptr);
+    sv.onNavResult(rel->nav_id, true, "", 390);
+    sv.onFcCurrent(7, 395);
+    cmds = sv.onFcCurrent(8, 400);           // end.hold -> main completes
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission main completed"));
+
+    // the kept lo trigger takes the lane; main's end_state "hold" sends
+    // no NavMode - the batch carries the activation goto only
+    ASSERT_TRUE(hasJournalContaining(cmds, "trigger ev.lo -> mission lo"));
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_MODE), 0);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 26);                  // lo's segment start
+
+    // the vehicle stays in AUTO through the handoff: the report keeps
+    // the run alive on the new mission
+    sv.onFcMode("auto", true, false, 410);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(sv.activeMissionId(), "lo");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0466 review: a resend of a detection that is already queued is kept
+// once - the same cause with the same envelope id reports "already kept"
+// and does not eat a queue slot. A different detection of the same event
+// keeps normally
+bool test_d11b_kept_dedup_same_envelope ()
+{
+    std::cout << "Testing: same envelope id is kept once (D11b)..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    startP207RunAndGetNavId(sv);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    SvEventMeta m1;  m1.id = "env-1";
+    SvEventMeta m2;  m2.id = "env-1";    // resend of the same detection
+    SvEventMeta m3;  m3.id = "env-2";    // a different detection
+
+    std::vector<SvCommand> cmds =
+        sv.onEvent("ev.hi", Json::object(), "", 100, m1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 110, m2);
+    ASSERT_TRUE(hasJournalContaining(cmds, "already kept"));
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 120, m3);
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p207_contingency_clears_stack ()
 {
     std::cout << "Testing: preempting mission ends in contingency -> stack cleared..." << std::endl;
@@ -6814,6 +6899,8 @@ int main ()
     if (!test_d11b_kept_two_during_activating())   return 1;
     if (!test_d11b_lower_priority_runs_after_end()) return 1;
     if (!test_d11b_kept_queue_overflow())          return 1;
+    if (!test_d11b_end_state_skipped_when_kept_wins()) return 1;
+    if (!test_d11b_kept_dedup_same_envelope())     return 1;
     if (!test_p207_contingency_clears_stack())   return 1;
     if (!test_p207_stack_overflow())             return 1;
     if (!test_p207_paused_queue())               return 1;

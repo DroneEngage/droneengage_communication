@@ -2764,6 +2764,24 @@ void CSupervisorCore::keepTrigger (const std::string& cause, const bool manual,
                                    const std::string& why,
                                    std::vector<SvCommand>& cmds)
 {
+    SvKeptTrigger k;
+    k.manual   = manual;
+    k.cause    = cause;
+    k.has_seen = !manual && svEventSeenFromCtx(ctx, k.seen);
+    // a resend of a detection that is already queued adds nothing - same
+    // cause, same envelope id. An entry without an envelope id cannot be
+    // proven the same detection, so it always keeps (the queue cap is
+    // its bound)
+    if (k.has_seen && !k.seen.envelope_id.empty())
+        for (const SvKeptTrigger& q : m_kept_triggers)
+            if (q.has_seen && q.cause == k.cause &&
+                q.seen.envelope_id == k.seen.envelope_id)
+            {
+                cmds.push_back(SvCommand::journal("trigger " + cause +
+                                                  " for " + cand_id +
+                                                  " already kept"));
+                return;
+            }
     // the queue is bounded - past the cap the trigger drops, same as the
     // paused queue's overflow policy
     if (m_kept_triggers.size() >= SV_KEPT_TRIGGER_MAX)
@@ -2772,10 +2790,6 @@ void CSupervisorCore::keepTrigger (const std::string& cause, const bool manual,
                                           " dropped - trigger queue full"));
         return;
     }
-    SvKeptTrigger k;
-    k.manual   = manual;
-    k.cause    = cause;
-    k.has_seen = !manual && svEventSeenFromCtx(ctx, k.seen);
     m_kept_triggers.push_back(k);
     cmds.push_back(SvCommand::journal("trigger " + cause + " for " + cand_id +
                                       " kept (" + why + ")"));
@@ -3110,57 +3124,66 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
     }
 
     // stack empty (or only unresumable frames) - the run goes idle.
-    // P2-10: apply the completed mission's end_state. "hold" commands
-    // the adapter's hold mode (NavMode "loiter") - a rover's compiled
-    // end.hold item only delays in AUTO, so without it the HOLD report
-    // comes late; the FC's own end_backstop still runs after its
-    // timeout. "rtl"/"land" are explicit NavMode commands too; the
-    // engine stays RUNNING (triggers still work) until disarm
-    // completes the run (P2-05).
-    const auto it = m_package.missions.find(m_active_mission);
-    if (it != m_package.missions.end())
-    {
-        const std::string& end_state = it->second.end_state;
-        if (end_state == "rtl" || end_state == "land")
-        {
-            SvCommand c;
-            c.kind = SvCmdKind::NAV_MODE;
-            c.nav_id = nextNavId();
-            c.name = end_state;
-            cmds.push_back(c);
-            m_mode_nav_id = c.nav_id;
-            expectModes({end_state}, now_ms);
-            cmds.push_back(SvCommand::journal("mission " + m_active_mission +
-                                              " end_state " + end_state +
-                                              " -> NavMode"));
-        }
-        else if (end_state == "hold")
-        {
-            // "hold" leaves the vehicle in its hold mode - NavMode
-            // "loiter" is the adapter's hold mode (copter GUIDED, plane
-            // LOITER, rover HOLD->BRAKE, same as pause hold). On a rover
-            // the compiled end.hold item only delays in AUTO, so without
-            // the command the mode report arrives late and the "brake"
-            // reads as a failsafe. Expect the hold-mode reports (same
-            // set as the on_end hold path, plus "hold" itself).
-            SvCommand c;
-            c.kind = SvCmdKind::NAV_MODE;
-            c.nav_id = nextNavId();
-            c.name = "loiter";
-            cmds.push_back(c);
-            m_mode_nav_id = c.nav_id;
-            expectModes({"guided", "loiter", "brake", "hold"}, now_ms);
-            cmds.push_back(SvCommand::journal("mission " + m_active_mission +
-                                              " end_state hold -> NavMode loiter"));
-        }
-    }
-
+    // MP-0466 review fix: free the lane and drain kept triggers BEFORE
+    // the end_state block. A kept winner activates on its own envelope;
+    // an end_state NavMode sent first would ride the same batch as the
+    // activation goto, expectModes would end on {"auto"}, and the FC's
+    // report of the commanded hold mode would read as unexpected and
+    // pause the run.
+    const std::string ended_mission = m_active_mission;
     m_active_mission.clear();
     m_mission_state = SvMissionState::NONE;
     m_current_step.clear();
-    // MP-0466: the lane is free - triggers kept while this mission held
-    // it re-evaluate now (a winning one activates on its own envelope)
     drainKeptTriggers(now_ms, cmds);
+
+    // P2-10: apply the completed mission's end_state only while the
+    // lane stays free - a kept trigger that activated owns the vehicle
+    // now. "hold" commands the adapter's hold mode (NavMode "loiter") -
+    // a rover's compiled end.hold item only delays in AUTO, so without
+    // it the HOLD report comes late; the FC's own end_backstop still
+    // runs after its timeout. "rtl"/"land" are explicit NavMode
+    // commands too; the engine stays RUNNING (triggers still work)
+    // until disarm completes the run (P2-05).
+    if (m_mission_state == SvMissionState::NONE)
+    {
+        const auto it = m_package.missions.find(ended_mission);
+        if (it != m_package.missions.end())
+        {
+            const std::string& end_state = it->second.end_state;
+            if (end_state == "rtl" || end_state == "land")
+            {
+                SvCommand c;
+                c.kind = SvCmdKind::NAV_MODE;
+                c.nav_id = nextNavId();
+                c.name = end_state;
+                cmds.push_back(c);
+                m_mode_nav_id = c.nav_id;
+                expectModes({end_state}, now_ms);
+                cmds.push_back(SvCommand::journal("mission " + ended_mission +
+                                                  " end_state " + end_state +
+                                                  " -> NavMode"));
+            }
+            else if (end_state == "hold")
+            {
+                // "hold" leaves the vehicle in its hold mode - NavMode
+                // "loiter" is the adapter's hold mode (copter GUIDED, plane
+                // LOITER, rover HOLD->BRAKE, same as pause hold). On a rover
+                // the compiled end.hold item only delays in AUTO, so without
+                // the command the mode report arrives late and the "brake"
+                // reads as a failsafe. Expect the hold-mode reports (same
+                // set as the on_end hold path, plus "hold" itself).
+                SvCommand c;
+                c.kind = SvCmdKind::NAV_MODE;
+                c.nav_id = nextNavId();
+                c.name = "loiter";
+                cmds.push_back(c);
+                m_mode_nav_id = c.nav_id;
+                expectModes({"guided", "loiter", "brake", "hold"}, now_ms);
+                cmds.push_back(SvCommand::journal("mission " + ended_mission +
+                                                  " end_state hold -> NavMode loiter"));
+            }
+        }
+    }
     cmds.push_back(SvCommand::status());
 }
 

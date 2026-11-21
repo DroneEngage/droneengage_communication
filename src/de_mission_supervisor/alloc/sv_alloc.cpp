@@ -807,27 +807,57 @@ void CSvAlloc::evalRegion (SvAllocState& st, Json_de& region_out,
 {
     region_out = Json_de(nullptr);
     clip_out   = Json_de(nullptr);
-    const std::string region_src = strField(st.spec, "region");
-    if (region_src.empty()) { error_out = "alloc: no region"; return; }
-
     const Json_de ctx = m_hooks.inst_ctx ? m_hooks.inst_ctx(st.event)
                                          : Json_de::object();
-    const expr::ExprResult region =
-        inst::svInstEvalTemplateExpr(region_src, ctx);
-    if (!region.ok) { error_out = "EXPR_ERR " + region.error; return; }
-    if (!isPoly(region.value)) { error_out = "alloc: region is not a polygon"; return; }
-    region_out = region.value;
-
-    const std::string clip_src = strField(st.spec, "clip");
-    if (clip_src.empty()) return;
-    const expr::ExprResult clip =
-        inst::svInstEvalTemplateExpr(clip_src, ctx);
-    if (!clip.ok) { error_out = "EXPR_ERR " + clip.error; return; }
-    if (!clip.value.is_null())
+    // DE-0003: a string spec is 'op.area'/a template expression; any
+    // other value is constant geometry - an inline [[lat,lng],...]
+    // polygon (>= 3 points) evaluated once, no context
+    const auto evalPoly =
+        [&ctx](const Json_de& src, const char* what, bool allow_null,
+               Json_de& out, std::string& err) -> bool
     {
-        if (!isPoly(clip.value)) { error_out = "alloc: clip is not a polygon"; return; }
-        clip_out = clip.value;
+        if (src.is_string())
+        {
+            const expr::ExprResult r =
+                inst::svInstEvalTemplateExpr(src.get<std::string>(), ctx);
+            if (!r.ok) { err = "EXPR_ERR " + r.error; return false; }
+            if (r.value.is_null() && allow_null)
+            {
+                out = Json_de(nullptr); return true;
+            }
+            if (!isPoly(r.value))
+            {
+                err = std::string("alloc: ") + what + " is not a polygon";
+                return false;
+            }
+            out = r.value;
+            return true;
+        }
+        if (!isPoly(src))
+        {
+            err = std::string("alloc: ") + what + " is not a polygon";
+            return false;
+        }
+        out = src;
+        return true;
+    };
+
+    const Json_de region_spec = st.spec.contains("region")
+        ? st.spec["region"] : Json_de(nullptr);
+    if (region_spec.is_null() ||
+        (region_spec.is_string() && region_spec.get<std::string>().empty()))
+    {
+        error_out = "alloc: no region"; return;
     }
+    if (!evalPoly(region_spec, "region", false, region_out, error_out))
+        return;
+
+    const Json_de clip_spec = st.spec.contains("clip")
+        ? st.spec["clip"] : Json_de(nullptr);
+    if (clip_spec.is_null() ||
+        (clip_spec.is_string() && clip_spec.get<std::string>().empty()))
+        return;
+    if (!evalPoly(clip_spec, "clip", true, clip_out, error_out)) return;
 }
 
 

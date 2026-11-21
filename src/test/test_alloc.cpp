@@ -764,6 +764,39 @@ void smTestResetEmptiesTable ()
     CHECK_TRUE(h.alloc.states().empty());
 }
 
+// DE-0003: allocate.region/clip accept an inline [[lat,lng],...]
+// polygon - the same assignment the '${op.area}' expression produces
+void smTestInlinePolygonRegion ()
+{
+    AllocHarness h;
+    std::vector<SvCommand> cmds;
+    Json spec = AllocHarness::spec();
+    spec["region"] = Json::array(
+        {Json::array({10.0, 10.0}), Json::array({10.01, 10.0}),
+         Json::array({10.01, 10.01}), Json::array({10.0, 10.01})});
+    spec["clip"] = Json::array(
+        {Json::array({10.0, 10.0}), Json::array({10.01, 10.0}),
+         Json::array({10.01, 10.01}), Json::array({10.0, 10.01})});
+    h.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                    spec, 0, true, 1000, cmds);
+    h.alloc.onTick(1000 + 2000 + 1000, cmds);
+    CHECK_TRUE(h.publishedCount("sys.alloc.assign") == 1);
+    CHECK_TRUE(h.journaled("ALLOC_ASSIGN a1 prec 1"));
+
+    // a non-polygon inline region errors exactly like a bad expression
+    AllocHarness h2;
+    std::vector<SvCommand> cmds2;
+    Json bad = AllocHarness::spec();
+    bad["region"] = Json::array(
+        {Json::array({10.0}), Json::array({10.01, 10.0}),
+         Json::array({10.01, 10.01})});
+    h2.alloc.onBegin("a1", "search", AllocHarness::triggerEvent(),
+                     bad, 0, true, 1000, cmds2);
+    h2.alloc.onTick(1000 + 2000 + 1000, cmds2);
+    CHECK_TRUE(h2.publishedCount("sys.alloc.assign") == 0);
+    CHECK_TRUE(h2.journaled("ALLOC_ERR"));
+}
+
 int smMain ()
 {
     const int before = g_failures;
@@ -785,6 +818,7 @@ int smMain ()
     smTestExpectedBiddersWait();
     smTestExpectedBiddersCap();
     smTestFallbackWaitsForCap();
+    smTestInlinePolygonRegion();
     std::cout << (g_failures == before ? "PASS" : "FAIL")
               << " alloc state machine" << std::endl;
     return g_failures == before ? 0 : 1;

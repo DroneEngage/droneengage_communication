@@ -56,6 +56,15 @@ bool de::andruav_servers::CAndruavAuthenticator::doAuthentication()
                 + AUTH_EXTRA_PARAMETER + "de"
                 + AUTH_ACTOR_TYPE_PARAMETER + AUTH_ACTOR_DRONE;
 
+    if (validateField(jsonConfig,"preferred_server_id", Json_de::value_t::string))
+    {
+        const std::string& preferred_server_id = jsonConfig["preferred_server_id"].get<std::string>();
+        if (!preferred_server_id.empty())
+        {
+            param += AUTH_PREFERRED_SERVER_PARAMETER + preferred_server_id;
+        }
+    }
+
     std::cout << _LOG_CONSOLE_BOLD_TEXT << "Auth Server " << _TEXT_BOLD_HIGHTLITED_ << " Connecting to server " << _INFO_CONSOLE_TEXT << jsonConfig["auth_ip"].get<std::string>() << _NORMAL_CONSOLE_TEXT_ << std::endl;
 #ifdef DEBUG
     std::cout << _LOG_CONSOLE_BOLD_TEXT << "Auth URL: " << _TEXT_BOLD_HIGHTLITED_ << url << _NORMAL_CONSOLE_TEXT_ << std::endl;

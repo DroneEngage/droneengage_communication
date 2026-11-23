@@ -24,6 +24,11 @@
     "auth_port"                     : 19408,
     "auth_verify_ssl"               : false,
     "use_local_comm_server"        : false,   // use local comm server instead of main server
+    // "preferred_server_id" is optional; a comm-server server_id the
+    // authenticator should prefer for this unit at login (sent as ps in
+    // the /agent/al POST body). Empty or missing = no hint; the
+    // authenticator runs its normal server selection then.
+    // "preferred_server_id"         : "",
     //this is optional if [auth_verify_ssl] == true and ssl-certificate is internal.
     "root_certificate_path"     : "./root.crt",
 

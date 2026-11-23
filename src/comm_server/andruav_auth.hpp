@@ -33,6 +33,7 @@ using Json_de = nlohmann::json;
 #define AUTH_HARDWARE_TYPE_PARAMETER            "&ht="
 #define AUTH_SUB_COMMAND_PARAMETER              "&scm="
 #define AUTH_ACTOR_TYPE_PARAMETER               "&at=" 
+#define AUTH_PREFERRED_SERVER_PARAMETER         "&ps="
 
 // parameter values
 #define AUTH_SUB_COMMAND_VERIFY_HARDWARE_ID      "vh"

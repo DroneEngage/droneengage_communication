@@ -2802,7 +2802,9 @@ std::string de::comm::CUavosModulesManager::eventForwardTarget (const std::strin
  * owning its namespace - the shared leg of the module-bus
  * Sync_EventFire cases (the original message bytes, keeping "n", "ed",
  * the sender key and the permission) and the 1086 operator fire (a
- * fresh CMD_COMM_INDIVIDUAL envelope).
+ * fresh CMD_COMM_INDIVIDUAL envelope). DE-0307: an unqualified name
+ * owns no namespace - it broadcasts to the Sync_EventFire subscribers
+ * instead.
  */
 void de::comm::CUavosModulesManager::forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
                                                                    const char * message, const std::size_t datalength,
@@ -2810,12 +2812,48 @@ void de::comm::CUavosModulesManager::forwardEventToNamespaceOwner (const std::st
 {
     const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
 
+    if (mission_supervisor::bus::evLocalBroadcast(d))
+    {
+        broadcastEventToSubscribers(d, sender_module_id, message, datalength);
+        return;
+    }
+
     const std::string target = eventForwardTarget(d, sender_module_id, cam);
     if (target.empty()) return ;
 
     if (forwardEventToModule(target, message, datalength))
     {
         PLOG(plog::debug) << "Sync_EventFire " << d << " forwarded to module " << target;
+    }
+}
+
+
+/**
+ * @brief DE-0307: broadcast a locally accepted unqualified event
+ * (d_f_a, d_f_f, the DRONE_* vehicle-state set) to every module
+ * subscribed to Sync_EventFire - the owner-forward gates applied per
+ * subscriber: not de_comm itself, not the sender, alive and licensed.
+ * The original bytes keep "n", "ed" and the sender's GU key, so a
+ * receiver's sender-trust check (de_gpio's fcb_module_key, DE-0188)
+ * works unchanged.
+ */
+void de::comm::CUavosModulesManager::broadcastEventToSubscribers (const std::string& d, const std::string& sender_module_id,
+                                                                const char * message, const std::size_t datalength)
+{
+    const std::lock_guard<std::recursive_mutex> lock(g_i_mutex);
+
+    const std::vector<std::string>& subscribers =
+        m_module_messages[TYPE_AndruavMessage_Sync_EventFire];
+    for (const std::string& module_id : subscribers)
+    {
+        if (module_id == m_module_id || module_id == sender_module_id) continue;
+        const auto it = m_modules_list.find(module_id);
+        if (it == m_modules_list.end() || it->second->is_dead
+            || it->second->licence_status == LICENSE_VERIFIED_BAD) continue;
+        if (forwardEventToModule(module_id, message, datalength))
+        {
+            PLOG(plog::debug) << "Sync_EventFire " << d << " broadcast to module " << module_id;
+        }
     }
 }
 

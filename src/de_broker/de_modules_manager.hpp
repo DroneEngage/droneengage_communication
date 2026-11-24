@@ -407,11 +407,15 @@ namespace comm
              * capability registry - when that owner exists, is alive and
              * licensed, is subscribed to Sync_EventFire and is not the
              * sender. Anything else forwards nowhere; remote sources
-             * never reach here.
-             * @param d event name "<ns>.<rest>"
+             * never reach here. DE-0307: an unqualified name (no dot -
+             * the DRONE_* vehicle-state set) owns no namespace and
+             * broadcasts to every subscribed, live, licensed module but
+             * the sender instead.
+             * @param d event name "<ns>.<rest>", or an unqualified
+             *        broadcast name
              * @param sender_module_id firing module's id ("" for an
              *        operator fire or an unknown sender)
-             * @param message the wire bytes the owner receives
+             * @param message the wire bytes the receivers get
              * @param cam payload `ed.cam` when present - resolves a
              *        cam-scoped namespace family (perceive_<cam_id>,
              *        MP-0215) to the matching member
@@ -419,6 +423,15 @@ namespace comm
             void forwardEventToNamespaceOwner (const std::string& d, const std::string& sender_module_id,
                                                const char * message, const std::size_t datalength,
                                                const std::string& cam = "");
+
+            /**
+             * @brief DE-0307: broadcast a locally accepted unqualified
+             * event to every module subscribed to Sync_EventFire -
+             * same gates as the owner-forward leg per subscriber (alive,
+             * licensed, not the sender, never de_comm itself).
+             */
+            void broadcastEventToSubscribers (const std::string& d, const std::string& sender_module_id,
+                                              const char * message, const std::size_t datalength);
 
             /**
              * @brief the namespace owner of @p d when it may receive the

@@ -1616,6 +1616,23 @@ static bool test_local_forward_target ()
 }
 
 
+static bool test_local_broadcast_name ()
+{
+    // DE-0307: only an unqualified (no-dot) name broadcasts - the
+    // DRONE_* vehicle-state set and onFenceAction live there; a dotted
+    // name routes to its namespace owner, a leading dot / empty name
+    // drops
+    ASSERT_TRUE (evLocalBroadcast("d_f_a"));
+    ASSERT_TRUE (evLocalBroadcast("d_f_f"));
+    ASSERT_TRUE (evLocalBroadcast("onFenceAction"));
+    ASSERT_FALSE(evLocalBroadcast("gpio.7.on"));
+    ASSERT_FALSE(evLocalBroadcast("x."));
+    ASSERT_FALSE(evLocalBroadcast(".x"));
+    ASSERT_FALSE(evLocalBroadcast(""));
+    return true;
+}
+
+
 static bool test_drain_queue_nested ()
 {
     CEvDrainQueue<int> q;
@@ -1760,6 +1777,7 @@ int main ()
     run("routing_republish",      test_routing_republish);
     run("routing_start_run_id",   test_routing_start_run_id);
     run("local_forward_target",   test_local_forward_target);
+    run("local_broadcast_name",   test_local_broadcast_name);
     run("drain_queue_nested",     test_drain_queue_nested);
     run("drain_queue_threads",    test_drain_queue_threads);
 

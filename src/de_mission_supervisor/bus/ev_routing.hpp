@@ -79,6 +79,16 @@ inline std::string evLocalForwardTarget (const std::string& d, const std::string
     return owner;
 }
 
+/// DE-0307: an unqualified event name (no dot - the DRONE_*
+/// vehicle-state set d_f_a/d_f_f/..., onFenceAction) owns no
+/// namespace, so the owner-forward leg can never deliver it. It is a
+/// unit-state broadcast every Sync_EventFire subscriber may consume.
+/// An empty name or a leading dot still drops.
+inline bool evLocalBroadcast (const std::string& d)
+{
+    return !d.empty() && d.find('.') == std::string::npos;
+}
+
 
 /**
  * Delivery queue with a single drainer: items are queued in per-source

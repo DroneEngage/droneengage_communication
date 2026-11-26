@@ -41,8 +41,6 @@
 
 #include <fcntl.h>
 #include <unistd.h>
-#include "../../de_general_mission_planner/mission_file.hpp"
-#include "../../de_general_mission_planner/mission_manager_base.hpp"
 
 using namespace de::mission_supervisor;
 

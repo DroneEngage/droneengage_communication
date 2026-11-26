@@ -71,10 +71,8 @@ void CSupervisor::init ()
     }
     else
     {
-        // default: de_package.json next to the de_plan_file
-        const std::filesystem::path plan_path =
-            std::filesystem::absolute(de::mission::CMissionFile::getInstance().getMissionFilePath());
-        m_package_file_path = (plan_path.parent_path() / "de_package.json").string();
+        // default: de_package.json in the process cwd
+        m_package_file_path = std::filesystem::absolute("de_package.json").string();
     }
 
     std::cout << _INFO_CONSOLE_TEXT << "Package file: " << _LOG_CONSOLE_BOLD_TEXT
@@ -221,16 +219,6 @@ void CSupervisor::init ()
     if (m_force_paged)
         std::cout << _INFO_CONSOLE_TEXT << "Supervisor: sv_force_paged - "
                   << "paged mission mode" << _NORMAL_CONSOLE_TEXT_ << std::endl;
-
-    // GF-02: "v1_missions" (default true) - false rejects v1 mission
-    // uploads entirely; a v1 wait on another unit's event can never
-    // release now that Sync_EventFire stays unit-local
-    m_cfg_v1_missions = !jsonConfig.contains("v1_missions") ||
-                        !jsonConfig["v1_missions"].is_boolean() ||
-                        jsonConfig["v1_missions"].get<bool>();
-    if (!m_cfg_v1_missions)
-        std::cout << _INFO_CONSOLE_TEXT << "Supervisor: v1_missions - "
-                  << "v1 mission uploads rejected" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
     // P4B-09: the site switch for controlled ground launches - default
     // OFF. A start:"ground"+auto_launch role still needs a granted
@@ -738,8 +726,6 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
             factsResetLocked();         // P4F-03: coverage + sync too
             approvalResetLocked();      // P4B-09 pending approvals die with it
         }
-        // engine switched to v2: v1 event/servo commands can never fire
-        de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
         journalAppend("package READY - engine v2 (static: no FC upload)");
         execCommands(cmds);
         opPrepareDone(true, "");        // P4A-09: READY replies now
@@ -1347,13 +1333,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
         deletePackageFile();
         deleteRunFile();
         journalAppend("FC mission replaced by another GCS (" + src +
-                      ") - v2 package unloaded, engine v1");
-    }
-    // a v1 DE plan (module items tied to FC seqs) is stale as well
-    if (ms.value("v1", false))
-    {
-        de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
-        journalAppend("FC mission replaced by another GCS - v1 module plan dropped");
+                      ") - v2 package unloaded, the FC flies its own mission");
     }
     execCommands(cmds);
 }
@@ -1568,8 +1548,6 @@ void CSupervisor::onNavStatus (const Json_de& ms)
             factsResetLocked();         // P4F-03: coverage + sync too
             approvalResetLocked();      // P4B-09 pending approvals die with it
                 }
-                // engine switched to v2: v1 event/servo commands can never fire
-                de::mission::CMissionManagerBase::getInstance().clearModuleMissionItems();
                 journalAppend(std::string("package READY - engine v2") +
                               (m_paged ? " (paged: loaded segment " +
                                          m_loaded_segment.mission + ")" : ""));
@@ -2135,8 +2113,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         return true;
     }
 
-    // C-WP (RemoteExecute CLEAR_WAY_POINTS) rewrites the FC mission just
-    // like a W-WP upload - same rules
+    // C-WP (RemoteExecute CLEAR_WAY_POINTS) rewrites the FC mission
     const bool is_clear =
         (message_type == TYPE_AndruavMessage_RemoteExecute) &&
         message.is_object() && message.contains(ANDRUAV_PROTOCOL_MESSAGE_CMD) &&
@@ -2150,25 +2127,34 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         return false;
     }
 
-    // GF-02: "v1_missions": false disables the v1 upload path entirely -
-    // cross-unit events are fleet-bus-only, so a v1 wait on another
-    // unit's event could never release anyway
-    if (!is_clear && !m_cfg_v1_missions)
+    const bool from_server = (sender == ANDRUAV_PROTOCOL_SENDER_COMM_SERVER);
+
+    // DE has two mission modes only: a de.package/2 run, or a mission that
+    // a tool outside DE writes to the FC over MAVLink. DE does not sync
+    // that mission. The 1046/1075 upload path does not exist any more.
+    if (!is_clear)
     {
-        journalAppend("v1 mission upload rejected: v1_missions disabled");
-        errorToGcs("v1 missions disabled: use a v2 package");
+        if (from_server)
+        {
+            journalAppend("saved cloud mission ignored: v1 missions removed");
+            errorToGcs("saved cloud mission ignored: use a v2 package",
+                       NOTIFICATION_TYPE_WARNING);
+        }
+        else
+        {
+            journalAppend("v1 mission upload rejected: v1 missions removed");
+            errorToGcs("v1 missions removed: use a v2 package");
+        }
         return true;
     }
 
     if (!isV2()) return false;
 
-    const bool from_server = (sender == ANDRUAV_PROTOCOL_SENDER_COMM_SERVER);
-
     if (isV2Loading())
     {
-        journalAppend("mission upload rejected: v2 package load in progress");
+        journalAppend("mission clear rejected: v2 package load in progress");
         if (!from_server)
-            errorToGcs("v2 package load in progress - mission upload rejected");
+            errorToGcs("v2 package load in progress - mission clear rejected");
         return true;
     }
 
@@ -2182,10 +2168,8 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         }
         else
         {
-            journalAppend(std::string("mission ") + (is_clear ? "clear" : "upload") +
-                          " rejected: v2 run active");
-            errorToGcs(std::string("v2 run active - stop the run first (mission ") +
-                       (is_clear ? "clear" : "upload") + " rejected)");
+            journalAppend("mission clear rejected: v2 run active");
+            errorToGcs("v2 run active - stop the run first (mission clear rejected)");
         }
         return true;
     }
@@ -2199,8 +2183,8 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         return true;
     }
 
-    // v2 loaded but idle and a real GCS uploaded a v1 mission: hand the FC
-    // mission back to v1 BEFORE the upload is forwarded to de_mavlink.
+    // v2 loaded but idle and a real GCS cleared the FC mission: unload the
+    // package BEFORE the clear is forwarded to de_mavlink.
     std::vector<SvCommand> cmds;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -2220,9 +2204,8 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
     }
     deletePackageFile();
     deleteRunFile();
-    journalAppend(std::string(is_clear ? "FC mission clear" : "v1 upload") +
-                  " received - v2 package unloaded, engine v1");
-    execCommands(cmds);   // NavUnload reaches de_mavlink before the upload
+    journalAppend("FC mission clear received - v2 package unloaded");
+    execCommands(cmds);   // NavUnload reaches de_mavlink before the clear
     return false;
 }
 

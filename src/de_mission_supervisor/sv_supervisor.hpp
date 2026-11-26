@@ -10,7 +10,8 @@
  * file, module-command dispatch, the event bus and a 10 Hz tick thread.
  *
  * Engine selection: v2 is active while a package is loaded (any state
- * after NO_PACKAGE) or a NavLoad is in flight. Everything else is v1.
+ * after NO_PACKAGE) or a NavLoad is in flight. With no package, DE does
+ * not own a mission: the FC flies what an outside tool wrote to it.
  *
  * Threading (TASK-P2-05): one std::recursive_mutex guards the core and
  * the run state. Every public input follows the same pattern:
@@ -203,7 +204,7 @@ class CSupervisor
          * @brief P2-12: a GCS connected or asked for this unit's ID - queue
          *  a status push (coalesced on the tick) so its Supervisor panel
          *  appears even when the engine is idle (READY/COMPLETED/...),
-         *  where no heartbeat runs. No-op on a v1 engine.
+         *  where no heartbeat runs. No-op with no package loaded.
          */
         void onGcsSeen ();
 
@@ -220,8 +221,7 @@ class CSupervisor
 
     private:
         /// {e:"fc_mission_changed"} - another GCS (Mission Planner) replaced
-        /// the FC mission: FAULT a live v2 run, unload an idle package, drop
-        /// the v1 module plan
+        /// the FC mission: FAULT a live v2 run, unload an idle package
         void onFcMissionChanged (const Json_de& ms);
         /// P2-05 start after the pre-start FC mission check passed
         void startRunNow (const std::string& sender, const std::string& mission,
@@ -234,12 +234,11 @@ class CSupervisor
          *  BEFORE both CAndruavParser::parseCommand and the module
          *  forwarding in andruav_comm_server.cpp (both call sites).
          *
-         *  true  = drop the message entirely (v2 owns the mission, or the
-         *          message is intermodule-only).
-         *  false = let it through. Side effect: a GCS-sourced v1 mission
-         *          upload (1046/1075) while a v2 package sits idle unloads
-         *          the v2 package first (NavUnload + delete the package
-         *          file), so the forwarded upload lands on a v1 engine.
+         *  true  = drop the message entirely (a 1046/1075 upload, v2 owns
+         *          the mission, or the message is intermodule-only).
+         *  false = let it through. Side effect: a GCS-sourced FC mission
+         *          clear while a v2 package sits idle unloads the v2
+         *          package first (NavUnload + delete the package file).
          */
         bool shouldBlockServerMessage (const int message_type,
                                        const std::string& sender,
@@ -811,10 +810,6 @@ class CSupervisor
         // reports are dropped (they may come from either segment) until
         // the adapter result commits the new segment.
         bool            m_force_paged = false;   // config sv_force_paged
-        // GF-02: config v1_missions (default true) - false rejects v1
-        // mission uploads (a v1 wait on another unit's event can never
-        // release: Sync_EventFire no longer crosses units)
-        bool            m_cfg_v1_missions = true;
         bool            m_paged = false;
         SvLoadedSegment m_loaded_segment;
         struct {

@@ -11,7 +11,7 @@ void CSupervisor::sendStatus ()
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         const SvPackage& pkg = m_core.package();
-        j["eng"] = isV2() ? "v2" : "v1";
+        j["eng"] = isV2() ? "v2" : "none";
         j["st"] = svEngineStateName(m_core.engineState());
         if (m_core.hasPackage())
         {

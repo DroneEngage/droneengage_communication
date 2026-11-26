@@ -73,12 +73,6 @@
     // not fit in the FC (MISSION_ACK MAV_MISSION_NO_SPACE).
     // "sv_force_paged"           : false,
 
-    // "v1_missions" is optional and default value is true. When false,
-    // v1 mission uploads (UploadWayPoints / Upload_DE_Mission) are
-    // rejected with a GCS error - a v1 wait on another unit's event can
-    // never release now that Sync_EventFire stays unit-local (GF-02).
-    "v1_missions"              : true,
-
     // "de_run_file" is optional; path where the supervisor persists the
     // live run state (engine, active activation + fired rows, latches,
     // preemption stack, loaded page). Rewritten atomically (tmp+rename)

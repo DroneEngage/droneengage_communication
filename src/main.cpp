@@ -45,8 +45,6 @@
 #include "./hal/gpio.hpp"
 #include "./notification_module/leds.hpp"
 #include "./notification_module/buzzer.hpp"
-#include "./de_general_mission_planner/mission_file.hpp"
-#include "./de_general_mission_planner/mission_manager_base.hpp"
 #include "./de_mission_supervisor/sv_supervisor.hpp"
 #include "./de_broker/de_static_location_policy.hpp"
 #include "./de_common/de_databus/de_cpu_monitor.hpp"
@@ -734,33 +732,6 @@ void initArguments (int argc, char *argv[])
     }
 }
 
-void readSavedMission()
-{
-    const std::string mission_file_path = de::mission::CMissionFile::getInstance().getMissionFilePath();
-    const std::string plan = de::mission::CMissionFile::getInstance().readMissionFile(mission_file_path);
-    if (plan != "")
-    {
-        try
-        {
-            const Json_de json_plan = Json_de::parse(plan);
-            de::mission::CMissionManagerBase::getInstance().extractPlanModule(json_plan);
-        }
-        catch(const std::exception& e)
-        {
-            // a corrupt saved plan must not abort de_comm: log it and move it
-            // aside so it is not re-read on every boot.
-            PLOG(plog::error) << "readSavedMission: bad mission file " << mission_file_path << ": " << e.what();
-            std::cerr << _ERROR_CONSOLE_BOLD_TEXT_ << "readSavedMission: bad mission file " << mission_file_path << ": " << e.what() << _NORMAL_CONSOLE_TEXT_ << std::endl;
-            std::error_code ec;
-            std::filesystem::rename(mission_file_path, mission_file_path + ".bad", ec);
-        }
-    }   
-    else
-    {
-        std::cout << _INFO_CONSOLE_TEXT << "No saved mission file found." << _NORMAL_CONSOLE_TEXT_ << std::endl;
-    }
-}
-
 /**
  * initialize components
  **/
@@ -818,24 +789,9 @@ void init (int argc, char *argv[])
 
     initModuleManager();
 
-    // Optional "de_plan_file" config key overrides where the uploaded plan is
-    // persisted; default stays "de_plan.json" in the process cwd.
-    {
-        const Json_de& jsonConfig = cConfigFile.GetConfigJSON();
-        if (validateField(jsonConfig, "de_plan_file", Json_de::value_t::string))
-        {
-            de::mission::CMissionFile::getInstance().setMissionFilePath(jsonConfig["de_plan_file"].get<std::string>());
-        }
-        std::cout << _INFO_CONSOLE_TEXT << "Mission file: " << _LOG_CONSOLE_BOLD_TEXT << std::filesystem::absolute(de::mission::CMissionFile::getInstance().getMissionFilePath()) << _NORMAL_CONSOLE_TEXT_ << std::endl;
-    }
-
     // Mission supervisor (P2-03/05): restores a persisted de.package/2 into
-    // READY when one verifies; the v1 plan file is skipped while v2 is active.
+    // READY when one verifies.
     de::mission_supervisor::CSupervisor::getInstance().init();
-    if (!de::mission_supervisor::CSupervisor::getInstance().isV2())
-    {
-        readSavedMission();
-    }
 
 }
 

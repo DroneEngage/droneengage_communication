@@ -182,34 +182,6 @@ void CAndruavFacade::API_sendErrorMessage (const std::string& target_party_id, c
     return ;
 }
 
-/**
- * @brief TYPE_AndruavMessage_Error INFO report that a DE plan's module part
- *  was applied. Echoes plan_hash ("ph") with source "comm" ("pm") so the
- *  GCS can verify both modules applied the same plan.
- */
-void CAndruavFacade::API_sendPlanApplied (const std::string& target_party_id, const std::string& plan_hash, const int& items_count) const 
-{
-    const std::string description = "DE plan modules applied (" + std::to_string(items_count) + " items)";
-
-    Json_de message =
-        {
-            {"EN", 0},
-            {"IT", ERROR_3DR},
-            {"NT", NOTIFICATION_TYPE_INFO},
-            {"DS", description},
-            {"ph", plan_hash},
-            {"pm", "comm"}
-        };
-
-    CAndruavCommServerManager::getInstance().API_sendCMD (target_party_id, TYPE_AndruavMessage_Error, message);
-
-    std::cout << std::endl << _SUCCESS_CONSOLE_BOLD_TEXT_ << "sendPlanApplied " << _NORMAL_CONSOLE_TEXT_ << description << std::endl;
-    
-    PLOG(plog::info) << "API_sendPlanApplied: " << description << " hash:" << plan_hash; 
-        
-    return ;
-}
-
 void CAndruavFacade::API_loadTasksByScope(const ENUM_TASK_SCOPE scope, const int task_type) const
 {
     

@@ -35,7 +35,6 @@
 #include "../comm_server/andruav_facade.hpp"
 #include "../comm_server/andruav_auth.hpp"
 #include "../de_broker/de_modules_manager.hpp"
-#include "../de_general_mission_planner/mission_manager_base.hpp"
 #include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../de_mission_supervisor/sv_action_bridge.hpp"
 #include "../de_common/de_databus/sync_fire_events.hpp"
@@ -1502,27 +1501,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
         }
         break;
 
-        case TYPE_AndruavMessage_Mission_Item_Sequence:
-        {
-
-            // events received from other modules.
-            const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
-
-
-            if (validateField(cmd, "rs", Json_de::value_t::boolean) && (cmd["rs"] == true))
-            {
-                // mission restarted/rewound: reset seq de-duplication
-                mission::CMissionManagerBase::getInstance().onMavlinkMissionRestart();
-            }
-
-            if (validateField(cmd, "s", Json_de::value_t::string))
-            {
-                // string droneengage event format.
-                mission::CMissionManagerBase::getInstance().getCommandsAttachedToMavlinkMission(cmd["s"].get<std::string>());
-            }
-        }
-        break;
-
         case TYPE_AndruavMessage_Sync_EventFire:
         {
             /**
@@ -1539,7 +1517,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
 
-            // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+            // acceptEventDelivery drops duplicate deliveries ("n").
             std::string sender;
             if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
             {
@@ -1937,27 +1915,6 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
         }
         break;
 
-        case TYPE_AndruavMessage_Mission_Item_Sequence:
-        {
-
-            // events received from other modules.
-            const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
-
-
-            if (validateField(cmd, "rs", Json_de::value_t::boolean) && (cmd["rs"] == true))
-            {
-                // mission restarted/rewound: reset seq de-duplication
-                mission::CMissionManagerBase::getInstance().onMavlinkMissionRestart();
-            }
-
-            if (validateField(cmd, "s", Json_de::value_t::string))
-            {
-                // string droneengage event format.
-                mission::CMissionManagerBase::getInstance().getCommandsAttachedToMavlinkMission(cmd["s"].get<std::string>());
-            }
-        }
-        break;
-
         case TYPE_AndruavMessage_Sync_EventFire:
         {
             /**
@@ -1974,7 +1931,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             const Json cmd = jsonMessage[ANDRUAV_PROTOCOL_MESSAGE_CMD];
 
 
-            // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
+            // acceptEventDelivery drops duplicate deliveries ("n").
             std::string sender;
             if (validateField(jsonMessage, ANDRUAV_PROTOCOL_SENDER, Json_de::value_t::string))
             {
@@ -2639,17 +2596,6 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
 
         // P3-02: push the capability registry snapshot to all GCS
         CCapabilityRegistry::getInstance().onServerConnected();
-
-        // a plan reloaded from de_plan.json at boot could not be reported
-        // while offline: echo its plan_hash on the first registration so the
-        // GCS can detect it differs from the plan it last uploaded.
-        std::string plan_hash;
-        int items_count = 0;
-        if (mission::CMissionManagerBase::getInstance().takePendingPlanReport(plan_hash, items_count) == true)
-        {
-            de::andruav_servers::CAndruavFacade::getInstance().API_sendPlanApplied(
-                std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS), plan_hash, items_count);
-        }
     }
     else if (status == SOCKET_STATUS_ERROR)
     {
@@ -2665,10 +2611,6 @@ void de::comm::CUavosModulesManager::handleOnAndruavServerConnection (const int 
             // v2 engine owns events while a package is loaded (P2-05).
             mission_supervisor::CSupervisor::getInstance().onExternalEvent(
                 event_sid, Json_de::object(), "self");
-        }
-        else
-        {
-            mission::CMissionManagerBase::getInstance().fireWaitingCommands(event_sid);
         }
     }
     
@@ -2877,6 +2819,18 @@ bool de::comm::CUavosModulesManager::forwardEventToModule (const std::string& mo
 }
 
 
+namespace
+{
+    // fresh nonce for a new Sync_EventFire: "<ms-since-epoch>-<counter>".
+    std::string makeEventNonce ()
+    {
+        static uint64_t s_counter = 0;
+        const uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return std::to_string(ms) + "-" + std::to_string(++s_counter);
+    }
+}
+
 /**
  * @brief GE-06: an operator 1086 "fire" is a locally accepted event -
  * forward it to the namespace owner module with a fresh nonce so
@@ -2886,7 +2840,7 @@ bool de::comm::CUavosModulesManager::forwardEventToModule (const std::string& mo
 void de::comm::CUavosModulesManager::forwardOperatorEventToOwner (const std::string& d, const Json_de& payload)
 {
     const Json_de event_msg = {{"d", d}, {"ed", payload},
-                               {"n", mission::makeEventNonce()}};
+                               {"n", makeEventNonce()}};
     const Json_de json_msg = CAndruavMessage::getInstance().generateJSONMessage(
         CMD_COMM_INDIVIDUAL, std::string(), std::string(),
         TYPE_AndruavMessage_Sync_EventFire, event_msg);
@@ -3108,6 +3062,35 @@ void de::comm::CUavosModulesManager::updateStaticGeoProjection ()
 
 
 /**
+ * @brief E4/E5 hygiene for an incoming Sync_EventFire: drops duplicate
+ * deliveries with a bounded FIFO of sender|d|n keys. An event without "n"
+ * is always accepted.
+ */
+bool de::comm::CUavosModulesManager::acceptEventDelivery (const Json& cmd, const std::string& sender)
+{
+    if (!validateField(cmd, "d", Json_de::value_t::string)
+        || !validateField(cmd, "n", Json_de::value_t::string))
+    {
+        return true;
+    }
+
+    const std::string key = sender + "|" + cmd["d"].get<std::string>() + "|" + cmd["n"].get<std::string>();
+    if (m_received_event_keys.find(key) != m_received_event_keys.end())
+    {
+        return false; // duplicate delivery
+    }
+    m_received_event_keys.insert(key);
+    m_received_event_keys_fifo.push_back(key);
+    while (m_received_event_keys_fifo.size() > 64)
+    {
+        m_received_event_keys.erase(m_received_event_keys_fifo.front());
+        m_received_event_keys_fifo.pop_front();
+    }
+    return true;
+}
+
+
+/**
  * @brief droneengage event handling shared by the Sync_EventFire cases
  * and locally-generated unit events (TASK-SU-04). sender is the
  * envelope's sender for bus traffic and "de_comm" for local ones.
@@ -3117,8 +3100,8 @@ bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
 {
     if (!validateField(cmd, "d", Json_de::value_t::string)) return false;
 
-    // acceptExternalEvent drops duplicates ("n") and out-of-scope ("sc") events.
-    if (!mission::CMissionManagerBase::getInstance().acceptExternalEvent(cmd, sender))
+    // acceptEventDelivery drops duplicate deliveries ("n").
+    if (!acceptEventDelivery(cmd, sender))
     {
         return false;
     }
@@ -3128,10 +3111,8 @@ bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
 
     if (mission_supervisor::CSupervisor::getInstance().isV2())
     {
-        // v2 engine owns events while a package is loaded:
-        // route to the supervisor instead of the v1
-        // fireWaitingCommands (P2-05). reached/current still
-        // arrive as NAV_ADAPTER_STATUS (6541).
+        // v2 engine owns events while a package is loaded (P2-05).
+        // reached/current still arrive as NAV_ADAPTER_STATUS (6541).
         const Json_de payload =
             (cmd.contains("ed") && cmd["ed"].is_object()) ? cmd["ed"]
           : (cmd.contains("m")  && cmd["m"].is_object())  ? cmd["m"]
@@ -3141,29 +3122,6 @@ bool de::comm::CUavosModulesManager::dispatchDroneEvent (const Json& cmd, const 
         // 1090 envelope sourced to this unit; anything else stays local.
         mission_supervisor::CSupervisor::getInstance().onModuleEvent(d, payload, sender,
                                                                    allow_fleet);
-        return true;
-    }
-    else
-    {
-        // local MISSION_ITEM_REACHED arrives as d_f_ms + m.sequence:
-        // dispatch "tr": "reached" module items. d_f_ms received via
-        // the server path (andruav_parser) never reaches this code.
-        if ((d == DRONE_MISSION_STARTED)
-            && cmd.contains("m") && cmd["m"].is_object()
-            && cmd["m"].contains("sequence") && cmd["m"]["sequence"].is_number_integer())
-        {
-            mission::CMissionManagerBase::getInstance().onMavlinkMissionItemReached(
-                std::to_string(cmd["m"]["sequence"].get<int>()));
-        }
-
-        if (cmd.contains("m") && cmd["m"].is_object())
-        {
-            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d, cmd["m"]);
-        }
-        else
-        {
-            mission::CMissionManagerBase::getInstance().fireWaitingCommands(d);
-        }
     }
     return true;
 }

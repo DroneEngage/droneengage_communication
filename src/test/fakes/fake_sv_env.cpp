@@ -27,7 +27,6 @@
 #include "../../comm_server/andruav_unit.hpp"
 #include "../../de_common/de_databus/configFile.hpp"
 #include "../../de_common/de_databus/de_cpu_aggregator.hpp"
-#include "../../de_general_mission_planner/mission_manager_base.hpp"
 
 namespace sv_fake
 {
@@ -374,19 +373,3 @@ void de::andruav_servers::CAndruavCommServerLocal::startWatchDogThread () {}
 void de::andruav_servers::CAndruavCommServerLocal::connectToCommServer (const std::string&, const std::string&, const std::string&) {}
 
 
-// -------------------------------------------------------- mission store
-
-bool de::mission::CMissionManagerBase::extractPlanModule (const Json_de&)
-{
-    return false;
-}
-void de::mission::CMissionManagerBase::fireWaitingCommands (const std::string) {}
-void de::mission::CMissionManagerBase::fireWaitingCommands (const std::string, const Json_de&) {}
-void de::mission::CMissionManagerBase::getCommandsAttachedToMavlinkMission (const std::string) {}
-void de::mission::CMissionManagerBase::onMavlinkMissionRestart () {}
-bool de::mission::CMissionManagerBase::acceptExternalEvent (const Json_de&, const std::string&)
-{
-    return false;
-}
-void de::mission::CMissionManagerBase::onMavlinkMissionItemReached (const std::string) {}
-void de::mission::CMissionManagerBase::clearModuleMissionItems () {}

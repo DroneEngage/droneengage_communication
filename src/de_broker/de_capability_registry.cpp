@@ -535,11 +535,12 @@ std::string de::comm::CCapabilityRegistry::ownerModule (const std::string& ns) c
 }
 
 
-std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
+std::string de::comm::CCapabilityRegistry::camPinnedMember (
         const std::string& base_ns, const std::string& cam) const
 {
     const std::lock_guard<std::mutex> lock(m_lock);
 
+    // the family = base_ns itself plus every base_ns_<suffix> member
     const std::string family_prefix = base_ns + '_';
     std::vector<std::string> family;
     for (const auto& kv : m_entries)
@@ -548,57 +549,76 @@ std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
             kv.first.compare(0, family_prefix.size(), family_prefix) == 0)
             family.push_back(kv.first);
     }
-    if (family.empty()) return std::string();
+    if (family.empty() || cam.empty()) return std::string();
 
-    if (!cam.empty())
+    // both sides normalized like perceiveNamespace(): the pin may be
+    // the raw cam_id in any case/'.'/'-' form or the namespace suffix
+    const std::string target = camScopedNamespace(base_ns, cam);
+    for (const std::string& n : family)
     {
-        // both sides normalized like perceiveNamespace(): the pin may be
-        // the raw cam_id in any case/'.'/'-' form or the namespace suffix
-        const std::string target = camScopedNamespace(base_ns, cam);
-        for (const std::string& n : family)
-        {
-            if (n == target) return n;
-        }
-        // else the member whose cam_id matches the pin - live state wins
-        // over the advert's declared cam_id across the whole family
-        for (const std::string& n : family)
-        {
-            const auto sit = m_state.find(n);
-            if (sit != m_state.end() && sit->second.is_object())
-            {
-                const Json_de live = sit->second.value("cam_id", Json_de());
-                if (live.is_string() && !live.get<std::string>().empty() &&
-                    camScopedNamespace(base_ns, live.get<std::string>()) == target) return n;
-            }
-        }
-        for (const std::string& n : family)
-        {
-            const auto eit = m_entries.find(n);
-            if (eit == m_entries.end()) continue;
-            // a member publishing a live cam_id serves that camera only -
-            // its advert-declared cam_id is stale and must not match
-            const auto sit = m_state.find(n);
-            if (sit != m_state.end() && sit->second.is_object())
-            {
-                const Json_de live = sit->second.value("cam_id", Json_de());
-                if (live.is_string() && !live.get<std::string>().empty()) continue;
-            }
-            const Json_de state = eit->second.advert.is_object()
-                                ? eit->second.advert.value("state", Json_de())
-                                : Json_de();
-            const std::string cam_id =
-                (state.is_object() && state.contains("cam_id") &&
-                 state["cam_id"].is_object())
-                    ? state["cam_id"].value("default", "") : "";
-            if (!cam_id.empty() && camScopedNamespace(base_ns, cam_id) == target) return n;
-        }
-        return std::string();
+        if (n == target) return n;
     }
-
-    // no cam pin: the bare namespace wins; a sole member is unambiguous
-    if (m_entries.find(base_ns) != m_entries.end()) return base_ns;
-    if (family.size() == 1) return family[0];
+    // else the member whose cam_id matches the pin - live state wins
+    // over the advert's declared cam_id across the whole family
+    for (const std::string& n : family)
+    {
+        const auto sit = m_state.find(n);
+        if (sit != m_state.end() && sit->second.is_object())
+        {
+            const Json_de live = sit->second.value("cam_id", Json_de());
+            if (live.is_string() && !live.get<std::string>().empty() &&
+                camScopedNamespace(base_ns, live.get<std::string>()) == target) return n;
+        }
+    }
+    for (const std::string& n : family)
+    {
+        const auto eit = m_entries.find(n);
+        if (eit == m_entries.end()) continue;
+        // a member publishing a live cam_id serves that camera only -
+        // its advert-declared cam_id is stale and must not match
+        const auto sit = m_state.find(n);
+        if (sit != m_state.end() && sit->second.is_object())
+        {
+            const Json_de live = sit->second.value("cam_id", Json_de());
+            if (live.is_string() && !live.get<std::string>().empty()) continue;
+        }
+        const Json_de state = eit->second.advert.is_object()
+                            ? eit->second.advert.value("state", Json_de())
+                            : Json_de();
+        const std::string cam_id =
+            (state.is_object() && state.contains("cam_id") &&
+             state["cam_id"].is_object())
+                ? state["cam_id"].value("default", "") : "";
+        if (!cam_id.empty() && camScopedNamespace(base_ns, cam_id) == target) return n;
+    }
     return std::string();
+}
+
+
+std::string de::comm::CCapabilityRegistry::resolveCamNamespace (
+        const std::string& base_ns, const std::string& cam) const
+{
+    // the exact namespace wins: a registered bare namespace is never a
+    // family name - a 'cam' on it is an ordinary param, not a cam-scoped
+    // pin (DE-0330). Pin resolution applies only when the exact
+    // namespace is absent (MP-0215).
+    if (!ownerModule(base_ns).empty()) return base_ns;
+    if (!cam.empty()) return camPinnedMember(base_ns, cam);
+
+    const std::lock_guard<std::mutex> lock(m_lock);
+
+    // no cam pin, no bare namespace: a sole member is unambiguous
+    const std::string family_prefix = base_ns + '_';
+    std::string sole;
+    for (const auto& kv : m_entries)
+    {
+        if (kv.first.compare(0, family_prefix.size(), family_prefix) == 0)
+        {
+            if (!sole.empty()) return std::string();
+            sole = kv.first;
+        }
+    }
+    return sole;
 }
 
 
@@ -608,10 +628,12 @@ std::string de::comm::CCapabilityRegistry::eventOwnerModule (
     // MP-0215: perceive adverts are per-camera (perceive_<cam_id>,
     // MP-0214) - a cam-pinned bare perceive.* reaches only the cam-matched
     // member (never the bare owner unless its cam_id matches); without a
-    // pin the bare owner, else the sole member
+    // pin the bare owner, else the sole member. The event pin is a routing
+    // key, not an action param, so it keeps the member search
+    // (camPinnedMember) even when the bare owner exists (MP-0273).
     if (ns == "perceive" && !cam.empty())
     {
-        const std::string resolved = resolveCamNamespace(ns, cam);
+        const std::string resolved = camPinnedMember(ns, cam);
         return resolved.empty() ? std::string() : ownerModule(resolved);
     }
     const std::string owner = ownerModule(ns);

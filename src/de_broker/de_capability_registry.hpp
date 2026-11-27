@@ -92,14 +92,16 @@ class CCapabilityRegistry
         std::string              ownerModule (const std::string& ns) const;   // "" when absent
         /// MP-0215: resolve a possibly cam-scoped namespace family
         /// (`base_ns` or `base_ns_<cam_id>`) to the concrete namespace -
-        /// a non-empty `cam` picks the member whose live/advertised
-        /// cam_id matches; an empty `cam` picks `base_ns` itself when
-        /// registered, else the family's sole member. "" = none/ambiguous.
+        /// a registered `base_ns` wins directly (a `cam` on it is an
+        /// ordinary param, not a pin - DE-0330); only when `base_ns` is
+        /// absent does the family name resolve: a non-empty `cam` picks
+        /// the member whose live/advertised cam_id matches, an empty
+        /// `cam` picks the family's sole member. "" = none/ambiguous.
         std::string              resolveCamNamespace (const std::string& base_ns,
                                                       const std::string& cam) const;
         /// MP-0215: owner module a locally forwarded event on `ns` goes to
         /// ("" = none) - a bare "perceive" with a non-empty `cam` resolves
-        /// via resolveCamNamespace only; otherwise the namespace owner,
+        /// via camPinnedMember only; otherwise the namespace owner,
         /// falling back to the perceive family's sole member.
         std::string              eventOwnerModule (const std::string& ns,
                                                    const std::string& cam) const;
@@ -145,6 +147,12 @@ class CCapabilityRegistry
         void        flushCapsDelta     (const std::string& target_party_id);
         Json_de     capsEntryReport    (const CapabilityEntry& e) const;
         static bool advertHashMatches  (const Json_de& ms, std::string& expected_ch);
+        /// the `base_ns`-family member (incl. the bare entry) whose
+        /// namespace name or live/advertised cam_id matches the `cam` pin
+        /// - "" = none; used by eventOwnerModule and by
+        /// resolveCamNamespace when the bare namespace is absent
+        std::string camPinnedMember    (const std::string& base_ns,
+                                        const std::string& cam) const;
 
         std::map<std::string, CapabilityEntry> m_entries;      // by ns
         std::map<std::string, Json_de>         m_state;        // merged state by ns

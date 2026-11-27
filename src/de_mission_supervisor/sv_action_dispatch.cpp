@@ -18,6 +18,12 @@ static constexpr int64_t SV_INVOKE_GRACE_MS = 2000;
 std::string ISvCapRegistryView::resolveCamNamespace (const std::string& base_ns,
                                                      const std::string& cam) const
 {
+    // the exact namespace wins: a registered bare namespace is never a
+    // family name - a 'cam' on it is an ordinary action param, not a
+    // cam-scoped pin (DE-0330). Pin resolution applies only when the
+    // exact namespace is absent (MP-0215).
+    if (!ownerModule(base_ns).empty()) return base_ns;
+
     const std::string family_prefix = base_ns + '_';
     std::vector<std::string> family;
     for (const std::string& n : namespaces())
@@ -44,8 +50,7 @@ std::string ISvCapRegistryView::resolveCamNamespace (const std::string& base_ns,
         return std::string();
     }
 
-    // no cam pin: the bare namespace wins; a sole member is unambiguous
-    if (!ownerModule(base_ns).empty()) return base_ns;
+    // no cam pin: a sole member is unambiguous
     if (family.size() == 1) return family[0];
     return std::string();
 }

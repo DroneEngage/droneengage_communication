@@ -204,7 +204,9 @@ class CSupervisor
          * @brief P2-12: a GCS connected or asked for this unit's ID - queue
          *  a status push (coalesced on the tick) so its Supervisor panel
          *  appears even when the engine is idle (READY/COMPLETED/...),
-         *  where no heartbeat runs. No-op with no package loaded.
+         *  where no heartbeat runs. Sent with no package too (eng
+         *  reports it) - AN-0229: the deploy wizard binds only units
+         *  that announced a supervisor.
          */
         void onGcsSeen ();
 

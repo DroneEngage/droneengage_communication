@@ -2071,7 +2071,9 @@ void CSupervisor::onGeofenceHit ()
 
 void CSupervisor::onGcsSeen ()
 {
-    if (!isV2()) return;
+    // AN-0229: no isV2() gate - an idle unit with no package must still
+    // announce its supervisor, or the GCS deploy wizard never binds it
+    // (no deploy without a visible supervisor, none visible without one)
     std::lock_guard<std::recursive_mutex> lock(m_lock);
     m_status_dirty = true;
 }

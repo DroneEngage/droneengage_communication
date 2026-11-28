@@ -108,6 +108,36 @@ static bool fileContains (const std::filesystem::path& p, const std::string& nee
 static std::filesystem::path g_dir;
 
 
+// T0 (AN-0229): no package loaded - a GCS greeting still gets a 1087
+// status, so the deploy wizard sees the supervisor and can bind the unit
+bool test_idle_greeting_status ()
+{
+    std::cout << "Testing: idle unit answers a GCS greeting with 1087..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    ASSERT_TRUE(!sv.isV2());
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    sv.onGcsSeen();
+    ASSERT_TRUE(poll([]() { return sv_fake::lastStatus().has_value(); }, 2000));
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        bool found = false;
+        for (const auto& r : sv_fake::server_sends)
+            if (r.message_type == TYPE_AndruavMessage_DE_Supervisor_Status &&
+                r.cmd.is_object() && r.cmd.contains("st"))
+            {
+                found = true;
+                ASSERT_TRUE(r.cmd.value("eng", "") != "v2");
+                ASSERT_TRUE(!r.cmd.contains("pkg_hash"));
+            }
+        ASSERT_TRUE(found);
+    }
+    return true;
+}
+
+
 // T1: package upload -> READY; the file persists before any FC contact
 bool test_package_load_ready ()
 {
@@ -230,6 +260,7 @@ int main (int argc, char** argv)
         setupEnv();
         CSupervisor::getInstance().init();
 
+        test_idle_greeting_status();
         test_package_load_ready();
         test_start_running();
         // let the tick persist the run mid-gate, then die like a crash:

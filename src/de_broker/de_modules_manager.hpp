@@ -248,6 +248,15 @@ namespace comm
             inline bool fcbEverSeen () const { return m_fcb_ever_seen.load(std::memory_order_relaxed); }
 
             /**
+             * @brief AN-0229: a flight controller has reported a real vehicle
+             * type (VT not unknown/control-unit) at some point since boot
+             * (latch; rises once, never falls). vehicleClassNow uses it for
+             * the "static" gate: a phone runs de_mavlink with no FC, so a
+             * registered fcb module alone does not make a unit a vehicle.
+             */
+            inline bool fcTypeEverKnown () const { return m_fc_type_ever_known.load(std::memory_order_relaxed); }
+
+            /**
              * @brief age in seconds of the held last-known position while the
              * unit's position source is stale and no declared static location
              * covers it; -1 when the position source is OK. Published to the
@@ -534,6 +543,9 @@ namespace comm
              * vehicleClassNow "static" gate.
              */
             std::atomic<bool> m_fcb_ever_seen {false};
+
+            /// AN-0229: set when a module ID first carries a real vehicle type
+            std::atomic<bool> m_fc_type_ever_known {false};
 
             /**
              * @brief seconds since the last module-reported position while

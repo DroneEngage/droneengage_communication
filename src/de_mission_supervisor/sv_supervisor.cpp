@@ -599,14 +599,15 @@ std::string CSupervisor::vehicleClassNow () const
 {
     const int vt = de::CAndruavUnitMe::getInstance().getUnitInfo().vehicle_type;
     const std::string cls = svVehicleClassName(vt);
-    // TASK-SU-06: "static" needs a declared static unit or the absence of
-    // any fcb ever - a drone whose de_mavlink dies stays its real class
+    // TASK-SU-06 / AN-0229: "static" needs a declared static unit or no
+    // FC vehicle type ever - a drone whose FC or de_mavlink dies stays its
+    // real class, and a phone running de_mavlink with no FC is static
     de::comm::CUavosModulesManager& modules_manager =
         de::comm::CUavosModulesManager::getInstance();
     const bool declared_static = de::comm::svParseStaticLocation(
         de::CConfigFile::getInstance().GetConfigJSON()).declared_static;
     return de::comm::svStaticClass(vt, declared_static,
-            modules_manager.fcbEverSeen(),
+            modules_manager.fcTypeEverKnown(),
             modules_manager.hasAliveModuleOfClass(MODULE_CLASS_FCB), cls);
 }
 

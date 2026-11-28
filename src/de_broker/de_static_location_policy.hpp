@@ -91,13 +91,15 @@ StaticLocationDecision svStaticLocationDecide (const StaticLocationInputs& in);
  * @brief the unit's vehicle class for the roster/supervisor.
  *
  * "static" iff (a) the unit is declared static, or (b) the vehicle type
- * is unknown/control-unit AND no fcb module has ever registered since
- * de_comm start - a drone whose de_mavlink dies mid-flight does not
- * turn into a static object. @p vt_class is the caller's mapped class
+ * is unknown/control-unit AND no flight controller has ever reported a
+ * vehicle type since de_comm start (the caller's latch; AN-0229 - before
+ * it was "no fcb module ever", which made a phone running de_mavlink with
+ * no FC an unknown type) - a drone whose FC or de_mavlink dies mid-flight
+ * does not turn into a static object. @p vt_class is the caller's mapped class
  * name (svVehicleClassName); vehicle_type is needed for the (b) rule.
  */
 std::string svStaticClass (const int vehicle_type, const bool declared_static,
-                           const bool fcb_ever_seen, const bool fcb_alive,
+                           const bool fc_type_ever_known, const bool fcb_alive,
                            const std::string& vt_class);
 
 /**

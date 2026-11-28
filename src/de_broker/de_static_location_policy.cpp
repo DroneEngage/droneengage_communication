@@ -82,18 +82,18 @@ de::comm::StaticLocationDecision de::comm::svStaticLocationDecide (const StaticL
 
 
 std::string de::comm::svStaticClass (const int vehicle_type, const bool declared_static,
-                                     const bool fcb_ever_seen, const bool /*fcb_alive*/,
+                                     const bool fc_type_ever_known, const bool /*fcb_alive*/,
                                      const std::string& vt_class)
 {
     if (declared_static) return "static";
 
-    // VT unknown/control-unit is "static" only while no fcb module has
-    // EVER registered - on a real drone de_mavlink may simply not be up
-    // yet, and a drone whose de_mavlink dies stays a drone
+    // VT unknown/control-unit is "static" only while no FC has EVER
+    // reported a vehicle type - a drone whose FC or de_mavlink dies stays
+    // a drone; a phone with de_mavlink but no FC is static (AN-0229)
     if (vt_class.empty() &&
         (vehicle_type == de::ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN ||
          vehicle_type == de::ANDRUAV_UNIT_TYPE::CONTROL_UNIT) &&
-        !fcb_ever_seen)
+        !fc_type_ever_known)
     {
         return "static";
     }

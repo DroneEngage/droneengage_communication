@@ -120,10 +120,13 @@ static bool test_projector_gate ()
 
 static bool test_class_declared_and_seen ()
 {
-    // VT unknown + no fcb ever seen -> "static"
+    // VT unknown + no FC type ever known -> "static"
     ASSERT_TRUE(svStaticClass(0, false, false, false, "") == "static");
     ASSERT_TRUE(svStaticClass(10001, false, false, false, "") == "static");
-    // fcb seen (alive or not) -> not static
+    // AN-0229: a phone runs de_mavlink (fcb alive) with no FC - no FC type
+    // was ever known, so it is still static
+    ASSERT_TRUE(svStaticClass(0, false, false, true, "") == "static");
+    // an FC type was known (FC alive or not) -> not static
     ASSERT_TRUE(svStaticClass(0, false, true, true, "").empty());
     ASSERT_TRUE(svStaticClass(0, false, true, false, "").empty());
     // a real VT keeps its class

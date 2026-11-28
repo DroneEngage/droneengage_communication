@@ -1662,6 +1662,11 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
             ANDRUAV_UNIT_INFO&  unit_info = m_andruavMe.getUnitInfo();
             
             unit_info.vehicle_type                  = ms["VT"].get<int>();
+            // AN-0229 latch: an FC reported its type - from now on this
+            // unit is a vehicle, even if the FC or de_mavlink goes away
+            if (unit_info.vehicle_type != ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN &&
+                unit_info.vehicle_type != ANDRUAV_UNIT_TYPE::CONTROL_UNIT)
+                m_fc_type_ever_known = true;
             unit_info.flying_mode                   = ms["FM"].get<int>();
             unit_info.gps_mode                      = ms["GM"].get<int>();
             unit_info.use_fcb                       = ms["FI"].get<bool>();
@@ -2076,6 +2081,11 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
             ANDRUAV_UNIT_INFO&  unit_info = m_andruavMe.getUnitInfo();
             
             unit_info.vehicle_type                  = ms["VT"].get<int>();
+            // AN-0229 latch: an FC reported its type - from now on this
+            // unit is a vehicle, even if the FC or de_mavlink goes away
+            if (unit_info.vehicle_type != ANDRUAV_UNIT_TYPE::VEHICLE_TYPE_UNKNOWN &&
+                unit_info.vehicle_type != ANDRUAV_UNIT_TYPE::CONTROL_UNIT)
+                m_fc_type_ever_known = true;
             unit_info.flying_mode                   = ms["FM"].get<int>();
             unit_info.gps_mode                      = ms["GM"].get<int>();
             unit_info.use_fcb                       = ms["FI"].get<bool>();

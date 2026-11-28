@@ -20,9 +20,13 @@ Binary: `bin/de_comm`.
 ### CMake options
 
 - `DDEBUG` — detailed debug output.
+- `DE_ANDROID` — build de_comm as an Android shared library.
 - Auto-increment build number from `.version` on RELEASE builds
   (MAJOR.MINOR.BUGFIX.BUILD). Edit `MAJOR_VERSION`/`MINOR_VERSION`/
   `BUGFIX_VERSION` near the top of `CMakeLists.txt` to bump.
+- The build hard-fails when the vendored `src/de_common` does not contain
+  the commit this module's gitlink records — `-DSKIP_DE_COMMON_CHECK=ON`
+  overrides (e.g. source tarball without git metadata).
 - CPack Debian packaging configured (`CPACK_PACKAGE_VERSION`).
 
 ### Dependencies
@@ -47,10 +51,16 @@ parent/slave multi-unit configs (`de_comm.config.module.parent.json`,
 - `template.json` — schema for the UI groups.
 - `de_comm.local` — instance identity (`module_key`, `party_id`,
   `unitID`, `unitDescription`).
+- `use_unix_socket` + `unix_socket_dir` (GL-0057) — optional Unix-dgram
+  module bus alongside UDP; base dir defaults to
+  `DE_UNIX_SOCKET_DIR` env, else `/run/de_comm` → `/tmp/de_comm`.
 
 ## Source layout
 
-`src/` — `main.cpp`, `comm_server/`, `de_broker/` (plugin broker),
-`de_general_mission_planner/`, `configFile.{cpp,hpp}`, `hal/` +
-`hal_linux/`, `helpers/`, `notification_module/`, `3rdparty/`.
+`src/` — `main.cpp`, `main_sim.cpp` (sim-build entry, `de_comm_sim`),
+`comm_server/`, `de_broker/` (plugin broker),
+`de_mission_supervisor/` (mission supervision), `de_geo/` (geo/zone
+logic), `configFile.{cpp,hpp}`, `hal/` + `hal_linux/`, `helpers/`,
+`notification_module/`, `3rdparty/`, `test/` (incl. `sv_shell` harness
++ fakes).
 `src/de_common/` is the vendored `de_common` copy (see parent AGENTS.md).

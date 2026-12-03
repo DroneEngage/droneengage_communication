@@ -138,6 +138,23 @@ int main()
                                      TYPE_AndruavMessage_DE_EVENT),
           "view-mode account rejected on 1090");
 
+    // ── Video control: IR fusion and de_capture actions need VIDEO ────
+    {
+        const uint32_t GCS_VIDEO = PERMISSION_ALLOW_GCS | PERMISSION_ALLOW_GCS_VIDEO;
+        check(fn_checkMessagePermission(makeMsg(GCS, GCS_VIDEO),
+                                        TYPE_AndruavMessage_IR_CAMERA_MI48_ACTION),
+              "GCS + VIDEO passes 6528");
+        check(!fn_checkMessagePermission(makeMsg(GCS, GCS_ONLY),
+                                         TYPE_AndruavMessage_IR_CAMERA_MI48_ACTION),
+              "GCS without VIDEO rejected on 6528");
+        check(fn_checkMessagePermission(makeMsg(GCS, GCS_VIDEO),
+                                        TYPE_AndruavMessage_CAPTURE_ACTION),
+              "GCS + VIDEO passes 6550");
+        check(!fn_checkMessagePermission(makeMsg(GCS, GCS_ONLY),
+                                         TYPE_AndruavMessage_CAPTURE_ACTION),
+              "GCS without VIDEO rejected on 6550");
+    }
+
     // ── Sender mask "p" JSON type (DE-0136) ──────────────────────────
     // The mask must give the same result for unsigned, signed, float and
     // hex-string forms. Only the unsigned form worked before.

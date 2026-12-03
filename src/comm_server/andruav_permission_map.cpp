@@ -53,6 +53,8 @@ static const std::unordered_map<int, uint32_t> s_permissionMap = {
     {TYPE_AndruavMessage_CameraList,              PERMISSION_ALLOW_GCS_VIDEO},
     {TYPE_AndruavMessage_Viewlink_ACTION,         PERMISSION_ALLOW_GCS_VIDEO},
     {TYPE_AndruavMessage_CAMERA_OVERLAY_ACTION,   PERMISSION_ALLOW_GCS_VIDEO},
+    {TYPE_AndruavMessage_IR_CAMERA_MI48_ACTION,   PERMISSION_ALLOW_GCS_VIDEO},
+    {TYPE_AndruavMessage_CAPTURE_ACTION,          PERMISSION_ALLOW_GCS_VIDEO},
 
     // ── Swarm ───────────────────────────────────────────────────────
     {TYPE_AndruavMessage_FollowHim_Request,        PERMISSION_ALLOW_SWARM},

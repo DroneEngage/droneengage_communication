@@ -76,6 +76,15 @@ static const std::unordered_map<int, uint32_t> s_permissionMap = {
     {TYPE_AndruavMessage_Unit_Name,                PERMISSION_ALLOW_CONFIG},
     {TYPE_AndruavMessage_LocalServer_ACTION,      PERMISSION_ALLOW_CONFIG},
 
+    // ── Capability registry (TASK-P8-10) ─────────────────────────────
+    // Inbound 1089 is a read-only request ({r:true}): the parser answers
+    // with the unit's capability snapshot. Nothing inbound changes
+    // registry state - the write side (adverts 6542, state 6545) is
+    // intermodule-only and never reaches this gate. The GCS identity bit
+    // is the whole requirement: a unit sender, an unannounced party or
+    // any sender with no "p" field fails closed here.
+    {TYPE_AndruavMessage_UNIT_CAPABILITIES,        PERMISSION_ALLOW_GCS},
+
     // ── P2P / Comm ──────────────────────────────────────────────────
     {TYPE_AndruavMessage_P2P_ACTION,              PERMISSION_ALLOW_P2P},
     {TYPE_AndruavMessage_Communication_Line_Set,   PERMISSION_ALLOW_P2P},

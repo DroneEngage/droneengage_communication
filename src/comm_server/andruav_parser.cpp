@@ -458,9 +458,9 @@ void de::andruav_servers::CAndruavParser::parseCommand(
   case TYPE_AndruavMessage_UNIT_CAPABILITIES: {
     /**
      * @brief P3-02: read-only request {r:true} - answer with the unit's
-     *  capability registry snapshot. Not in the permission map (same as
-     *  the status requests); a capability result never arrives this way
-     *  because 6544 is intermodule-only.
+     *  capability registry snapshot. Permission-gated on
+     *  PERMISSION_ALLOW_GCS since TASK-P8-10; a capability result never
+     *  arrives this way because 6544 is intermodule-only.
      */
 
     de::CAndruavUnitMe &andruavMe = de::CAndruavUnitMe::getInstance();

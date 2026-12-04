@@ -155,6 +155,42 @@ int main()
               "GCS without VIDEO rejected on 6550");
     }
 
+    // ── 1089 UNIT_CAPABILITIES: GCS identity bit required (P8-10) ────
+    // Inbound 1089 is a read-only {r:true} request answered with the
+    // capability snapshot; a denied sender gets the standard
+    // "Permission Denied" error reply at the comm-server call site.
+    {
+        const int CAPS = TYPE_AndruavMessage_UNIT_CAPABILITIES;
+        check(fn_checkMessagePermission(makeMsg(GCS, GCS_ONLY), CAPS),
+              "GCS account with no action bits passes 1089");
+        check(fn_checkMessagePermission(makeMsg(GCS, FULL), CAPS),
+              "GCS with full rights passes 1089");
+        check(!fn_checkMessagePermission(makeMsg(GCS, NONE), CAPS),
+              "GCS-flagged sender with p=0 rejected on 1089");
+        check(!fn_checkMessagePermission(makeMsg(UNIT, NONE), CAPS),
+              "unit sender with p=0 rejected on 1089");
+        check(!fn_checkMessagePermission(makeMsg(UNIT, PERMISSION_ALLOW_UNIT),
+                                         CAPS),
+              "unit account bit alone rejected on 1089");
+        check(!fn_checkMessagePermission(makeMsg(GHOST, NONE), CAPS),
+              "unannounced sender fails closed on 1089");
+        check(!fn_checkMessagePermission(makeMsg(GHOST, PERMISSION_ALLOW_UNIT),
+                                         CAPS),
+              "unannounced unit-flagged sender rejected on 1089");
+        check(fn_checkMessagePermission(
+                  makeMsg(ANDRUAV_PROTOCOL_SENDER_COMM_SERVER, NONE), CAPS),
+              "comm-server sender bypasses on 1089");
+        check(!fn_checkMessagePermission(makeMsg(UNIT, 0xa0000000), CAPS),
+              "view-mode account rejected on 1089");
+        // no "p" field at all: the mask reads as 0 - fail closed
+        {
+            Json_de m;
+            m[ANDRUAV_PROTOCOL_SENDER] = GCS;
+            check(!fn_checkMessagePermission(m, CAPS),
+                  "1089 with no p field fails closed");
+        }
+    }
+
     // ── Sender mask "p" JSON type (DE-0136) ──────────────────────────
     // The mask must give the same result for unsigned, signed, float and
     // hex-string forms. Only the unsigned form worked before.

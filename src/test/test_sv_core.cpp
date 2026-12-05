@@ -6625,6 +6625,47 @@ bool test_p4b11_hold_end_depilot_pauses ()
 }
 
 
+// GL-0420: a takeover of an operator-parked hold transfers the pause
+// ownership to the pilot. "mode" uses the FC mode that the adapter
+// reported before the hold-end event.
+bool test_gl0420_operator_parked_hold_repauses_pilot ()
+{
+    std::cout << "Testing: GL-0420 operator-parked hold takeover repauses as pilot..." << std::endl;
+
+    {
+        CSupervisorCore sv;
+        startP207RunAtSeq(sv, 2);
+        std::vector<SvCommand> cmds = sv.onPause(true);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "operator");
+        cmds = sv.onHoldEnded("gcs", 300);
+        ASSERT_TRUE(sv.engineState() == SvEngineState::PAUSED);
+        ASSERT_EQ(sv.pauseReason(), "pilot:gcs");
+        ASSERT_TRUE(hasJournalContaining(cmds, "paused (pilot:gcs)"));
+    }
+    {
+        CSupervisorCore sv;
+        startP207RunAtSeq(sv, 2);
+        sv.onPause(true);
+        std::vector<SvCommand> cmds = sv.onHoldEnded("depilot", 300);
+        ASSERT_EQ(sv.pauseReason(), "pilot:depilot");
+        ASSERT_TRUE(hasJournalContaining(cmds, "paused (pilot:depilot)"));
+    }
+    {
+        CSupervisorCore sv;
+        startP207RunAtSeq(sv, 2);
+        sv.onPause(true);
+        sv.onFcMode("loiter", true, true, 300);
+        std::vector<SvCommand> cmds = sv.onHoldEnded("mode", 310);
+        ASSERT_EQ(sv.pauseReason(), "pilot:loiter");
+        ASSERT_TRUE(hasJournalContaining(cmds, "paused (pilot:loiter)"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // why:"mode"/"cmd" never touch the run - the mode report itself owns
 // the pilot-mode path; an explicit adapter command is journal-only
 bool test_p4b11_hold_end_mode_cmd_journal_only ()
@@ -6984,6 +7025,7 @@ int main ()
 
     if (!test_p4b11_hold_end_gcs_pauses())          return 1;
     if (!test_p4b11_hold_end_depilot_pauses())      return 1;
+    if (!test_gl0420_operator_parked_hold_repauses_pilot()) return 1;
     if (!test_p4b11_hold_end_mode_cmd_journal_only()) return 1;
     if (!test_p4b11_hold_end_while_paused_no_fault()) return 1;
 

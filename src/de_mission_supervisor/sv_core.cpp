@@ -1926,12 +1926,19 @@ std::vector<SvCommand> CSupervisorCore::onHoldEnded (const std::string& why,
 
     cmds.push_back(SvCommand::journal("hold ended (" + why + ")"));
 
-    if (m_engine == SvEngineState::RUNNING &&
-        (why == "gcs" || why == "depilot"))
+    const bool direct_takeover = (why == "gcs" || why == "depilot");
+    const bool operator_parked = (m_engine == SvEngineState::PAUSED &&
+                                  m_pause_reason == "operator");
+    if ((m_engine == SvEngineState::RUNNING && direct_takeover) ||
+        (operator_parked && (direct_takeover || why == "mode")))
     {
         // another owner controls the vehicle - same posture as a pilot
-        // mode change; the stack is kept
-        pauseRun("pilot:" + why, cmds);
+        // mode change; the stack is kept. A mode takeover reaches here
+        // after the mode report, so m_fc_mode names the pilot's mode.
+        const std::string reason = (why == "mode")
+            ? "pilot:" + (m_fc_mode.empty() ? std::string("mode") : m_fc_mode)
+            : "pilot:" + why;
+        pauseRun(reason, cmds);
         // an in-flight activation must not FAULT on the late
         // ok:false "hold taken over" result - disarm its bookkeeping;
         // onNavResult journals the result without faulting a PAUSED run

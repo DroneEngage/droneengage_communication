@@ -40,6 +40,8 @@ std::vector<RecordedSend> operator_events;
 std::vector<std::string>  errors;
 std::vector<std::string>  parses;
 std::vector<int64_t>      pings;
+std::vector<RecordedTurnOff> comm_turn_offs;
+std::vector<RecordedReconnect> local_reconnects;
 
 Json_de config;
 std::set<std::string> alive_classes;
@@ -59,6 +61,8 @@ void reset ()
     errors.clear();
     parses.clear();
     pings.clear();
+    comm_turn_offs.clear();
+    local_reconnects.clear();
     alive_classes.clear();
     alive_ids.clear();
     cap_owner.clear();
@@ -265,6 +269,18 @@ void de::andruav_servers::CAndruavCommServerManager::addCongestionListener (
     sv_fake::congestion_listeners.push_back(fn);
 }
 
+void de::andruav_servers::CAndruavCommServerManager::turnOnOff (
+        const bool on_off, const uint32_t duration_seconds)
+{
+    CAndruavCommServer::getInstance().turnOnOff(on_off, duration_seconds);
+}
+
+void de::andruav_servers::CAndruavCommServerManager::turnOnOffLocal (
+        const bool on_off, const uint32_t duration_seconds)
+{
+    CAndruavCommServerLocal::getInstance().turnOnOff(on_off, duration_seconds);
+}
+
 void de::andruav_servers::CAndruavCommServerManager::API_sendCMD (
         const std::string& target_party_id, const int command_type,
         const Json_de& msg) const
@@ -300,6 +316,11 @@ void de::andruav_servers::CAndruavFacade::API_sendErrorMessage (
     sv_fake::errors.push_back(description);
 }
 
+#ifndef FAKE_SV_ENV_WITH_PARSER_FAKE
+#define FAKE_SV_ENV_WITH_PARSER_FAKE 1
+#endif
+
+#if FAKE_SV_ENV_WITH_PARSER_FAKE
 void de::andruav_servers::CAndruavParser::parseCommand (
         const std::string& sender_party_id, const int& command_type,
         const Json_de&)
@@ -315,13 +336,19 @@ void de::andruav_servers::CAndruavParser::parseRemoteExecuteCommand (
     std::lock_guard<std::mutex> lock(sv_fake::g_lock);
     sv_fake::parses.push_back("remote:" + sender_party_id);
 }
+#endif
 
 
 // ------------------------------------------------- comm server sessions
 // never connected - every virtual no-ops; the vtables exist so
 // getInstance() can build the singletons on the ping path
 
-void de::andruav_servers::CAndruavCommServerBase::turnOnOff (const bool, const uint32_t) {}
+void de::andruav_servers::CAndruavCommServerBase::turnOnOff (
+        const bool on_off, const uint32_t duration_seconds)
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    sv_fake::comm_turn_offs.push_back({on_off, duration_seconds});
+}
 void de::andruav_servers::CAndruavCommServerBase::switchOnline () {}
 void de::andruav_servers::CAndruavCommServerBase::switchOffline () {}
 
@@ -355,6 +382,14 @@ void de::andruav_servers::CAndruavCommServerLocal::uninit (const bool) {}
 void de::andruav_servers::CAndruavCommServerLocal::onSocketError () {}
 void de::andruav_servers::CAndruavCommServerLocal::onBinaryMessageRecieved (const char*, const std::size_t) {}
 void de::andruav_servers::CAndruavCommServerLocal::onTextMessageRecieved (const std::string&) {}
+void de::andruav_servers::CAndruavCommServerLocal::reconnectToCommServer (
+        const std::string server_ip, const std::string server_port,
+        const std::string key)
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    sv_fake::local_reconnects.push_back({server_ip, server_port, key});
+}
+
 void de::andruav_servers::CAndruavCommServerLocal::API_pingServer () {}
 void de::andruav_servers::CAndruavCommServerLocal::API_pingServer (const int64_t burst_id)
 {

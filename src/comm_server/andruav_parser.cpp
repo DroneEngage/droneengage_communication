@@ -399,7 +399,7 @@ void de::andruav_servers::CAndruavParser::parseCommand(
       de::andruav_servers::CAndruavCommServer::getInstance().turnOnOff(false,
                                                                        0);
       de::andruav_servers::CAndruavCommServerLocal::getInstance()
-          .reconnectToCommServer("192.168.1.144", "9967", "my_key");
+          .reconnectToCommServer(url, port, "my_key");
     }
   } break;
 

@@ -63,3 +63,4 @@ src/test/test_cpu_monitor
 src/test/test_sv_shell
 src/test/svshell_obj/
 src/test/test_module_advert
+src/test/test_local_server_action

@@ -14,6 +14,7 @@
  *        "one copter unit, no modules" environment between cases.
  */
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -38,6 +39,19 @@ struct RecordedSend
     std::string raw;               ///< the wire text for bus sends
 };
 
+struct RecordedTurnOff
+{
+    bool on_off = false;
+    uint32_t duration_seconds = 0;
+};
+
+struct RecordedReconnect
+{
+    std::string server_ip;
+    std::string server_port;
+    std::string key;
+};
+
 /// guards every shared recorder + table below - the supervisor tick
 /// thread pushes while the test thread reads
 extern std::mutex g_lock;
@@ -49,6 +63,8 @@ extern std::vector<RecordedSend> operator_events;///< forwardOperatorEventToOwne
 extern std::vector<std::string>  errors;         ///< API_sendErrorMessage descriptions
 extern std::vector<std::string>  parses;         ///< CAndruavParser calls
 extern std::vector<int64_t>      pings;          ///< API_pingServer burst ids
+extern std::vector<RecordedTurnOff> comm_turn_offs;     ///< CAndruavCommServerBase::turnOnOff
+extern std::vector<RecordedReconnect> local_reconnects; ///< reconnectToCommServer
 
 extern Json_de config;                            ///< CConfigFile::GetConfigJSON
 extern std::set<std::string> alive_classes;       ///< hasAliveModuleOfClass

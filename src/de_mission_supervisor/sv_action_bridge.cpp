@@ -24,6 +24,9 @@
  * below are kept as aliases so old packages still run.
  */
 
+#include <atomic>
+#include <iostream>
+
 #include "sv_action_bridge.hpp"
 #include "../de_common/de_databus/messages.hpp"
 
@@ -39,6 +42,20 @@ using namespace de::mission_supervisor;
 // "ms" payload of the given Andruav message type.
 constexpr int SV_GPIO_ACTION_PORT_WRITE      = 2;
 constexpr int SV_RemoteCommand_RECORDVIDEO   = 111;
+
+
+namespace
+{
+void logP2PAliasDeprecationOnce ()
+{
+    static std::atomic<bool> deprecation_logged{false};
+    bool expected = false;
+    if (deprecation_logged.compare_exchange_strong(expected, true))
+    {
+        std::cout << "Deprecated mission actions p2p.pause_telemetry and p2p.resume_telemetry; use telemetry.pause and telemetry.resume instead." << std::endl;
+    }
+}
+} // namespace
 
 
 SvActionDispatch de::mission_supervisor::svBuildActionCommand (const SvRow& row)
@@ -141,6 +158,8 @@ SvActionDispatch de::mission_supervisor::svBuildActionCommand (const SvRow& row)
         // unsigned so the payload survives is_number_unsigned checks even
         // before it is re-parsed from the dumped wire text.
         const bool pause = (action == "telemetry.pause" || action == "p2p.pause_telemetry");
+        if (action == "p2p.pause_telemetry" || action == "p2p.resume_telemetry")
+            logP2PAliasDeprecationOnce();
         out.msg_type = TYPE_AndruavMessage_RemoteExecute;
         out.cmd = {
             {"C", static_cast<unsigned int>(RemoteCommand_TELEMETRYCTRL)},

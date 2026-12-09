@@ -43,16 +43,6 @@ class STATUS {
                 m_online = online; 
             }
 
-            inline const bool is_p2p_module_connected() const
-            {
-                return m_p2p_module_connected;
-            }
-
-            inline void is_p2p_module_connected(const bool is_p2p_module_connected) 
-            {
-                m_p2p_module_connected = is_p2p_module_connected;
-            }
-
             inline const bool is_sound_module_connected() const
             {
                 return m_sound_module_connected;
@@ -176,7 +166,6 @@ class STATUS {
             bool m_online = false;
             bool m_fcb_module_connected = false;
             bool m_camera_module_connected = false;
-            bool m_p2p_module_connected = false;
             bool m_sound_module_connected = false;
             bool m_sdr_module_connected = false;
             bool m_gpio_module_connected = false;

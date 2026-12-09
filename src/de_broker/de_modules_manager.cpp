@@ -1064,12 +1064,6 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         m_status.is_fcb_module_connected (true);
         m_fcb_ever_seen = true;   // TASK-SU-06 latch: only rises
     }
-    else if ((!m_status.is_p2p_module_connected()) && (module_class.find(MODULE_CLASS_P2P)==0))
-    {
-        std::cout  << _LOG_CONSOLE_BOLD_TEXT << "Module Found: " << _SUCCESS_CONSOLE_BOLD_TEXT_ << MODULE_CLASS_P2P << _INFO_CONSOLE_TEXT << "  id-" << module_id << _NORMAL_CONSOLE_TEXT_ << std::endl;
-        
-        m_status.is_p2p_module_connected(true);
-    }
     else if ((!m_status.is_sdr_module_connected()) && (module_class.find(MODULE_CLASS_SDR)==0))
     {
         std::cout  << _LOG_CONSOLE_BOLD_TEXT << "Module Found: " << _SUCCESS_CONSOLE_BOLD_TEXT_ << MODULE_CLASS_SDR << _INFO_CONSOLE_TEXT << "  id-" << module_id << _NORMAL_CONSOLE_TEXT_ << std::endl;
@@ -1326,12 +1320,6 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         andruav_unit_info.use_fcb = true;
         m_status.is_fcb_module_connected (true);
         m_fcb_ever_seen = true;   // TASK-SU-06 latch: only rises
-    }
-    else if ((!m_status.is_p2p_module_connected()) && (module_class.find(MODULE_CLASS_P2P)==0))
-    {
-        std::cout  << _LOG_CONSOLE_BOLD_TEXT << "Module Found: " << _SUCCESS_CONSOLE_BOLD_TEXT_ << MODULE_CLASS_P2P << _INFO_CONSOLE_TEXT << "  id-" << module_id << _NORMAL_CONSOLE_TEXT_ << std::endl;
-        
-        m_status.is_p2p_module_connected(true);
     }
     else if ((!m_status.is_sdr_module_connected()) && (module_class.find(MODULE_CLASS_SDR)==0))
     {
@@ -1725,25 +1713,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessageUnix (const char * f
 
         case TYPE_AndruavMessage_SWARM_MAVLINK:
         {
-            // !BUG HERE WILL NOT WORK
-            // forward SWARM_MAVLINK traffic to P2P by default.
-            // if there is no connection then use Communication Server.
-            //      Intermodule_msg is used here because p2p module may fail to forward the message 
-            //      so it resends it with internal_flag=false
-            de::STATUS &m_status = de::STATUS::getInstance();
-            if ((intermodule_msg)&&(m_status.is_p2p_module_connected()))
-            {
-                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
-                break;
-            }
-            else
-            {
-                // forward the messages normally through the server.
-                de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
-
-                // TODO: IMPORTANT: There is no gurantee that P2P is working fine.... so we need a confirmation from P2P
-                // or P2P can resend SWARM_MAVLINK again and request forward to server directly.
-            }
+            de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
         }
         break;
 
@@ -2144,25 +2114,7 @@ void de::comm::CUavosModulesManager::parseIntermoduleMessage (const char * full_
 
         case TYPE_AndruavMessage_SWARM_MAVLINK:
         {
-            // !BUG HERE WILL NOT WORK
-            // forward SWARM_MAVLINK traffic to P2P by default.
-            // if there is no connection then use Communication Server.
-            //      Intermodule_msg is used here because p2p module may fail to forward the message 
-            //      so it resends it with internal_flag=false
-            de::STATUS &m_status = de::STATUS::getInstance();
-            if ((intermodule_msg)&&(m_status.is_p2p_module_connected()))
-            {
-                processIncommingServerMessage (target_id, message_type, full_message, actual_useful_size, module_key);
-                break;
-            }
-            else
-            {
-                // forward the messages normally through the server.
-                de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
-
-                // TODO: IMPORTANT: There is no gurantee that P2P is working fine.... so we need a confirmation from P2P
-                // or P2P can resend SWARM_MAVLINK again and request forward to server directly.
-            }
+            de::andruav_servers::CAndruavCommServerManager::getInstance().sendMessageToCommunicationServer (full_message, full_message_length, is_system, is_binary, target_id, message_type, ms);
         }
         break;
 
@@ -2530,13 +2482,6 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
                     if (!hasAliveModuleOfClass(MODULE_CLASS_VIDEO, module_item->module_id))
                     {
                         m_status.is_camera_module_connected(false);
-                    }
-                }
-                else if (module_item->module_class.find(MODULE_CLASS_P2P)==0)
-                {
-                    if (!hasAliveModuleOfClass(MODULE_CLASS_P2P, module_item->module_id))
-                    {
-                        m_status.is_p2p_module_connected(false);
                     }
                 }
                 else if (module_item->module_class.find(MODULE_CLASS_SDR)==0)

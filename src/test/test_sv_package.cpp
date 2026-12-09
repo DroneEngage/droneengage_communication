@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sstream>
 #include <string>
 
 #include "../de_common/helpers/json_nlohmann.hpp"
@@ -197,12 +198,29 @@ bool test_bridge_actions ()
     ASSERT_TRUE(d.result == SvBridgeResult::OK);
     ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_RESUME);
 
-    // legacy p2p.* aliases resolve to the same wire command
+    // legacy p2p.* aliases resolve to the same wire command; the first
+    // alias use logs one deprecation line and later alias uses stay quiet
+    std::ostringstream first_alias_log;
+    std::streambuf* previous_cout = std::cout.rdbuf(first_alias_log.rdbuf());
     row.extra = {{"do", "p2p.pause_telemetry"}};
     d = svBuildActionCommand(row);
+    std::cout.rdbuf(previous_cout);
     ASSERT_TRUE(d.result == SvBridgeResult::OK);
     ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_RemoteExecute);
     ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_PAUSE);
+    const std::string first_alias_text = first_alias_log.str();
+    ASSERT_TRUE(first_alias_text.find("Deprecated mission actions p2p.pause_telemetry") != std::string::npos);
+    ASSERT_EQ(std::count(first_alias_text.begin(), first_alias_text.end(), '\n'), 1);
+
+    std::ostringstream second_alias_log;
+    previous_cout = std::cout.rdbuf(second_alias_log.rdbuf());
+    row.extra = {{"do", "p2p.resume_telemetry"}};
+    d = svBuildActionCommand(row);
+    std::cout.rdbuf(previous_cout);
+    ASSERT_TRUE(d.result == SvBridgeResult::OK);
+    ASSERT_EQ(d.msg_type, TYPE_AndruavMessage_RemoteExecute);
+    ASSERT_EQ(d.cmd["Act"], (unsigned int) CONST_TELEMETRY_REQUEST_RESUME);
+    ASSERT_TRUE(second_alias_log.str().empty());
 
     // comm.set -> Communication_Line_Set (de_comm's own parser)
     row.extra = {{"do", "comm.set"}, {"with", {{"ws", false}, {"wsd", 60}}}};

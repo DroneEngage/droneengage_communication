@@ -183,6 +183,15 @@ static void test_bridge_only_stub_namespaces ()
     CHECK(p.kind == SvDispatchPlanKind::BRIDGE, "stub ns: bridge fallback");
     CHECK(p.bridge.msg_type == TYPE_AndruavMessage_RemoteExecute,
                                                 "stub ns: RemoteExecute");
+
+    // GL-0436: the pre-P1F p2p alias still reaches the same telemetry bridge
+    const SvRow legacy_row = actionRow("p2p.pause_telemetry", Json_de::object());
+    const SvDispatchPlan legacy_plan = svPlanActionDispatch(legacy_row, "r:1:3", reg);
+    CHECK(legacy_plan.kind == SvDispatchPlanKind::BRIDGE, "p2p alias: bridge fallback");
+    CHECK(legacy_plan.bridge.msg_type == TYPE_AndruavMessage_RemoteExecute,
+                                                "p2p alias: RemoteExecute");
+    CHECK(legacy_plan.bridge.cmd.value("Act", 0u) == (unsigned int) CONST_TELEMETRY_REQUEST_PAUSE,
+                                                "p2p alias: pause action");
 }
 
 

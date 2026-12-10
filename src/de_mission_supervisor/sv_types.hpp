@@ -326,6 +326,8 @@ struct SvTemplateAction
     std::string action;     // wire "do": "<ns>.<act>"
     Json_de     with;       // verbatim; "${…}" values evaluate at instantiation
     Json_de     approval;   // verbatim (P4B-09 action-level gating)
+    // MP-0519: dispatch-time "${…}" guards, re-evaluated when the row fires
+    std::vector<std::string> precheck;
 };
 
 /// a compiled template (package.templates.<id>): static metadata only -

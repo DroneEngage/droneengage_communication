@@ -164,7 +164,8 @@ Records:
   claims, on_exit, repeat_min_s), dynamic-instance fields.
 - `SvTemplate` / `SvTemplateAction` — a compiled template (de.package/2.3):
   trigger, precheck, approval, allocate, transit, gen_type/gen_params,
-  each_point actions, post_items/post_rows, end_state.
+  each_point actions (MP-0519: plus dispatch-time action prechecks on
+  de.package/2.7), post_items/post_rows, end_state.
 - `SvDynamicSegment` — one instantiated template: items + rows + hash +
   trigger_event + warnings; seqs become package-relative at injection.
 - `SvFrame` — one preemption-stack entry: mission, resume_seq,
@@ -217,6 +218,15 @@ per-item allowance, `SV_LAUNCH_ACTIVATION_TIMEOUT_MS` (45 s),
 start_seq, row_index, action_id, action, with, name, payload, nonce,
 on_end_seq, text, severity) + factories `journal()`, `status()`,
 `error()`, `launch_refusal()`.
+
+MP-0519 action-precheck journal lines are machine-readable single-line
+decisions: `ACTION_ALLOW <do> row=<n> id=<id> cause=<event-id>/<src>
+stage=<anchor|grant> evidence=<json>` or `ACTION_REFUSED <do> row=<n>
+cause=<event-id>/<src> stage=<anchor|grant> precheck=<i>
+result=<false|error:<code>|malformed> evidence=<json>`. The evidence
+entries carry the expression text, result and evaluated member/call input
+values; large arrays/objects are byte-size markers so a world table cannot
+flood the journal.
 
 ## sv_core.hpp / sv_core.cpp
 

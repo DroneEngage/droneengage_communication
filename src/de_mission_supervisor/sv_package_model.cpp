@@ -547,6 +547,19 @@ static SvTemplate parseTemplate (const Json_de& j, const std::string& id)
             if (a.contains("with") && a["with"].is_object())
                 act.with = a["with"];
             if (a.contains("approval")) act.approval = a["approval"];
+            // MP-0519: action prechecks ride verbatim; the supervisor
+            // evaluates them at dispatch time, never at parse time.
+            if (a.contains("precheck"))
+            {
+                if (!a["precheck"].is_array())
+                    fail(apath + ".precheck", "must be an array of expression strings");
+                for (const Json_de& e : a["precheck"])
+                {
+                    if (!e.is_string())
+                        fail(apath + ".precheck", "entries must be strings");
+                    act.precheck.push_back(e.get<std::string>());
+                }
+            }
             t.each_actions.push_back(std::move(act));
         }
     }
@@ -599,10 +612,11 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     if (schema != "de.package/2" && schema != "de.package/2.1" &&
         schema != "de.package/2.2" && schema != "de.package/2.3" &&
         schema != "de.package/2.4" && schema != "de.package/2.5" &&
-        schema != "de.package/2.6")
+        schema != "de.package/2.6" && schema != "de.package/2.7")
         fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
              "'de.package/2.2', 'de.package/2.3', 'de.package/2.4', "
-             "'de.package/2.5' or 'de.package/2.6', got '" + schema + "'");
+             "'de.package/2.5', 'de.package/2.6' or 'de.package/2.7', got '"
+             + schema + "'");
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");
@@ -619,7 +633,9 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
         (schema == "de.package/2.4") ||
         (schema == "de.package/2.5" &&
          (j.contains("op_hash") || j.contains("fleet"))) ||
-        (schema == "de.package/2.6");
+        (schema == "de.package/2.6") ||
+        (schema == "de.package/2.7" &&
+         (j.contains("op_hash") || j.contains("fleet")));
     if (fleet_schema)
     {
         pkg.has_fleet = true;
@@ -737,7 +753,8 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // MP-0215: a 2.5 package can carry templates too (the schema bumps
     // over 2.3/2.4 features) - the 2.3-required rule stays 2.3-only
     if (schema == "de.package/2.3" || schema == "de.package/2.4" ||
-        schema == "de.package/2.5" || schema == "de.package/2.6")
+        schema == "de.package/2.5" || schema == "de.package/2.6" ||
+        schema == "de.package/2.7")
     {
         if (schema == "de.package/2.3" &&
             (!j.contains("templates") || !j["templates"].is_object() ||

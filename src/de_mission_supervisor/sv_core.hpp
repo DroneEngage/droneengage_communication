@@ -839,6 +839,13 @@ class CSupervisorCore
         /// run every not-yet-fired emit/action row anchored at seq (P2-05)
         void dispatchAnchored (const int seq, const std::string& on,
                                std::vector<SvCommand>& cmds);
+        /// MP-0519: evaluate an action row's dispatch-time prechecks.
+        /// Journals ACTION_ALLOW/ACTION_REFUSED with cause + evidence
+        /// whenever the row carries prechecks; false means never dispatch.
+        bool evalActionPrechecks (const SvRow& row, const int row_index,
+                                  const std::string& action_id,
+                                  const std::string& stage,
+                                  std::vector<SvCommand>& cmds);
         void engineTransition (const SvEngineState to, std::vector<SvCommand>& cmds);
         void fault (const std::string& err, std::vector<SvCommand>& cmds);
         int  nextNavId ();

@@ -581,6 +581,10 @@ de::mission_supervisor::inst::svInstantiate (const std::string& mission,
                 row_json["with"] = w;
             }
             if (!a.approval.is_null()) row_json["approval"] = a.approval;
+            // MP-0519: prechecks stay expressions here. They are the
+            // supervisor's dispatch-time guard, not instantiation-time
+            // parameters, so this copy is deliberately verbatim.
+            if (!a.precheck.empty()) row_json["precheck"] = a.precheck;
 
             SvRow arow;
             arow.at_seq = seq;

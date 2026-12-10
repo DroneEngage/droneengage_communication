@@ -6114,6 +6114,149 @@ bool test_p4b09_template_approval ()
 }
 
 
+// ------------------------------------------------------------------ MP-0519
+
+// MP-0519: generated action prechecks ride the instantiated rows and run
+// at the action anchor. A pass journals ACTION_ALLOW with the activation
+// cause + evidence; a false/error refuses only that action. An approval
+// grant re-runs them against the live context immediately before dispatch.
+bool test_mp0519_action_prechecks ()
+{
+    std::cout << "Testing: MP-0519 action-anchor prechecks..." << std::endl;
+
+    // ungated payload.release: pass on the first generated anchor, then
+    // the live battery drops and the next anchor refuses - no dispatch there
+    {
+        FakeInstCtx ictx;
+        ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+        ictx.targets["d1"] = Json::parse(
+            R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+        Json j = Json::parse(TEST_PACKAGE_P4B04);
+        j["schema"] = "de.package/2.7";
+        j["templates"]["orbit_track"]["each_point"]["actions"] =
+            Json::array({Json::object({{"on", "start"},
+                                       {"do", "payload.release"},
+                                       {"approval", "auto"},
+                                       {"precheck", Json::array({"${self.bat >= 50}"})}})});
+
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.onPackageLoaded(svPackageFromJson(j));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        ASSERT_EQ(sv.activeMissionId(), "orbit_track|e1");
+        ASSERT_EQ(sv.dynamicSegments().size(), 1u);
+        bool row_carries_precheck = false;
+        for (const SvRow& row : sv.dynamicSegments()[0].rows)
+            if (row.kind == "action" && row.hasExtra("precheck") &&
+                row.extra["precheck"].is_array() &&
+                row.extra["precheck"].size() == 1u)
+                row_carries_precheck = true;
+        ASSERT_TRUE(row_carries_precheck);
+
+        const int gs = sv.dynamicSegments()[0].seg_start;
+        sv.onNavResult(sv.pendingNavId(), true, "", 3000);
+        cmds = sv.onFcCurrent(gs, 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 1);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ACTION_ALLOW payload.release"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "cause=e1/u2"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "stage=anchor"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "\"self.bat\":80"));
+
+        ictx.self["bat"] = 30;
+        cmds = sv.onFcCurrent(gs + 1, 4100);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ACTION_REFUSED payload.release"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "cause=e1/u2"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "result=false"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "\"self.bat\":30"));
+    }
+
+    // an expression error is a refusal too (fail closed, never a fault)
+    {
+        FakeInstCtx ictx;
+        ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+        ictx.targets["d1"] = Json::parse(
+            R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+        Json j = Json::parse(TEST_PACKAGE_P4B04);
+        j["schema"] = "de.package/2.7";
+        j["templates"]["orbit_track"]["each_point"]["actions"] =
+            Json::array({Json::object({{"on", "start"},
+                                       {"do", "payload.release"},
+                                       {"approval", "auto"},
+                                       {"precheck", Json::array({"${self.bat >}"})}})});
+
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.onPackageLoaded(svPackageFromJson(j));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        const int gs = sv.dynamicSegments()[0].seg_start;
+        sv.onNavResult(sv.pendingNavId(), true, "", 3000);
+        cmds = sv.onFcCurrent(gs, 4000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ACTION_REFUSED payload.release"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "result=error:syntax"));
+        ASSERT_FALSE(hasJournalContaining(cmds, "FAULT"));
+    }
+
+    // approval-gated: the anchor pass raises the request; the target fact
+    // then changes before the grant, so the immediate pre-dispatch re-check refuses it
+    {
+        FakeInstCtx ictx;
+        ictx.self = Json::parse(R"({"pos":[30.0,31.0,42],"bat":80,"role":"scout","party":"u1","alt_layer":0})");
+        ictx.targets["d1"] = Json::parse(
+            R"({"tid":"d1","cls":"person","pos":[30.001,31.001],"conf":0.9})");
+        Json j = Json::parse(TEST_PACKAGE_P4B04);
+        j["schema"] = "de.package/2.7";
+        j["templates"]["orbit_track"]["each_point"]["actions"] =
+            Json::array({Json::object({{"on", "start"},
+                                       {"do", "payload.release"},
+                                       {"approval", "operator"},
+                                       {"precheck", Json::array({"${self.bat >= 50}",
+                                                                  "${target.conf >= 0.8}"})}})});
+
+        CSupervisorCore sv;
+        sv.setInstCtx(&ictx);
+        sv.onPackageLoaded(svPackageFromJson(j));
+        std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+        sv.onNavResult(sv.pendingNavId(), true, "", 1100);
+        sv.onFcCurrent(1, 1200);
+        SvEventMeta meta; meta.id = "e1"; meta.fleet_time_ms = 5001;
+        cmds = sv.onEvent("sys.target_new", Json::object({{"tid","d1"}}),
+                          "u2", 2000, meta);
+        const int gs = sv.dynamicSegments()[0].seg_start;
+        sv.onNavResult(sv.pendingNavId(), true, "", 3000);
+        sv.onFcCurrent(gs, 3900);       // entry wp: not a hold, refused there
+        cmds = sv.onFcCurrent(gs + 1, 4000);  // generated loiter hold
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        const SvCommand* req = findCmd(cmds, SvCmdKind::APPROVAL_REQ);
+        ASSERT_TRUE(req != nullptr);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ACTION_ALLOW payload.release"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "stage=anchor"));
+
+        ictx.targets["d1"]["conf"] = 0.2;   // live world fact changed
+        cmds = sv.onActionApproved(req->payload["ctx"], 5000);
+        ASSERT_EQ(countKind(cmds, SvCmdKind::DISPATCH_ACTION), 0);
+        ASSERT_TRUE(hasJournalContaining(cmds, "ACTION_REFUSED payload.release"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "stage=grant"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "cause=e1/u2"));
+        ASSERT_TRUE(hasJournalContaining(cmds, "\"target.conf\":0.2"));
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // ------------------------------------------------------------------ VG-04
 
 // VG-04: a bare payload.* action row (no approval field) fails safe -
@@ -7013,6 +7156,7 @@ int main ()
     if (!test_p4b09_action_gate())                return 1;
     if (!test_p4b09_template_approval())          return 1;
 
+    if (!test_mp0519_action_prechecks())          return 1;
     if (!test_vg04_approval_default())            return 1;
 
     if (!test_p4f05_launch_refusal_status())      return 1;

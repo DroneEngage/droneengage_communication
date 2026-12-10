@@ -50,6 +50,147 @@ static std::pair<std::string, std::string> svCtxEventIdSrc (const Json_de& ctx)
 }
 
 
+/// MP-0519: journal tokens are single whitespace-free fields.
+static std::string svJournalToken (const std::string& text, const char* empty = "-")
+{
+    if (text.empty()) return empty;
+    std::string out = text;
+    for (char& c : out)
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') c = '_';
+    return out;
+}
+
+
+/// MP-0519: the inner text of a "${…}" expression field, mirroring
+/// svInstEvalTemplateExpr's bare-string belt.
+static std::string svActionExprInner (const std::string& src)
+{
+    const bool wrapped = src.size() >= 3 && src[0] == '$' && src[1] == '{' &&
+                         src.back() == '}';
+    return wrapped ? src.substr(2, src.size() - 3) : src;
+}
+
+
+/// MP-0519: compact surface form of one AST node. This is evidence text,
+/// not a parser input — binary nodes keep parentheses so the journal is
+/// unambiguous.
+static std::string svExprEvidenceRender (const de::expr::ExprNode& node)
+{
+    switch (node.kind)
+    {
+        case de::expr::ExprKind::Num:   return Json_de(node.num).dump();
+        case de::expr::ExprKind::Str:   return Json_de(node.text).dump();
+        case de::expr::ExprKind::Bool:  return node.boolean ? "true" : "false";
+        case de::expr::ExprKind::Null:  return "null";
+        case de::expr::ExprKind::Name:  return node.text;
+        case de::expr::ExprKind::Member:
+            return node.args.empty() ? node.text
+                 : svExprEvidenceRender(node.args[0]) + "." + node.text;
+        case de::expr::ExprKind::Index:
+            return node.args.empty() ? "[]"
+                 : svExprEvidenceRender(node.args[0]) + "[" +
+                   std::to_string(node.index) + "]";
+        case de::expr::ExprKind::Arr:
+        {
+            std::string out = "[";
+            for (size_t i = 0; i < node.args.size(); ++i)
+            {
+                if (i != 0) out += ",";
+                out += svExprEvidenceRender(node.args[i]);
+            }
+            return out + "]";
+        }
+        case de::expr::ExprKind::Un:
+            return node.args.empty() ? node.text
+                 : node.text + svExprEvidenceRender(node.args[0]);
+        case de::expr::ExprKind::Bin:
+            return node.args.size() < 2 ? node.text
+                 : "(" + svExprEvidenceRender(node.args[0]) + " " + node.text +
+                   " " + svExprEvidenceRender(node.args[1]) + ")";
+        case de::expr::ExprKind::Call:
+        {
+            std::string out = node.text + "(";
+            for (size_t i = 0; i < node.args.size(); ++i)
+            {
+                if (i != 0) out += ",";
+                out += svExprEvidenceRender(node.args[i]);
+            }
+            return out + ")";
+        }
+    }
+    return "?";
+}
+
+
+/// MP-0519: evidence values stay compact. Large arrays/objects (target
+/// tables, polygons) keep a byte-size marker instead of flooding the journal.
+static Json_de svExprEvidenceValue (const Json_de& value)
+{
+    if (value.is_string() && value.get<std::string>().size() > 120)
+        return value.get<std::string>().substr(0, 117) + "...";
+    if (!value.is_array() && !value.is_object()) return value;
+    const std::string dump = value.dump();
+    if (dump.size() <= 160) return value;
+    return std::string("<json ") + std::to_string(dump.size()) + "B>";
+}
+
+
+/// MP-0519: collect the evaluated member/index/call subexpressions of one
+/// precheck. This re-evaluates pure AST fragments only for the journal;
+/// control flow never depends on it.
+static void svExprCollectInputs (const de::expr::ExprNode& node, const Json_de& ctx,
+                                 Json_de& inputs)
+{
+    if (node.kind == de::expr::ExprKind::Member ||
+        node.kind == de::expr::ExprKind::Index ||
+        node.kind == de::expr::ExprKind::Call)
+    {
+        const std::string key = svExprEvidenceRender(node);
+        if (!key.empty() && !inputs.contains(key))
+        {
+            const de::expr::ExprResult r = de::expr::eval(node, ctx);
+            if (r.ok) inputs[key] = svExprEvidenceValue(r.value);
+            else inputs[key] = Json_de{{"err", r.error}, {"at", r.path}};
+        }
+    }
+    for (const de::expr::ExprNode& child : node.args)
+        svExprCollectInputs(child, ctx, inputs);
+}
+
+
+/// MP-0519: one evaluated precheck's journal object.
+static Json_de svActionPrecheckEvidence (const int index, const std::string& src,
+                                         const de::expr::ExprResult& result,
+                                         const Json_de& ctx)
+{
+    const std::string inner = svActionExprInner(src);
+    Json_de inputs = Json_de::object();
+    const de::expr::ExprParseResult parsed = de::expr::parse(inner);
+    if (parsed.ok) svExprCollectInputs(parsed.ast, ctx, inputs);
+
+    Json_de item = {{"i", index}, {"x", inner}, {"in", inputs}};
+    if (result.ok) item["r"] = svExprEvidenceValue(result.value);
+    else
+    {
+        item["r"] = nullptr;
+        item["err"] = result.error;
+        item["at"] = result.path;
+    }
+    return item;
+}
+
+
+/// MP-0519: cap one evidence array. Individual input values are already
+/// compact; this final cap protects the journal from a pathological hand-built
+/// package while keeping the line readable.
+static std::string svActionEvidenceDump (const Json_de& evidence)
+{
+    const std::string dump = evidence.dump();
+    if (dump.size() <= 1200) return dump;
+    return dump.substr(0, 1197) + "...";
+}
+
+
 CSupervisorCore::CSupervisorCore()
 {
 }
@@ -960,6 +1101,90 @@ std::vector<SvCommand> CSupervisorCore::onFcReached (const int seq, const int64_
 }
 
 
+bool CSupervisorCore::evalActionPrechecks (const SvRow& row, const int row_index,
+                                           const std::string& action_id,
+                                           const std::string& stage,
+                                           std::vector<SvCommand>& cmds)
+{
+    if (!row.hasExtra("precheck")) return true;
+    if (!row.extra["precheck"].is_array() || row.extra["precheck"].empty())
+    {
+        // A missing/empty array is no guard. A malformed one is not: fail
+        // closed, because ignoring it would silently arm a physical action.
+        if (row.extra["precheck"].is_array() && row.extra["precheck"].empty())
+            return true;
+    }
+
+    const Json_de ctx = buildInstCtx(m_active_trigger_event);
+    const auto cause = svCtxEventIdSrc(ctx);
+    const std::string cause_text = svJournalToken(cause.first) + "/" +
+                                   svJournalToken(cause.second);
+    const std::string action = row.extraString("do");
+    Json_de evidence = Json_de::array();
+    int failed_index = -1;
+    std::string failure = "malformed";
+
+    if (!row.extra["precheck"].is_array())
+    {
+        evidence.push_back(Json_de{{"i", 0}, {"r", nullptr}, {"err", "malformed"}});
+        failed_index = 0;
+    }
+    else
+    {
+        const Json_de& prechecks = row.extra["precheck"];
+        for (int i = 0; i < (int) prechecks.size(); ++i)
+        {
+            if (!prechecks[i].is_string())
+            {
+                evidence.push_back(Json_de{{"i", i}, {"r", nullptr},
+                                           {"err", "malformed"}});
+                failed_index = i;
+                failure = "malformed";
+                break;
+            }
+            const std::string src = prechecks[i].get<std::string>();
+            const de::expr::ExprResult result =
+                inst::svInstEvalTemplateExpr(src, ctx);
+            evidence.push_back(svActionPrecheckEvidence(i, src, result, ctx));
+            if (!result.ok)
+            {
+                failed_index = i;
+                failure = "error:" + result.error;
+                break;
+            }
+            if (!result.value.is_boolean() || !result.value.get<bool>())
+            {
+                failed_index = i;
+                failure = "false";
+                break;
+            }
+        }
+    }
+
+    if (failed_index < 0)
+    {
+        cmds.push_back(SvCommand::journal(
+            "ACTION_ALLOW " + action +
+            " row=" + std::to_string(row_index) +
+            " id=" + svJournalToken(action_id) +
+            " cause=" + cause_text +
+            " stage=" + stage +
+            " evidence=" + svActionEvidenceDump(evidence)));
+        return true;
+    }
+
+    cmds.push_back(SvCommand::journal(
+        "ACTION_REFUSED " + action +
+        " row=" + std::to_string(row_index) +
+        " cause=" + cause_text +
+        " stage=" + stage +
+        " precheck=" + std::to_string(failed_index) +
+        " result=" + failure +
+        " evidence=" + svActionEvidenceDump(evidence)));
+    return false;
+}
+
+
 void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
                                         std::vector<SvCommand>& cmds)
 {
@@ -1014,6 +1239,12 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
             const bool gated = !(spec.is_null() ||
                                  (spec.is_string() &&
                                   spec.get<std::string>() == "auto"));
+            // MP-0519: the action-point guard runs before every dispatch
+            // path. A false/error refuses this action only; the row stays
+            // consumed like any anchored row and the mission continues.
+            const std::string action_id = makeActionId(index);
+            if (!evalActionPrechecks(*row, index, action_id, "anchor", cmds))
+                continue;
             if (gated)
             {
                 const SvRow* anchor = m_package.rowBySeq(row->at_seq);
@@ -1034,7 +1265,7 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
                     {"action",     row->extraString("do")},
                     {"row_index",  index},
                     {"at_seq",     row->at_seq},
-                    {"action_id",  makeActionId(index)},
+                    {"action_id",  action_id},
                 };
                 pushApprovalReq(cmds, "action", row->mission, spec, cont,
                                 std::string(),
@@ -1051,7 +1282,7 @@ void CSupervisorCore::dispatchAnchored (const int seq, const std::string& on,
             SvCommand c;
             c.kind = SvCmdKind::DISPATCH_ACTION;
             c.row_index = index;
-            c.action_id = makeActionId(index);
+            c.action_id = action_id;
             cmds.push_back(c);
             cmds.push_back(SvCommand::journal("action " + row->extraString("do") +
                                               " id=" + c.action_id +
@@ -2236,12 +2467,19 @@ std::vector<SvCommand> CSupervisorCore::onActionApproved (
                    " no longer current" : "") + ")"));
         return finish(std::move(cmds));
     }
+    const std::string action_id =
+        (cont.contains("action_id") && cont["action_id"].is_string())
+            ? cont["action_id"].get<std::string>()
+            : makeActionId(row_index);
+    // MP-0519: approval is permission, not a frozen fact snapshot. The
+    // physical world may have changed while the operator decided, so the
+    // prechecks run again immediately before dispatch.
+    if (!evalActionPrechecks(*row, row_index, action_id, "grant", cmds))
+        return finish(std::move(cmds));
     SvCommand c;
     c.kind = SvCmdKind::DISPATCH_ACTION;
     c.row_index = row_index;
-    c.action_id = (cont.contains("action_id") && cont["action_id"].is_string())
-                ? cont["action_id"].get<std::string>()
-                : makeActionId(row_index);
+    c.action_id = action_id;
     cmds.push_back(c);
     cmds.push_back(SvCommand::journal("action " + row->extraString("do") +
                                       " approved id=" + c.action_id +
@@ -4014,7 +4252,7 @@ void CSupervisorCore::beginAllocation (const SvTemplate& tmpl,
     // whose prechecks fail never bids
     for (int i = 0; i < (int) tmpl.precheck.size(); ++i)
     {
-        const expr::ExprResult pr =
+        const de::expr::ExprResult pr =
             inst::svInstEvalTemplateExpr(tmpl.precheck[i], ctx);
         if (!pr.ok)
         {

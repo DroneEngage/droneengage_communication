@@ -12,24 +12,29 @@
 using de::mission_supervisor::CSvInstCtx;
 
 
+/// the compact target shape the conformance vectors pin. ctx.target is
+/// one row; ctx.self.world.targets is the whole table the MP-0520
+/// nearest_target_dist builtin reads.
+static Json_de svWorldTargetJson (const world::WmTarget& t)
+{
+    return Json_de{{"tid", t.target_id}, {"cls", t.target_class},
+                   {"pos", {t.lat, t.lng}},
+                   {"unc_m", t.uncertainty_m},
+                   // GL-0102 (DE-0006): region expressions can read
+                   // target.coarse to size the search by the floor
+                   {"coarse", t.coarse},
+                   {"conf", t.confidence},
+                   {"st", world::wmStateName(t.state)},
+                   {"members", t.member_detection_ids},
+                   {"srcs", t.member_sources}};
+}
+
+
 Json_de CSvInstCtx::svInstTargetJson (const std::string& tid) const
 {
     if (owner == nullptr || tid.empty()) return Json_de(nullptr);
     for (const world::WmTarget& t : owner->m_world_model.targets())
-    {
-        if (t.target_id != tid) continue;
-        // the ctx.target shape the conformance vectors pin
-        return Json_de{{"tid", t.target_id}, {"cls", t.target_class},
-                       {"pos", {t.lat, t.lng}},
-                       {"unc_m", t.uncertainty_m},
-                       // GL-0102 (DE-0006): region expressions can read
-                       // target.coarse to size the search by the floor
-                       {"coarse", t.coarse},
-                       {"conf", t.confidence},
-                       {"st", world::wmStateName(t.state)},
-                       {"members", t.member_detection_ids},
-                       {"srcs", t.member_sources}};
-    }
+        if (t.target_id == tid) return svWorldTargetJson(t);
     return Json_de(nullptr);
 }
 
@@ -79,6 +84,13 @@ Json_de CSvInstCtx::svInstSelfJson () const
                         layer * al["step"].get<double>();
     }
     self["layer_alt"] = layer_alt;
+    // MP-0520: expose the unit's converged world-model table to the
+    // expression evaluator. It already lives in this unit's memory; the
+    // builtin reads it as ctx data and never crosses the ctx boundary.
+    Json_de world_targets = Json_de::array();
+    for (const world::WmTarget& t : owner->m_world_model.targets())
+        world_targets.push_back(svWorldTargetJson(t));
+    self["world"] = Json_de{{"targets", world_targets}};
     return self;
 }
 

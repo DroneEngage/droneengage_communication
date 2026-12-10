@@ -27,8 +27,9 @@ Limits (EXPR.md §4): `EXPR_MAX_SRC_BYTES` 512, `EXPR_MAX_DEPTH` 32,
   literal slots (num/boolean/text/index), `depth` (assigned at parse).
 - `ExprParseResult` — {ok, ast, error, path}.
 - `ExprResult` — {ok, value (Json), error, path}.
-- `ExprBuiltinFn` / `ExprBuiltinDef` — a built-in's implementation
-  signature + arity range.
+- `ExprBuiltinFn` / `ExprBuiltinCtxFn` / `ExprBuiltinDef` — a built-in's
+  implementation signature + arity range. A context-aware built-in also
+  receives the evaluation context (MP-0520 world queries).
 
 API:
 
@@ -50,6 +51,10 @@ the geo core ([../geo/](../geo/README.md)). A `geo` argument is a
 `[lat,lng]` or `[lat,lng,alt]` array; a polygon is an array of geo.
 Bad shapes → `type`; out-of-range numbers → `domain`. Outputs round to
 1e-7 deg / 0.01 m (TS twin `exprGeo.ts`).
+
+MP-0520 adds the context-aware world built-ins `nearest_target_dist` and
+`surface_contains`. They read only `ctx.self.world` data, never operation
+parameters (D-0212), and missing or malformed facts evaluate to `null`.
 
 ## Who calls it
 

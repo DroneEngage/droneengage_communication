@@ -7,6 +7,7 @@
 
 #include "de_expr.hpp"
 #include "de_expr_geo.hpp"
+#include "../geo/geo_core.hpp"
 
 using namespace de::expr;
 
@@ -734,6 +735,124 @@ static ExprResult builtinIn (const std::vector<Json_de>& args, size_t pos)
     return eOk(false);
 }
 
+namespace geo = de::mission_supervisor::geo;
+
+/* -------------------- MP-0520 world-model builtins ----------------- */
+
+static bool worldArgPos (const Json_de& v, geo::GeoLla& out)
+{
+    if (!v.is_array()) return false;
+    if (v.size() != 2 && v.size() != 3) return false;
+    for (const auto& e : v)
+        if (!e.is_number() || !std::isfinite(e.get<double>())) return false;
+    out = {v[0].get<double>(), v[1].get<double>()};
+    return true;
+}
+
+static bool worldArgPoly (const Json_de& v, geo::GeoPolygon& out)
+{
+    if (!v.is_array()) return false;
+    out.clear();
+    for (const auto& e : v)
+    {
+        geo::GeoLla p;
+        if (!worldArgPos(e, p)) return false;
+        out.push_back(p);
+    }
+    return true;
+}
+
+static const Json_de* worldMember (const Json_de& v, const char* key)
+{
+    if (!v.is_object()) return nullptr;
+    const auto it = v.find(key);
+    return it == v.end() ? nullptr : &(*it);
+}
+
+static const Json_de* worldMemberStr (const Json_de& v, const std::string& key)
+{
+    if (!v.is_object()) return nullptr;
+    const auto it = v.find(key);
+    return it == v.end() ? nullptr : &(*it);
+}
+
+/// ctx.self.world.targets - rows use the compact ctx.target shape
+/// (cls/pos/st/...). Bad rows are ignored; a missing or malformed table
+/// means "no fact" and evaluates to null, so a precheck fails closed.
+static ExprResult builtinNearestTargetDist (const std::vector<Json_de>& args,
+                                            size_t pos, const Json_de& ctx)
+{
+    geo::GeoLla point;
+    if (!worldArgPos(args[0], point) || !args[1].is_string())
+        return eErr(ExprError::Type, pos);
+    const std::string target_class = args[1].get<std::string>();
+    const Json_de* self = worldMember(ctx, "self");
+    const Json_de* world = self == nullptr ? nullptr : worldMember(*self, "world");
+    const Json_de* targets = world == nullptr ? nullptr : worldMember(*world, "targets");
+    if (targets == nullptr || !targets->is_array()) return eOk(Json_de(nullptr));
+    bool found = false;
+    double best = 0;
+    for (const auto& entry : *targets)
+    {
+        if (!entry.is_object()) continue;
+        const Json_de* cls = worldMember(entry, "cls");
+        if (cls == nullptr || !cls->is_string() ||
+            cls->get<std::string>() != target_class) continue;
+        // 'dismissed' is the operator's "not a target" decision. Served
+        // targets stay in the query - the physical person is still there.
+        const Json_de* st = worldMember(entry, "st");
+        if (st != nullptr && st->is_string() && st->get<std::string>() == "dismissed")
+            continue;
+        const Json_de* target_pos = worldMember(entry, "pos");
+        geo::GeoLla target_lla;
+        if (target_pos == nullptr || !worldArgPos(*target_pos, target_lla)) continue;
+        const double distance = geo::geoDist(point, target_lla);
+        if (!found || distance < best)
+        {
+            found = true;
+            best = distance;
+        }
+    }
+    return eOk(found ? Json_de(best) : Json_de(nullptr));
+}
+
+/// A named surface is a polygon array, or an object whose `poly` (world
+/// fact shape) or `points` (place shape) member is a polygon. Surface
+/// facts are vehicle-world data only (D-0212): the lookup never falls
+/// back to operation data, so the same name cannot change meaning with
+/// the operation package.
+static const Json_de* worldFindSurface (const Json_de& ctx,
+                                        const std::string& name)
+{
+    const Json_de* self = worldMember(ctx, "self");
+    const Json_de* world = self == nullptr ? nullptr : worldMember(*self, "world");
+    const Json_de* world_surfaces = world == nullptr ? nullptr : worldMember(*world, "surfaces");
+    if (world_surfaces == nullptr || !world_surfaces->is_object()) return nullptr;
+    return worldMemberStr(*world_surfaces, name);
+}
+
+static bool worldSurfacePoly (const Json_de& surface, geo::GeoPolygon& out)
+{
+    if (surface.is_array()) return worldArgPoly(surface, out);
+    if (!surface.is_object()) return false;
+    const Json_de* poly = worldMember(surface, "poly");
+    if (poly == nullptr) poly = worldMember(surface, "points");
+    return poly != nullptr && worldArgPoly(*poly, out);
+}
+
+static ExprResult builtinSurfaceContains (const std::vector<Json_de>& args,
+                                          size_t pos, const Json_de& ctx)
+{
+    if (!args[0].is_string()) return eErr(ExprError::Type, pos);
+    geo::GeoLla point;
+    if (!worldArgPos(args[1], point)) return eErr(ExprError::Type, pos);
+    const Json_de* surface = worldFindSurface(ctx, args[0].get<std::string>());
+    if (surface == nullptr) return eOk(Json_de(nullptr));
+    geo::GeoPolygon poly;
+    if (!worldSurfacePoly(*surface, poly)) return eOk(Json_de(nullptr));
+    return eOk(geo::geoContains(poly, point));
+}
+
 /// the closed builtin table - core math/collections. The geo names are
 /// resolved through the P4B-03 geo wiring layer (de_expr_geo.cpp).
 static const std::map<std::string, ExprBuiltinDef>& builtinTable ()
@@ -749,6 +868,8 @@ static const std::map<std::string, ExprBuiltinDef>& builtinTable ()
         {"sqrt",  {1, 1, &builtinSqrt}},
         {"len",   {1, 1, &builtinLen}},
         {"in",    {2, 2, &builtinIn}},
+        {"nearest_target_dist", {2, 2, nullptr, &builtinNearestTargetDist}},
+        {"surface_contains",    {2, 2, nullptr, &builtinSurfaceContains}},
     };
     return table;
 }
@@ -934,6 +1055,7 @@ static ExprResult evalNode (const ExprNode& n, const Json_de& ctx)
             if ((int) args.size() < def->min_args ||
                 (int) args.size() > def->max_args)
                 return eErr(ExprError::Arity, n.pos);
+            if (def->ctx_fn != nullptr) return def->ctx_fn(args, n.pos, ctx);
             return def->fn(args, n.pos);
         }
         default:

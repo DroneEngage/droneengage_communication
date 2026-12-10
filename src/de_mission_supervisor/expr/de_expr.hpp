@@ -96,12 +96,18 @@ struct ExprResult
 /// a built-in function implementation: (evaluated args, call pos)
 typedef ExprResult (*ExprBuiltinFn) (const std::vector<Json_de>& args,
                                      size_t pos);
+/// a context-aware built-in implementation: (evaluated args, call pos, ctx).
+/// MP-0520 world queries read facts already present in ctx; they never
+/// access anything outside it. `fn` and `ctx_fn` are mutually exclusive.
+typedef ExprResult (*ExprBuiltinCtxFn) (const std::vector<Json_de>& args,
+                                        size_t pos, const Json_de& ctx);
 
 struct ExprBuiltinDef
 {
     int min_args = 0;
     int max_args = 0;
     ExprBuiltinFn fn = nullptr;
+    ExprBuiltinCtxFn ctx_fn = nullptr;
 };
 
 /// parse the inner text of a `${…}` field into an AST; never throws

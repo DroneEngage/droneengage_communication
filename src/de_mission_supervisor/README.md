@@ -228,6 +228,19 @@ entries carry the expression text, result and evaluated member/call input
 values; large arrays/objects are byte-size markers so a world table cannot
 flood the journal.
 
+MP-0518 signed-plan auto launch: on a `start:"ground"` + `auto_launch`
+role, a template whose approval is `auto` launches without an operator
+request only when the package opts in (`params.allow_auto_physical`)
+AND `sv_allow_auto_launch` is on AND every template `precheck` evaluates
+boolean true. The decision journals `LAUNCH_AUTO <tmpl> cause=<id>/<src>
+evidence=<json>`; a `false`/error precheck journals `LAUNCH_AUTO_REFUSED
+<tmpl> cause=<id>/<src> precheck=<i> result=<false|error:<code>|
+evidence=<json>` and the vehicle stays disarmed. The launch rides the
+normal NAV_LAUNCH stepper (upload → preflight → arm → goto); a declared
+launch envelope still route-checks the generated segment (refusal falls
+back to the live operator approval) and its `min_bat` merges into the
+preflight — never a grant use, never the unattended window.
+
 ## sv_core.hpp / sv_core.cpp
 
 `CSupervisorCore` — the pure nav-lane engine (TASK-P2-02). No sockets,

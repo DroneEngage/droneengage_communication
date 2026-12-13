@@ -887,6 +887,10 @@ class CSupervisor
             // "grant") - stage 2 merges the envelope's min_bat and the
             // arm consumes a use + arms the unattended window
             bool            grant = false;
+            // MP-0518: a signed-plan auto launch inside a declared
+            // envelope (NAV_LAUNCH payload "envelope") - stage 2 merges
+            // the envelope's min_bat; no grant use, no unattended window
+            bool            envelope = false;
         } m_launch;
 
         // -------- P4F-05: the launch grant store + its shell state

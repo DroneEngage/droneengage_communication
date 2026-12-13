@@ -328,7 +328,8 @@ void CSupervisor::launchStepLocked (std::vector<SvCommand>& out,
             // P4B-09 cond 5: the read-only preflight - min_bat rides
             // op.params.launch_min_bat (adapter default 60). P4F-05: a
             // grant launch takes the tighter of that and the envelope's
-            // min_bat (the same floor the pre-approval checked)
+            // min_bat (the same floor the pre-approval checked);
+            // MP-0518: an auto launch inside the envelope takes it too
             m_launch.step_nav_id = ++m_io_nav_counter;
             send = {{"a", "preflight"}, {"id", m_launch.step_nav_id}};
             if (m_core.hasPackage() && m_core.package().params.is_object())
@@ -337,7 +338,8 @@ void CSupervisor::launchStepLocked (std::vector<SvCommand>& out,
                                       "launch_min_bat", Json_de());
                 if (b.is_number()) send["min_bat"] = b;
             }
-            if (m_launch.grant && m_core.hasLaunchEnvelope())
+            if ((m_launch.grant || m_launch.envelope) &&
+                m_core.hasLaunchEnvelope())
             {
                 const double env_bat = m_core.launchEnvelope().min_bat;
                 const double cur = send.contains("min_bat") &&
@@ -468,9 +470,13 @@ void CSupervisor::launchStart (const SvCommand& c)
             m_launch.pkg_seq    = c.seq;
             m_launch.mission_id = m->id;
             // P4F-05: a granted launch - stage 2 merges the envelope's
-            // min_bat and the arm consumes a use + arms the backstop
+            // min_bat and the arm consumes a use + arms the backstop.
+            // MP-0518: a signed-plan auto launch inside a declared
+            // envelope merges the same min_bat but never consumes a use
             m_launch.grant      = c.payload.is_object() &&
                                   c.payload.value("grant", false);
+            m_launch.envelope   = c.payload.is_object() &&
+                                  c.payload.value("envelope", false);
 
             // MP-0492: an amended mission's appended segment rides
             // upload_start exactly like a dynamic one

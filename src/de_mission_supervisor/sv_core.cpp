@@ -3196,11 +3196,68 @@ void CSupervisorCore::drainKeptTriggers (const int64_t now_ms,
 }
 
 
+// MP-0518: the signed-plan automatic launch decision. Every template
+// precheck must evaluate boolean true; a false value, an expression
+// error or an empty-evaluated list journals LAUNCH_AUTO_REFUSED and the
+// vehicle stays disarmed. A pass journals LAUNCH_AUTO with the same
+// evidence shape ACTION_ALLOW/REFUSED uses, and the caller activates
+// with approved_kind "auto_launch" - svInstantiate re-runs the
+// prechecks fail-closed before the segment is generated.
+bool CSupervisorCore::autoLaunchPrechecksPass (const SvTemplate& tmpl,
+        const std::string& cand_id, const Json_de& ctx,
+        std::vector<SvCommand>& cmds)
+{
+    const auto cause = svCtxEventIdSrc(ctx);
+    const std::string cause_text = svJournalToken(cause.first) + "/" +
+                                   svJournalToken(cause.second);
+    Json_de evidence = Json_de::array();
+    int failed_index = -1;
+    std::string failure;
+
+    for (int i = 0; i < (int) tmpl.precheck.size(); ++i)
+    {
+        const std::string& src = tmpl.precheck[i];
+        const de::expr::ExprResult result =
+            inst::svInstEvalTemplateExpr(src, ctx);
+        evidence.push_back(svActionPrecheckEvidence(i, src, result, ctx));
+        if (!result.ok)
+        {
+            failed_index = i;
+            failure = "error:" + result.error;
+            break;
+        }
+        if (!(result.value.is_boolean() && result.value.get<bool>()))
+        {
+            failed_index = i;
+            failure = "false";
+            break;
+        }
+    }
+
+    if (failed_index < 0)
+    {
+        cmds.push_back(SvCommand::journal(
+            "LAUNCH_AUTO " + cand_id +
+            " cause=" + cause_text +
+            " evidence=" + svActionEvidenceDump(evidence)));
+        return true;
+    }
+
+    cmds.push_back(SvCommand::journal(
+        "LAUNCH_AUTO_REFUSED " + cand_id +
+        " cause=" + cause_text +
+        " precheck=" + std::to_string(failed_index) +
+        " result=" + failure +
+        " evidence=" + svActionEvidenceDump(evidence)));
+    return false;
+}
+
+
 void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
                                      const bool manual, const Json_de& ctx,
                                      const int64_t now_ms,
                                      std::vector<SvCommand>& cmds,
-                                     const std::string& approved_kind)
+                                     std::string approved_kind)
 {
     const char* reason = manual ? "manual" : "trigger";
     const std::string cand_id = (cand.mission != nullptr) ? cand.mission->id
@@ -3229,8 +3286,12 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // field degrades to "operator" here.
     // P4F-05: "launch_grant" passes the same gate - the shell already
     // decided the grant, the route check runs at activation time.
+    // MP-0518: "auto_launch" passes too - this call already made the
+    // signed-plan decision (prechecks evaluated, evidence journaled);
+    // it re-enters through allocation claims, not through an approval.
     if (m_fc_state_known && !m_fc_armed &&
-        !((approved_kind == "launch" || approved_kind == "launch_grant") &&
+        !((approved_kind == "launch" || approved_kind == "launch_grant" ||
+           approved_kind == "auto_launch") &&
           launchRoleEligible()))
     {
         if (launchRoleEligible())
@@ -3242,37 +3303,61 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
                     "' refused: auto-launch disabled by site config"));
                 return;
             }
-            // the launch request carries the deferred activation ctx -
-            // on grant the shell re-enters through onActivationApproved
-            // and the whole gate set re-runs fresh
-            const SvTrigger& trig = (cand.mission != nullptr)
-                                  ? cand.mission->trigger : cand.tmpl->trigger;
-            const Json_de event = ctx.contains("event") ? ctx["event"]
-                                                        : Json_de(nullptr);
-            std::string eid;
-            if (event.is_object() && event.contains("id") &&
-                event["id"].is_string())
-                eid = event["id"].get<std::string>();
-            if (eid.empty()) eid = manual ? "manual" : "0";
-            Json_de policy = (cand.tmpl != nullptr) ? cand.tmpl->approval
-                                                  : Json_de("operator");
-            // a ground launch is operator-gated only: neither "auto" nor
-            // {auto_with_veto} may start a vehicle without a human yes
-            policy = Json_de("operator");
-            Json_de cont = {{"event", event},
-                            {"manual", manual},
-                            {"cause", cause}};
-            if (ctx.contains("alloc")) cont["alloc"] = ctx["alloc"];
-            pushApprovalReq(cmds, "launch", cand_id, policy, cont,
-                            inst::svInstOnceKey(trig, cand_id, ctx),
-                            "launch|" + cand_id + "|" + eid);
-            cmds.push_back(SvCommand::journal("launch of " + cand_id +
-                                              " awaits approval"));
+            // MP-0518: the deliberate signed-plan path - the operation
+            // opted in (params.allow_auto_physical) and the template's
+            // own approval is 'auto'. Every precheck must evaluate true
+            // (fail-closed, evidence journaled); a pass activates with
+            // approved_kind "auto_launch" - beginActivation still emits
+            // NAV_LAUNCH, so the upload/preflight/arm stepper and the
+            // launch-envelope route check are unchanged. Anything else
+            // (static mission, non-auto approval, no opt-in, a granted
+            // re-entry) keeps the operator launch approval below.
+            if (cand.tmpl != nullptr && approved_kind.empty() &&
+                cand.tmpl->approval.is_string() &&
+                cand.tmpl->approval.get<std::string>() == "auto" &&
+                autoPhysicalOptIn())
+            {
+                if (!autoLaunchPrechecksPass(*cand.tmpl, cand_id, ctx, cmds))
+                    return;             // refused - the vehicle stays disarmed
+                approved_kind = "auto_launch";
+            }
+            else
+            {
+                // the launch request carries the deferred activation ctx -
+                // on grant the shell re-enters through onActivationApproved
+                // and the whole gate set re-runs fresh
+                const SvTrigger& trig = (cand.mission != nullptr)
+                                      ? cand.mission->trigger : cand.tmpl->trigger;
+                const Json_de event = ctx.contains("event") ? ctx["event"]
+                                                            : Json_de(nullptr);
+                std::string eid;
+                if (event.is_object() && event.contains("id") &&
+                    event["id"].is_string())
+                    eid = event["id"].get<std::string>();
+                if (eid.empty()) eid = manual ? "manual" : "0";
+                Json_de policy = (cand.tmpl != nullptr) ? cand.tmpl->approval
+                                                      : Json_de("operator");
+                // a ground launch is operator-gated only: neither "auto" nor
+                // {auto_with_veto} may start a vehicle without a human yes
+                policy = Json_de("operator");
+                Json_de cont = {{"event", event},
+                                {"manual", manual},
+                                {"cause", cause}};
+                if (ctx.contains("alloc")) cont["alloc"] = ctx["alloc"];
+                pushApprovalReq(cmds, "launch", cand_id, policy, cont,
+                                inst::svInstOnceKey(trig, cand_id, ctx),
+                                "launch|" + cand_id + "|" + eid);
+                cmds.push_back(SvCommand::journal("launch of " + cand_id +
+                                                  " awaits approval"));
+                return;
+            }
+        }
+        else
+        {
+            cmds.push_back(SvCommand::journal("flight mission '" + cand_id +
+                                              "' needs an armed vehicle"));
             return;
         }
-        cmds.push_back(SvCommand::journal("flight mission '" + cand_id +
-                                          "' needs an armed vehicle"));
-        return;
     }
 
     // MP-0466 (D11b): while a goto result is awaited every trigger is
@@ -4226,9 +4311,13 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     go.seq = mission.seg_start;
     go.auto_mode = true;
     // P4F-05: a grant launch marks the stepper command - the shell's
-    // launchStart picks the grant min_bat / use / unattended window up
+    // launchStart picks the grant min_bat / use / unattended window up.
+    // MP-0518: an auto launch inside a declared envelope marks it too -
+    // the stepper merges the envelope's min_bat (never a grant use)
     if (launch && approved_kind == "launch_grant")
         go.payload = {{"grant", true}};
+    else if (launch && approved_kind == "auto_launch" && hasLaunchEnvelope())
+        go.payload = {{"envelope", true}};
     m_pending_nav_id = go.nav_id;
     m_awaiting_start_seq = mission.seg_start;
     m_activation_deadline_ms = now_ms +
@@ -4325,8 +4414,12 @@ void CSupervisorCore::beginTemplateActivation (const SvTemplate& tmpl,
 
     // P4F-05 hook A: a grant launch checks the generated segment against
     // the launch envelope BEFORE the once key is consumed and the
-    // segment injected - a refusal falls back to the live approval
-    if (approved_kind == "launch_grant")
+    // segment injected - a refusal falls back to the live approval.
+    // MP-0518: the signed-plan auto launch keeps the same envelope
+    // check when the role declares one (a package without a launch
+    // block has nothing to check against)
+    if (approved_kind == "launch_grant" ||
+        (approved_kind == "auto_launch" && hasLaunchEnvelope()))
     {
         const SvLaunchRouteResult rc =
             launchRouteCheckFor(res.segment.items, ctx);

@@ -750,11 +750,13 @@ class CSupervisorCore
         /// re-entering through onActivationApproved; "launch" admits the
         /// disarmed launch path, either covers a template's approval field.
         /// P4F-05: "launch_grant" behaves like "launch" and additionally
-        /// runs the launch-envelope route check before activation
+        /// runs the launch-envelope route check before activation.
+        /// MP-0518: "auto_launch" is the signed-plan decision this call
+        /// itself makes (by value - the gate may set it)
         void maybeActivate (const SvTrigCandidate& cand, const std::string& cause,
                             const bool manual, const Json_de& ctx,
                             const int64_t now_ms, std::vector<SvCommand>& cmds,
-                            const std::string& approved_kind = std::string());
+                            std::string approved_kind = std::string());
         /// MP-0466 (D11b): re-evaluate the kept triggers FIFO while the
         /// lane can take a candidate - a free lane activates the first
         /// entry, an ACTIVE/ENDING one makes each compete on priority
@@ -823,6 +825,25 @@ class CSupervisorCore
         /// declares start:"ground" and auto_launch:true
         bool launchRoleEligible () const
         { return m_package.role_start == "ground" && m_package.auto_launch; }
+        /// MP-0518: the operation's signed opt-in for automatic physical
+        /// launch - package params.allow_auto_physical === true
+        bool autoPhysicalOptIn () const
+        {
+            return m_package.params.is_object() &&
+                   m_package.params.contains("allow_auto_physical") &&
+                   m_package.params["allow_auto_physical"].is_boolean() &&
+                   m_package.params["allow_auto_physical"].get<bool>();
+        }
+        /// MP-0518: evaluate every template precheck for the automatic
+        /// launch decision - fail-closed like svInstantiate's precheck
+        /// step, but journals LAUNCH_AUTO / LAUNCH_AUTO_REFUSED with the
+        /// evaluated evidence. True = all prechecks evaluated boolean
+        /// true; the caller then activates with approved_kind
+        /// "auto_launch" (prechecks still re-run inside svInstantiate)
+        bool autoLaunchPrechecksPass (const SvTemplate& tmpl,
+                                      const std::string& cand_id,
+                                      const Json_de& ctx,
+                                      std::vector<SvCommand>& cmds);
         /// route-check `items` against the launch envelope from the
         /// home position in ctx.self.pos ([lat,lng,alt] or null ->
         /// "home unknown"). ok=false fills reasons deterministically.

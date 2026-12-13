@@ -740,10 +740,13 @@ class CSupervisorCore
         /// paused-queue check; gates are evaluated at replay time)
         bool triggerNameMatch (const std::string& event) const;
         /// P4B-04: candidates matching `event` in priority order, the
-        /// when/once_per gate applied per candidate - the first PASS wins
+        /// when/once_per gate applied per candidate - the first PASS wins.
+        /// MP-0521: missions_only skips templates (the post-end recovery
+        /// lane activates static missions only)
         SvTrigCandidate bestTriggerCandidate (const std::string& event,
                                               const Json_de& ctx,
-                                              std::vector<SvCommand>& cmds);
+                                              std::vector<SvCommand>& cmds,
+                                              const bool missions_only = false);
         /// apply the trigger/preemption rules to a resolved candidate
         /// (mission or template; ctx is the gate's context). P4B-09:
         /// `approved_kind` is ""/"activate"/"launch" - a granted request

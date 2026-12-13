@@ -5001,8 +5001,10 @@ static bool test_p4a11_op_end ()
         ASSERT_TRUE(hasJournalContaining(cmds, "hold"));
     }
 
-    // after OP_END: a trigger is journaled suppressed and nothing
-    // activates; an operator activate is refused the same way
+    // MP-0521: after OP_END a declared event may still activate a
+    // static mission (the post-end recovery lane) - here the lane is
+    // still ACTIVATING from the cancelled start, so the trigger is
+    // kept; an operator activate stays refused the same way
     {
         CSupervisorCore sv;
         sv.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
@@ -5010,8 +5012,8 @@ static bool test_p4a11_op_end ()
         sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
         std::vector<SvCommand> cmds =
             sv.onEvent("ev.alert", Json::object(), "u1", 3000);
-        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
-        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                                       "post-end trigger ev.alert -> mission alert"));
         cmds = sv.onActivateMission("alert", 3100);
         ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
         ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
@@ -5056,6 +5058,86 @@ static bool test_p4a11_op_end ()
         ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
         ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
     }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0521: the post-end recovery lane - a declared event activates a
+// static mission while the return leg (NavMode rtl) is still in
+// progress; the reason is journaled, a still-active mission is
+// abandoned rather than parked, templates stay suppressed, and the
+// recovery mission's own end_state/disarm still completes the run
+static bool test_mp0521_post_end_recovery ()
+{
+    std::cout << "test: MP-0521 post-end recovery lane ... " << std::flush;
+
+    Json j = Json::parse(TEST_PACKAGE);
+    j["schema"] = "de.package/2.2";
+    j["op_hash"] = "sha256:recovery";
+    j["fleet"] = Json::object({
+        {"roles", Json::object({{"solo", 1}})},
+        {"end", Json::object({{"on", Json::array({"payload.dropped"})},
+                              {"then", Json::object({{"solo", "rtl"}})}})}});
+    j["missions"]["safe_land"] = Json::object({
+        {"trigger", Json::object({{"type", "event"},
+                                  {"event", "deck.landing_failed"}})},
+        {"priority", 90},
+        {"segment", Json::object({{"start", 13}, {"end", 16}})},
+        {"end_state", "land"},
+        {"end_backstop", Json::object({{"timeout", 90}, {"then", "land"}})}});
+    for (int i = 0; i < 4; ++i)
+        j["fc_items"].push_back(j["fc_items"][8 + i]);   // mirror alert's tail
+    j["manifest"].push_back(Json::object(
+        {{"seq", 13}, {"mission", "safe_land"}, {"step", "w"}, {"kind", "nav.wp"}}));
+    j["manifest"].push_back(Json::object(
+        {{"seq", 14}, {"mission", "safe_land"}, {"step", "end"}, {"kind", "end.hold"}}));
+    j["manifest"].push_back(Json::object(
+        {{"seq", 15}, {"mission", "safe_land"}, {"step", "end"}, {"kind", "end.contingency"}}));
+    j["manifest"].push_back(Json::object(
+        {{"seq", 16}, {"mission", "safe_land"}, {"step", "end"}, {"kind", "end.guard"}}));
+    j["events"]["deck.landing_failed"] = Json::object(
+        {{"payload", Json::object({{"reason", "string"}, {"pos", "geo"}})}});
+    const SvPackage pkg = svPackageFromJson(j);
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(pkg);
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    sv.onNavResult(go->nav_id, true, "", 1100);
+    sv.onFcMode("auto", true, true, 1150);
+    sv.onFcCurrent(1, 1200);                    // main ACTIVE on seq 1
+
+    // the drop ends the operation - the return lane is NavMode rtl
+    cmds = sv.onEvent("payload.dropped", Json::object(), "u1", 2000);
+    ASSERT_TRUE(sv.opEnded());
+    const SvCommand* nm = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(nm != nullptr);
+    ASSERT_EQ(nm->name, "rtl");
+
+    // the deck landing fails during the return - the fallback activates
+    cmds = sv.onEvent("deck.landing_failed",
+                      Json::object({{"reason", "lost_deck"}}), "u1", 3000);
+    ASSERT_TRUE(hasJournalContaining(cmds,
+        "post-end trigger deck.landing_failed -> mission safe_land reason=lost_deck"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission safe_land"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempt main post-end - not parked"));
+    const SvCommand* fg = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(fg != nullptr);
+    ASSERT_EQ(fg->seq, 13);
+
+    // fly the fallback to its end.hold: nothing parked -> its own
+    // end_state land applies, then disarm completes the run
+    sv.onNavResult(fg->nav_id, true, "", 3100);
+    sv.onFcCurrent(13, 3200);
+    cmds = sv.onFcCurrent(14, 3300);
+    const SvCommand* lm = findCmd(cmds, SvCmdKind::NAV_MODE);
+    ASSERT_TRUE(lm != nullptr);
+    ASSERT_EQ(lm->name, "land");
+    cmds = sv.onVehicleDisarmed(3400);
+    ASSERT_TRUE(sv.engineState() == SvEngineState::COMPLETED);
 
     std::cout << "passed" << std::endl;
     return true;
@@ -5321,8 +5403,9 @@ static bool test_p4a11_persist ()
         ASSERT_TRUE(j.contains("phases") && j["phases"].is_array());
         ASSERT_EQ(j["phases"].size(), 3u);   // staging+localize+recovery
 
-        // restore: phase and end state survive; nothing re-enters and
-        // no activation is possible
+        // restore: phase and end state survive; nothing re-enters. MP-0521:
+        // the post-end recovery lane survives the restore too - a declared
+        // event still activates a static mission
         CSupervisorCore sv2;
         sv2.onPackageLoaded(loadFleetPackage(Json::object(), fleetPhases()));
         sv2.onRestoreRun(j, "auto", true, true, 1, "", 60000);
@@ -5330,8 +5413,8 @@ static bool test_p4a11_persist ()
         ASSERT_TRUE(sv2.opEnded());
         std::vector<SvCommand> cmds =
             sv2.onEvent("ev.alert", Json::object(), "u1", 61000);
-        ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
-        ASSERT_TRUE(hasJournalContaining(cmds, "op ended"));
+        ASSERT_TRUE(hasJournalContaining(cmds,
+                                       "post-end trigger ev.alert -> mission alert"));
         cmds = sv2.onEvent("phone.signal", Json::object(), "u1", 62000);
         ASSERT_FALSE(hasJournalContaining(cmds, "PHASE"));
         // and the restored ended run still completes on disarm
@@ -7758,6 +7841,7 @@ int main ()
 
     if (!test_p4a11_phases())                     return 1;
     if (!test_p4a11_op_end())                     return 1;
+    if (!test_mp0521_post_end_recovery())         return 1;
     if (!test_p4a11_no_alloc_activation_after_op_end()) return 1;
     if (!test_p4a11_op_end_completion())          return 1;
     if (!test_p4a11_peer_lost())                  return 1;

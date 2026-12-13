@@ -2035,6 +2035,21 @@ void CSupervisor::onModuleState (const std::string& module_id,
 }
 
 
+Json_de CSupervisor::eventPayloadWithSelfPos (const std::string& name,
+                                              const Json_de& payload)
+{
+    if (!m_core.hasPackage()) return payload;
+    const ANDRUAV_UNIT_LOCATION& loc =
+        de::CAndruavUnitMe::getInstance().getUnitLocationInfo();
+    if (!loc.is_valid) return payload;
+    // the same [lat,lng,alt_rel_m] encoding svInstSelfJson reports
+    const Json_de pos = {loc.latitude / 1e7, loc.longitude / 1e7,
+        loc.altitude_relative == INT32_MIN ? 0.0
+            : std::round(loc.altitude_relative * 0.01) / 10.0};
+    return m_core.package().stampEventPos(name, payload, pos);
+}
+
+
 void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
                                    const std::string& src)
 {
@@ -2077,12 +2092,15 @@ void CSupervisor::onExternalEvent (const std::string& d, const Json_de& payload,
         // module's 1061 Sync_EventFire that did not republish)
         meta.via = (src == "gcs") ? "gcs"
                  : (src == "self") ? "local" : "legacy";
-        cmds = m_core.onEvent(name, payload, src, nowMs(), meta);
+        // MP-0521: a declared pos:"geo" event the producer left
+        // positionless gets this unit's fix before it latches
+        const Json_de p = eventPayloadWithSelfPos(name, payload);
+        cmds = m_core.onEvent(name, p, src, nowMs(), meta);
         // SU-02: the same edge feeds the sensor lane - event-triggered
         // missions activate, waiting gates/branches release
         {
             std::vector<SvCommand> sc =
-                m_sensor_lane.onEvent(name, payload, src, nowMs(), meta);
+                m_sensor_lane.onEvent(name, p, src, nowMs(), meta);
             if (!sc.empty())
             {
                 cmds.insert(cmds.end(), sc.begin(), sc.end());
@@ -3201,6 +3219,15 @@ void CSupervisor::emitEvent (const SvCommand& c)
 
     const std::string wire_name = svEventWireName(c.name);
 
+    // MP-0521: same pos:"geo" stamp as the module-event path - a mission
+    // emit that declares the schema but leaves pos empty gets this
+    // unit's fix
+    Json_de stamped;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        stamped = eventPayloadWithSelfPos(c.name, c.payload);
+    }
+
     bool fleet = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
@@ -3214,7 +3241,7 @@ void CSupervisor::emitEvent (const SvCommand& c)
         // the bus drain - the same path a remote event takes
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            m_bus.publish(c.name, c.payload);
+            m_bus.publish(c.name, stamped);
         }
         drainBus();
     }
@@ -3225,9 +3252,9 @@ void CSupervisor::emitEvent (const SvCommand& c)
         std::vector<SvCommand> cmds;
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
-            cmds = m_core.onEvent(c.name, c.payload, "self", nowMs());
+            cmds = m_core.onEvent(c.name, stamped, "self", nowMs());
             std::vector<SvCommand> sc =
-                m_sensor_lane.onEvent(c.name, c.payload, "self", nowMs());
+                m_sensor_lane.onEvent(c.name, stamped, "self", nowMs());
             if (!sc.empty())
             {
                 cmds.insert(cmds.end(), sc.begin(), sc.end());
@@ -3242,7 +3269,7 @@ void CSupervisor::emitEvent (const SvCommand& c)
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         op = m_core.package().operation_name;
     }
-    Json_de ms = {{"d", wire_name}, {"n", c.nonce}, {"sc", op}, {"ed", c.payload}};
+    Json_de ms = {{"d", wire_name}, {"n", c.nonce}, {"sc", op}, {"ed", stamped}};
 
     // 2. own modules (needs the fixed forwardCommandsToModules) - the
     //    only leg left after GF-02: events cross units on the 1090

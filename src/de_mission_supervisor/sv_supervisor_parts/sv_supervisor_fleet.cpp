@@ -759,9 +759,15 @@ void CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
     // inside a run (outside one there is no run id to scope it to), and
     // never for an intermodule-only message (the module kept it local).
     const std::string name = svEventLatchName(d);
+    Json_de wire_payload = payload;
     bool republish = false;
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
+        // MP-0521: stamp this unit's position into a declared pos:"geo"
+        // event the producer left positionless - the stamped copy is
+        // what latches locally AND what the 1090 envelope carries, so
+        // every peer's fact sees the origin's fix
+        wire_payload = eventPayloadWithSelfPos(name, payload);
         const SvEngineState st = m_core.engineState();
         republish = bus::evShouldRepublish(
             allow_fleet, m_bus.isActive(),
@@ -775,7 +781,7 @@ void CSupervisor::onModuleEvent (const std::string& d, const Json_de& payload,
     }
     {
         std::lock_guard<std::recursive_mutex> lock(m_lock);
-        m_bus.publish(name, payload);
+        m_bus.publish(name, wire_payload);
     }
     drainBus();
     // GF-02: no Sync_EventFire twin to _AGN_ - the 1090 envelope is the

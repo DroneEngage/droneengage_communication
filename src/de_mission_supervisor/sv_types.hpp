@@ -729,6 +729,36 @@ struct SvPackage
         return false;
     }
 
+    /// MP-0521: a declared event whose payload schema carries
+    /// pos:"geo" gets the emitting unit's position stamped when the
+    /// producer omits it - de_precland knows the deck-landing failure
+    /// happened but has no fix of its own, so the supervisor fills pos
+    /// with this unit's location before the event latches or rides the
+    /// wire. A target detection is excluded: its pos is the target's,
+    /// never the unit's. Returns payload unchanged when the schema has
+    /// no geo pos, pos is already set, or pos is not a valid fix.
+    Json_de stampEventPos (const std::string& name, const Json_de& payload,
+                           const Json_de& pos) const
+    {
+        if (!payload.is_object()) return payload;
+        if (payload.contains("pos") && !payload["pos"].is_null())
+            return payload;
+        if (!pos.is_array() || pos.size() < 2) return payload;
+        if (isTargetEvent(name)) return payload;
+        if (!events.is_object() || !events.contains(name)) return payload;
+        const Json_de& ev = events[name];
+        if (!ev.is_object() || !ev.contains("payload") ||
+            !ev["payload"].is_object())
+            return payload;
+        const Json_de& schema = ev["payload"];
+        if (!schema.contains("pos") || !schema["pos"].is_string() ||
+            schema["pos"].get<std::string>() != "geo")
+            return payload;
+        Json_de out = payload;
+        out["pos"] = pos;
+        return out;
+    }
+
     private:
         // seq -> row indices (seq rows only)
         std::map<int, std::vector<int>> m_row_by_seq;

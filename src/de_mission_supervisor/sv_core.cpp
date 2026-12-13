@@ -2884,7 +2884,8 @@ bool CSupervisorCore::triggerNameMatch (const std::string& event) const
 
 SvTrigCandidate CSupervisorCore::bestTriggerCandidate (const std::string& event,
                                                      const Json_de& ctx,
-                                                     std::vector<SvCommand>& cmds)
+                                                     std::vector<SvCommand>& cmds,
+                                                     const bool missions_only)
 {
     // candidates in declaration order: missions by segment start, then
     // templates by id (the map order) - the list is then stable-sorted
@@ -2907,6 +2908,7 @@ SvTrigCandidate CSupervisorCore::bestTriggerCandidate (const std::string& event,
         if (missionOnStack(m.id)) continue;           // on the preemption stack
         cands.push_back({&m, nullptr, m.priority, m.seg_start});
     }
+    if (!missions_only)
     {
         int order = (int) m_package.fc_items.size() + 1; // after every
                                                        // static segment
@@ -2963,8 +2965,32 @@ void CSupervisorCore::evaluateTriggers (const std::string& event,
     // P4A-11: after OP_END no mission activates - a matching trigger is
     // journaled as suppressed and the nav lane stays as it is. Covers
     // every caller (live events, the resume/queued replay, op.start).
+    // MP-0521: the one exception is the post-end recovery lane - while
+    // the vehicle is still airborne (the run completes on disarm) a
+    // declared event may activate a STATIC mission, e.g. island_rescue's
+    // deck.landing_failed -> safe_land_fallback during the return leg.
+    // Templates stay suppressed: their approval/alloc machinery is wound
+    // down at op end and a fresh instantiation has no place in a closing
+    // run.
     if (m_operation_ended)
     {
+        const SvEventSeen* seenv = (seen != nullptr) ? seen
+                                                  : newestEventSeen(event);
+        const Json_de ctx = instCtx(seenv);
+        const SvTrigCandidate cand = bestTriggerCandidate(event, ctx, cmds,
+                                                          true);
+        if (cand.mission != nullptr)
+        {
+            std::string why;
+            if (seenv != nullptr && seenv->payload.is_object()
+                && seenv->payload.contains("reason")
+                && seenv->payload["reason"].is_string())
+                why = " reason=" + seenv->payload["reason"].get<std::string>();
+            cmds.push_back(SvCommand::journal("post-end trigger " + event +
+                                              " -> mission " + cand.mission->id + why));
+            maybeActivate(cand, event, false, ctx, now_ms, cmds);
+            return;
+        }
         for (const auto& kv : m_package.missions)
         {
             const SvMission& m = kv.second;
@@ -3500,11 +3526,22 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
         // SG-05: the preemption cause is the winner's id and the firing
         // envelope ("by <mission> (<event> id=.. src=..)")
         const auto [ce_id, ce_src] = svCtxEventIdSrc(ctx);
-        std::vector<SvCommand> pc =
-            pushFrame(f, cand_id + " (" + cause +
-                         svReleaseCauseSuffix(ce_id, ce_src) + ")");
-        cmds.insert(cmds.end(), pc.begin(), pc.end());
-        if (m_engine == SvEngineState::FAULT) return;
+        if (m_operation_ended)
+        {
+            // MP-0521: post-end there is no resume - the ended
+            // operation's active mission is abandoned, not parked (a
+            // parked frame would pop back mid-landing)
+            cmds.push_back(SvCommand::journal("preempt " + m_active_mission +
+                                              " post-end - not parked"));
+        }
+        else
+        {
+            std::vector<SvCommand> pc =
+                pushFrame(f, cand_id + " (" + cause +
+                             svReleaseCauseSuffix(ce_id, ce_src) + ")");
+            cmds.insert(cmds.end(), pc.begin(), pc.end());
+            if (m_engine == SvEngineState::FAULT) return;
+        }
     }
     m_active_trigger_event = ctx.contains("event") ? ctx["event"]
                                                    : Json_de(nullptr);

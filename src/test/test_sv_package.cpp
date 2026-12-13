@@ -820,6 +820,67 @@ bool test_autopilot_gate ()
 }
 
 
+// MP-0521: a declared event whose payload schema carries pos:"geo"
+// gets the unit's position stamped when the producer omits it; a
+// target detection is never stamped (its pos is the target's)
+bool test_stamp_event_pos ()
+{
+    std::cout << "Testing: MP-0521 stampEventPos ... " << std::endl;
+
+    Json j = Json::parse(TEST_PKG);
+    j["events"]["deck.landing_failed"] = Json::object(
+        {{"payload", Json::object({{"reason", "string"}, {"pos", "geo"}})}});
+    j["events"]["plain"] = Json::object();
+    j["events"]["person.seen"] = Json::object(
+        {{"target", "person"},
+         {"payload", Json::object({{"pos", "geo"}})}});
+    const SvPackage pkg = svPackageFromJson(j);
+    const Json pos = {30.1, 31.2, 50.0};
+
+    // declared pos:"geo" + missing pos -> stamped
+    Json out = pkg.stampEventPos("deck.landing_failed",
+                                 Json::object({{"reason", "lost"}}), pos);
+    ASSERT_TRUE(out.contains("pos"));
+    ASSERT_EQ(out["pos"][0].get<double>(), 30.1);
+    ASSERT_EQ(out["pos"][2].get<double>(), 50.0);
+    ASSERT_EQ(out["reason"].get<std::string>(), "lost");
+
+    // already set -> untouched
+    out = pkg.stampEventPos("deck.landing_failed",
+                            Json::object({{"pos", Json::array({1.0, 2.0})}}), pos);
+    ASSERT_EQ(out["pos"][0].get<double>(), 1.0);
+
+    // explicit null counts as missing -> stamped
+    out = pkg.stampEventPos("deck.landing_failed",
+                            Json::object({{"pos", nullptr}}), pos);
+    ASSERT_EQ(out["pos"][0].get<double>(), 30.1);
+
+    // no pos:"geo" in the schema -> untouched
+    out = pkg.stampEventPos("plain", Json::object(), pos);
+    ASSERT_FALSE(out.contains("pos"));
+
+    // undeclared event -> untouched
+    out = pkg.stampEventPos("mystery", Json::object(), pos);
+    ASSERT_FALSE(out.contains("pos"));
+
+    // target detection -> never stamped even with a geo schema
+    out = pkg.stampEventPos("person.seen", Json::object(), pos);
+    ASSERT_FALSE(out.contains("pos"));
+
+    // invalid fix -> untouched
+    out = pkg.stampEventPos("deck.landing_failed", Json::object(),
+                            Json::array({30.1}));
+    ASSERT_FALSE(out.contains("pos"));
+
+    // non-object payload -> returned as-is
+    out = pkg.stampEventPos("deck.landing_failed", Json::array({1}), pos);
+    ASSERT_TRUE(out.is_array());
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor package IO + bridge tests (P2-03/P2-05) ===" << std::endl;
@@ -840,6 +901,7 @@ int main ()
     if (!test_on_busy_package())    return 1;
     if (!test_persisted_shape())    return 1;
     if (!test_launch_envelope_fixture()) return 1;
+    if (!test_stamp_event_pos())       return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

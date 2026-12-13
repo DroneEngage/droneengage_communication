@@ -287,6 +287,11 @@ class CSupervisor
         /// P4A-04: deliver an accepted envelope into the core + sensor
         /// lane (the shared event path; meta rides along)
         void deliverBusEvent (const bus::SvEvEnvelope& e);
+        /// MP-0521: stamp this unit's position into a declared event
+        /// whose payload schema carries pos:"geo" when the producer
+        /// omitted it (caller holds m_lock; read-only otherwise)
+        Json_de eventPayloadWithSelfPos (const std::string& name,
+                                         const Json_de& payload);
         /// P4A-04: pop every envelope the bus queued for delivery and
         /// feed them (calls out of the core - runs WITHOUT the lock)
         void drainBus ();

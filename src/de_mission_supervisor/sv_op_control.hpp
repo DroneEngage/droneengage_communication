@@ -20,9 +20,11 @@
  *   {a:"authorize", run, grant:{id,role,party,envelope_hash,
  *                               valid_for_s,max_launches,by,gcs}} (P4F-05)
  *   {a:"revoke_launch", run, grant:"<id>"}             (P4F-05)
+ *   {a:"rebind",  run, role, from, to}                 (MP-0496 unit replace)
  * Wire (unit -> GCS):
  *   {a:"ready", run, hash}   {a:"fail", run, why}   {a:"started", run}
  *   {a:"released", run, aid, index}                    (P6-07)
+ *   {a:"rebound", run, role, from, to}                 (MP-0496)
  *   {a:"status", run, st, role, hash, armed}
  *   {a:"grant", run, grant:"<id>", st, why?, left_s?, uses_left?} (P4F-05)
  */
@@ -351,6 +353,42 @@ inline SvOpRevoke svOpParseRevoke (const Json_de& cmd)
 }
 
 // ---------------------------------------------------------------------------
+// MP-0496: rebind - replace one bound party inside a live run
+// ---------------------------------------------------------------------------
+
+/// the {a:"rebind"} payload - field-shape only; the run/engine/role/binding
+/// checks run in the supervisor where the binding lives
+struct SvOpRebind
+{
+    bool        ok = false;
+    std::string why;
+    std::string run_id;        // wire "run"
+    std::string role;          // wire "role" - the role `from` is bound to
+    std::string from_party;    // wire "from" - the party being replaced
+    std::string to_party;      // wire "to"   - its replacement
+};
+
+inline SvOpRebind svOpParseRebind (const Json_de& cmd)
+{
+    SvOpRebind r;
+    const auto req = [&](const char* k) -> bool {
+        return cmd.contains(k) && cmd[k].is_string() &&
+               !cmd[k].get<std::string>().empty();
+    };
+    if (!req("run") || !req("role") || !req("from") || !req("to"))
+    {
+        r.why = "rebind needs run, role, from, to";
+        return r;
+    }
+    r.run_id      = cmd["run"].get<std::string>();
+    r.role        = cmd["role"].get<std::string>();
+    r.from_party  = cmd["from"].get<std::string>();
+    r.to_party    = cmd["to"].get<std::string>();
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
 // replies (unit -> GCS)
 // ---------------------------------------------------------------------------
 
@@ -398,6 +436,17 @@ inline Json_de svOpReplyReleased (const std::string& run,
 {
     return Json_de{{"a", "released"}, {"run", run},
                    {"aid", aid}, {"index", index}};
+}
+
+/// MP-0496: the {a:"rebind"} accept - the binding swap is applied (or was
+/// already applied by an earlier copy of this rebind)
+inline Json_de svOpReplyRebound (const std::string& run,
+                                 const std::string& role,
+                                 const std::string& from,
+                                 const std::string& to)
+{
+    return Json_de{{"a", "rebound"}, {"run", run}, {"role", role},
+                   {"from", from}, {"to", to}};
 }
 
 /**

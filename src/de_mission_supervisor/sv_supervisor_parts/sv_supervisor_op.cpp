@@ -15,13 +15,14 @@ void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
     // aid:index target inside opRelease. P4F-05: authorize/revoke_launch
     // join the audit line.
     if (a == "prepare" || a == "start" || a == "abort" ||
-        a == "authorize" || a == "revoke_launch")
+        a == "authorize" || a == "revoke_launch" || a == "rebind")
         journalAppend("OPERATOR " + a + " by " +
                       (sender.empty() ? std::string("local") : sender));
     if (a == "prepare")            opPrepare(sender, cmd);
     else if (a == "start")         opStart(sender, cmd);
     else if (a == "abort")         opAbort(sender, cmd);
     else if (a == "release")       opRelease(sender, cmd);
+    else if (a == "rebind")        opRebind(sender, cmd);      // MP-0496
     else if (a == "status")        opStatus(sender);
     else if (a == "authorize")     opAuthorize(sender, cmd);   // P4F-05
     else if (a == "revoke_launch") opRevokeLaunch(sender, cmd);// P4F-05
@@ -49,6 +50,7 @@ void CSupervisor::opResetLocked ()
     m_op_bound   = false;
     m_op_run_id.clear();
     m_op_party_roles.clear();
+    m_op_last_rebind = Json_de();
     m_roster.setBinding({});
     // P4F-05: a re-PREPARE / unload voids the launch grant (the package
     // it was bound to is leaving)
@@ -476,6 +478,146 @@ void CSupervisor::opRelease (const std::string& sender, const Json_de& cmd)
     }
     execCommands(cmds);
     opReply(sender, svOpReplyReleased(run, aid, index));
+}
+
+
+void CSupervisor::opRebind (const std::string& sender, const Json_de& cmd)
+{
+    // MP-0496 / LIVE-OPERATIONS.md section 6: {a:"rebind", run, role,
+    // from, to} - the GCS swaps one bound party for another inside a
+    // RUNNING (or PAUSED) run. Sent to every still-bound unit after the
+    // replacement unit's PREPARE; idempotent so a retried rebind on a
+    // unit that already applied it still answers accept. The run never
+    // aborts for a rebind failure - a refused copy changes nothing.
+    const SvOpRebind r = svOpParseRebind(cmd);
+    if (!r.ok)
+    {
+        opReply(sender, svOpReplyFail(r.run_id, r.why));
+        return;
+    }
+
+    const int64_t now = nowMs();
+    std::vector<SvCommand> cmds;
+    std::string why;
+    bool rebound = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const SvEngineState st = m_core.engineState();
+        if (!m_op_bound || r.run_id != m_op_run_id)
+            why = "wrong run";
+        else if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
+            why = "engine is " + std::string(svEngineStateName(st));
+        else
+        {
+            const auto from_it = m_op_party_roles.find(r.from_party);
+            const auto to_it   = m_op_party_roles.find(r.to_party);
+            // idempotent: only a retry of the rebind we already applied
+            // (same run/role/from/to) answers accept again - any other
+            // swap naming an unbound `from` or a bound `to` refuses
+            const bool retry =
+                m_op_last_rebind.is_object() &&
+                m_op_last_rebind.value("run", "")  == r.run_id &&
+                m_op_last_rebind.value("role", "") == r.role &&
+                m_op_last_rebind.value("from", "") == r.from_party &&
+                m_op_last_rebind.value("to", "")   == r.to_party;
+            if (retry) rebound = true;
+            else
+            {
+                bool role_known = false;
+                for (const auto& kv : m_op_party_roles)
+                    if (kv.second == r.role) { role_known = true; break; }
+                if (r.from_party == r.to_party)                  why = "same party";
+                else if (!role_known)                            why = "unknown role";
+                else if (from_it == m_op_party_roles.end())      why = "party not bound";
+                else if (from_it->second != r.role)              why = "wrong role";
+                else if (to_it != m_op_party_roles.end())        why = "already bound";
+                else
+                {
+                    // the binding swap opPrepareDone performs, minus the
+                    // package reload: X's entry goes, Y -> role arrives
+                    m_op_party_roles.erase(from_it);
+                    m_op_party_roles[r.to_party] = r.role;
+                    // P4A-09: the roster scopes to the bound fleet -
+                    // the set includes ourselves so our own beacons
+                    // stay counted; X's peer entry is evicted at once
+                    std::set<std::string> parties;
+                    for (const auto& kv : m_op_party_roles)
+                        parties.insert(kv.first);
+                    parties.insert(
+                        de::CAndruavUnitMe::getInstance()
+                            .getUnitInfo().party_id);
+                    m_roster.setBinding(parties);
+                    // X owes no more deliveries; its fact-sync state dies
+                    m_bus.onPartyRemoved(r.from_party);
+                    m_fact_sync.dropPeer(r.from_party);
+                    // every sector X owned or claims orphans for the
+                    // takeover with reason "replaced" - no LOST wait
+                    m_takeover.onPartyReplaced(r.from_party,
+                                               (uint64_t) now);
+                    // ...and its claim rows leave the alloc table too
+                    // (the opRelease feed) so no stale claim steers a
+                    // later conflict resolution; an assign-declared
+                    // sector the takeover never saw a claim for orphans
+                    // through the same synthesized release
+                    for (const auto& kv : m_alloc.states())
+                    {
+                        const alloc::SvAllocState& ast = kv.second;
+                        std::set<int> indexes;
+                        for (const auto& cl : ast.claims)
+                            if (cl.second.is_object() &&
+                                cl.second.value("party", "") == r.from_party)
+                                indexes.insert(cl.first);
+                        if (ast.assign.is_object() &&
+                            ast.assign.contains("sectors") &&
+                            ast.assign["sectors"].is_array())
+                            for (const Json_de& s : ast.assign["sectors"])
+                                if (s.is_object() &&
+                                    s.value("party", "") == r.from_party &&
+                                    s.contains("index") &&
+                                    s["index"].is_number())
+                                    indexes.insert(
+                                        (int) s["index"].get<double>());
+                        for (const int index : indexes)
+                        {
+                            const Json_de rel = {{"aid", ast.aid},
+                                {"index", index}, {"party", r.from_party},
+                                {"done", Json_de::array()},
+                                {"reason", "replaced"}};
+                            m_takeover.noteRelease(rel, sender,
+                                                   /*by_gcs*/ true,
+                                                   (uint64_t) now);
+                            m_alloc.onEnvelope("sys.alloc.release", rel,
+                                               (uint64_t) now, cmds);
+                        }
+                    }
+                    takeoverRunLocked(cmds);
+                    // a launch grant issued to the replaced party dies
+                    // with it (grant.party is per unit)
+                    const SvLaunchGrantRecord* g = m_launch_grant.current();
+                    if (g != nullptr && g->party == r.from_party)
+                        launchGrantApply(m_launch_grant.voidGrant("replaced"));
+                    // the new binding must survive a de_comm restart -
+                    // same read-modify-write persistSchedState uses
+                    persistOpBinding();
+                    m_persist_dirty = true;
+                    m_status_dirty = true;
+                    m_op_last_rebind = {{"run", r.run_id},
+                                         {"role", r.role},
+                                         {"from", r.from_party},
+                                         {"to", r.to_party}};
+                    journalAppend("REBIND " + r.run_id + " " + r.role +
+                                  ": " + r.from_party + " -> " + r.to_party);
+                    rebound = true;
+                }
+            }
+        }
+    }
+    execCommands(cmds);
+    if (!why.empty())
+        opReply(sender, svOpReplyFail(r.run_id, why));
+    else if (rebound)
+        opReply(sender, svOpReplyRebound(r.run_id, r.role,
+                                         r.from_party, r.to_party));
 }
 
 

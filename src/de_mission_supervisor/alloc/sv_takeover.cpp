@@ -253,6 +253,40 @@ void CSvTakeover::onPeerLost (const std::string& party, const uint64_t now_ms) n
 }
 
 
+void CSvTakeover::onPartyReplaced (const std::string& party,
+                                   const uint64_t now_ms) noexcept
+{
+    // MP-0496: a 1094 rebind swapped `party` out of the binding - every
+    // sector it owned orphans at once, reason "replaced". Same guards
+    // as onPeerLost: while our own link is down that is our isolation,
+    // not a replacement; a sector we are flying keeps flying.
+    const std::string self = m_hooks.self_party ? m_hooks.self_party()
+                                                : std::string();
+    if (party.empty() || party == self) return;
+    if (m_hooks.self_online && !m_hooks.self_online()) return;
+    for (auto& kv : m_sectors)
+    {
+        Sector& sec = kv.second;
+        if (sec.owner != party) continue;
+        if (sec.orphan && !sec.resolved) continue;
+        if (ownOfSector(sec.aid, sec.index) != nullptr) continue;
+        const Json_de* rec = alloc::svAllocProgressGet(m_progress, sec.aid, sec.index);
+        if (rec != nullptr && rec->value("complete", false)) continue;
+        const Json_de done = rec != nullptr ? rec->value("done", Json_de::array())
+                                            : Json_de::array();
+        if (remainingCount(sec.aid, sec.index, done) == 0) continue;
+        sec.orphan = true;
+        sec.resolved = false;
+        sec.we_claimed = false;
+        sec.orphan_ms = now_ms;
+        sec.reason = "replaced";
+        journal("ORPHAN", sec.aid + ":" + std::to_string(sec.index) +
+                          " owner " + party + " replaced, done " +
+                          std::to_string((int) done.size()));
+    }
+}
+
+
 void CSvTakeover::onSelfOnline (const uint64_t now_ms) noexcept
 {
     // P4B-12: our link just came back - one forced progress digest per

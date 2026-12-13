@@ -9,6 +9,8 @@
  *        release on an injected event, crash-resume from the run file,
  *        and STOP. Crash-resume execs the binary again (SV_SHELL_PHASE=2)
  *        so the restore path runs in a process that never saw the run.
+ *        MP-0496 phases 4/5 cover the 1094 rebind on a bound unit and
+ *        the replacement unit's late-join PREPARE+START.
  *
  * Build & run:  make -C src/test run-sv-shell
  */
@@ -69,6 +71,48 @@ static const std::string PKG_TEXT = R"json({
 })json";
 
 
+// a fleet package (2.2 + op_hash) so a 1094 PREPARE reaches the shared
+// load tail; sensor-only so no nav adapter is needed
+static const std::string PKG_FLEET_TEXT = R"json({
+  "schema": "de.package/2.2", "op": "shell_fleet", "role": "solo",
+  "op_hash": "oh_shell", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
+})json";
+
+
+// MP-0496: the replacement unit's package - same op, the "cam" role the
+// rebind swaps in (a unit's bound role must equal its package role)
+static const std::string PKG_FLEET_CAM_TEXT = R"json({
+  "schema": "de.package/2.2", "op": "shell_fleet", "role": "cam",
+  "op_hash": "oh_shell", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
+})json";
+
+
 static bool poll (const std::function<bool()>& cond, const int timeout_ms)
 {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -106,6 +150,33 @@ static bool fileContains (const std::filesystem::path& p, const std::string& nee
 
 
 static std::filesystem::path g_dir;
+
+
+/// the last 1094 reply of verb <a> the shell sent - same locking rule
+/// as findInvoke (the tick thread keeps pushing while we poll)
+static std::optional<Json_de> findOpReply (const std::string& a)
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    for (auto it = sv_fake::server_sends.rbegin();
+         it != sv_fake::server_sends.rend(); ++it)
+        if (it->message_type == TYPE_AndruavMessage_DE_OP_CONTROL &&
+            it->cmd.is_object() && it->cmd.value("a", "") == a)
+            return it->cmd;
+    return std::nullopt;
+}
+
+
+/// the "bind" map persistOpBinding wrote into de_package.json - the
+/// observable half of the roster swap (X out, Y in)
+static Json_de packageBind ()
+{
+    std::ifstream f(g_dir / "de_package.json", std::ios::binary);
+    if (!f) return Json_de();
+    try { return Json_de::parse(std::string(
+        (std::istreambuf_iterator<char>(f)),
+        std::istreambuf_iterator<char>())); }
+    catch (...) { return Json_de(); }
+}
 
 
 // T0 (AN-0229): no package loaded - a GCS greeting still gets a 1087
@@ -221,6 +292,155 @@ bool test_stop ()
 }
 
 
+// ---- MP-0496 phase 4: 1094 rebind inside a RUNNING operation
+
+// PREPARE binds this unit (U_TEST, role solo) next to U_X (cam), START
+// fires immediately, then {a:"rebind"} swaps U_X for U_Y - the engine
+// stays RUNNING, the reply is {a:"rebound"} and the persisted binding
+// holds U_Y, not U_X
+bool test_rebind_swaps_binding ()
+{
+    std::cout << "Testing: rebind swaps a bound party while RUNNING..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "prepare"}, {"op", "shell_fleet"}, {"oh", "oh_shell"},
+        {"run", "r_rebind"},
+        {"bind", Json::object({{"U_TEST", "solo"}, {"U_X", "cam"}})},
+        {"pkg", PKG_FLEET_TEXT}, {"hash", svSha256Hex(PKG_FLEET_TEXT)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("ready");
+        return r.has_value() && r->value("run", "") == "r_rebind";
+    }, 3000));
+
+    // late-join shape on the already-bound unit too: start_in_ms 0
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "start"}, {"run", "r_rebind"}, {"start_in_ms", 0}}));
+    ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
+
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "rebind"}, {"run", "r_rebind"}, {"role", "cam"},
+        {"from", "U_X"}, {"to", "U_Y"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("rebound");
+        return r.has_value() && r->value("run", "") == "r_rebind" &&
+               r->value("from", "") == "U_X" &&
+               r->value("to", "") == "U_Y";
+    }, 3000));
+    // the run never aborts for a rebind
+    ASSERT_TRUE(sv.isV2Running());
+    // the binding swap is on disk - survives a de_comm restart
+    ASSERT_TRUE(poll([]()
+    {
+        const Json_de b = packageBind();
+        return b.is_object() && b.contains("bind") &&
+               b["bind"].is_object() &&
+               b["bind"].value("U_Y", "") == "cam" &&
+               !b["bind"].contains("U_X");
+    }, 2000));
+    return true;
+}
+
+
+// a refused rebind changes nothing: wrong run, unknown role, unbound
+// party, same party - and a retried rebind still answers accept
+bool test_rebind_refusals_and_retry ()
+{
+    std::cout << "Testing: rebind refusals leave the binding alone..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    const auto send = [&](const Json_de& extra)
+    {
+        Json_de cmd = Json::object({
+            {"a", "rebind"}, {"run", "r_rebind"}, {"role", "cam"},
+            {"from", "U_X"}, {"to", "U_Y"}});
+        cmd.update(extra);
+        sv.onOpControl("gcs1", cmd);
+    };
+    send(Json::object({{"run", "r_other"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "wrong run";
+    }, 2000));
+    send(Json::object({{"role", "ghost"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "unknown role";
+    }, 2000));
+    send(Json::object({{"from", "U_Z"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "party not bound";
+    }, 2000));
+    send(Json::object({{"to", "U_X"}}));    // from == to -> "same party"
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "same party";
+    }, 2000));
+    // the binding still holds the swapped map
+    const Json_de b = packageBind();
+    ASSERT_TRUE(b.is_object() && b.contains("bind") &&
+                b["bind"].value("U_Y", "") == "cam" &&
+                !b["bind"].contains("U_X"));
+    ASSERT_TRUE(sv.isV2Running());
+    // idempotent: the same rebind again still answers accept
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    send(Json::object());
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("rebound");
+        return r.has_value() && r->value("run", "") == "r_rebind";
+    }, 2000));
+    return true;
+}
+
+
+// ---- MP-0496 phase 5: the replacement unit late-joins the run
+
+// unit U_Y PREPAREs the same run id while the fleet run is live
+// elsewhere, then takes the late-join START (start_in_ms 0) straight to
+// RUNNING - no schedule wait, no all-unit gate
+bool test_late_join_unit ()
+{
+    std::cout << "Testing: replacement unit PREPAREs + late-join STARTs..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "prepare"}, {"op", "shell_fleet"}, {"oh", "oh_shell"},
+        {"run", "r_rebind"},
+        {"bind", Json::object({{"U_TEST", "solo"}, {"U_Y", "cam"}})},
+        {"pkg", PKG_FLEET_CAM_TEXT},
+        {"hash", svSha256Hex(PKG_FLEET_CAM_TEXT)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("ready");
+        return r.has_value() && r->value("run", "") == "r_rebind";
+    }, 3000));
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "start"}, {"run", "r_rebind"}, {"start_in_ms", 0},
+        {"start", Json::object({{"cam", "m1"}})}}));
+    ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
+    return true;
+}
+
+
 static void setupEnv ()
 {
     sv_fake::reset();
@@ -287,6 +507,61 @@ int main (int argc, char** argv)
         return 1;
     }
 
+    // phase 4 - MP-0496: a 1094 rebind inside a RUNNING operation, in a
+    // fresh process and dir
+    if (phase == "4")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_rebind_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        test_rebind_swaps_binding();
+        test_rebind_refusals_and_retry();
+
+        CSupervisor::getInstance().uninit();
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase4: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0) return 1;
+        // MP-0496 phase 5 - the replacement unit late-joins the run
+        ::setenv("SV_SHELL_PHASE", "5", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
+    // phase 5 - MP-0496: the new unit PREPAREs the live run id, then the
+    // late-join START (start_in_ms 0) takes it straight to RUNNING
+    if (phase == "5")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_join_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        // this process is unit U_Y - the party the phase-4 rebind
+        // swapped in for U_X
+        de::CAndruavUnitMe::getInstance().getUnitInfo().party_id = "U_Y";
+        CSupervisor::getInstance().init();
+
+        test_late_join_unit();
+
+        CSupervisor::getInstance().uninit();
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase5: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        return g_failed == 0 ? 0 : 1;
+    }
+
     // phase 2 - fresh process: the package + run files are on disk
     setupEnv();
     CSupervisor::getInstance().init();
@@ -294,6 +569,15 @@ int main (int argc, char** argv)
     test_crash_resume();
     test_gate_release();
     test_stop();
+
+    if (g_failed == 0)
+    {
+        // MP-0496 phase 4 - the 1094 rebind on a bound unit
+        ::setenv("SV_SHELL_PHASE", "4", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
 
     CSupervisor::getInstance().uninit();
     std::error_code ec;

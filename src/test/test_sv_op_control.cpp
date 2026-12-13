@@ -232,6 +232,36 @@ bool test_release_reply_shape ()
 }
 
 
+// --------------------------------------------------------------- rebind (MP-0496)
+
+bool test_rebind_parse ()
+{
+    const SvOpRebind r = svOpParseRebind(Json_de::parse(
+        R"({"a":"rebind","run":"r1","role":"cam","from":"U2","to":"U9"})"));
+    ASSERT_TRUE(r.ok);
+    ASSERT_EQ(r.run_id, "r1");
+    ASSERT_EQ(r.role, "cam");
+    ASSERT_EQ(r.from_party, "U2");
+    ASSERT_EQ(r.to_party, "U9");
+    // every field is required - a partial rebind is a FAIL reply
+    ASSERT_FALSE(svOpParseRebind(Json_de::parse(
+        R"({"a":"rebind","run":"r1","role":"cam","from":"U2"})")).ok);
+    ASSERT_FALSE(svOpParseRebind(Json_de::parse(
+        R"({"a":"rebind","run":"r1","role":"cam","from":"U2","to":7})")).ok);
+    return true;
+}
+
+bool test_rebind_reply_shape ()
+{
+    const Json_de r = svOpReplyRebound("r1", "cam", "U2", "U9");
+    ASSERT_EQ(r["a"], "rebound");
+    ASSERT_EQ(r.dump(),
+              "{\"a\":\"rebound\",\"from\":\"U2\",\"role\":\"cam\","
+              "\"run\":\"r1\",\"to\":\"U9\"}");
+    return true;
+}
+
+
 int main ()
 {
     struct { const char* name; bool (*fn)(); } tests[] = {
@@ -244,6 +274,8 @@ int main ()
         {"restore_schedule",           test_restore_schedule},
         {"reply_shapes",               test_reply_shapes},
         {"release_reply_shape",        test_release_reply_shape},
+        {"rebind_parse",               test_rebind_parse},
+        {"rebind_reply_shape",         test_rebind_reply_shape},
     };
     int passed = 0, total = 0;
     for (const auto& t : tests)

@@ -1299,6 +1299,55 @@ void smTestRetakeoverAfterMootSeesUnion ()
 } // anonymous namespace
 
 
+/* ---- MP-0496: a 1094 rebind orphans the replaced party's sectors -- */
+
+void smTestPartyReplacedOrphans ()
+{
+    TkoHarness h;
+    h.self = "u1";
+    h.templates["a1"] = tkoTemplate();
+    h.lanes["a1"] = twoLanes();
+    h.states["a1"] = claimedState("a1", "search", "u5", 0);
+    // a second sector owned by a party the rebind does not touch
+    h.states["a2"] = claimedState("a2", "search", "u6", 0);
+    h.templates["a2"] = tkoTemplate();
+    h.lanes["a2"] = twoLanes();
+
+    h.tko.noteClaim(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                         {"part", "origin"}}, "u5");
+    h.tko.noteProgress(Json{{"aid", "a1"}, {"index", 0}, {"party", "u5"},
+                            {"done", Json::array({0})}, {"total", 2},
+                            {"t", 990}}, "u5");
+    h.tko.noteClaim(Json{{"aid", "a2"}, {"index", 0}, {"party", "u6"},
+                         {"part", "origin"}}, "u6");
+    h.drain();
+
+    // our own link down: every peer reads LOST - that is isolation,
+    // not a replacement, so nothing orphans yet
+    h.online = false;
+    h.tko.onPartyReplaced("u5", 1000);
+    h.drain();
+    CHECK_TRUE(!h.journaled("ORPHAN a1:0"));
+
+    h.online = true;
+    h.tko.onPartyReplaced("u5", 1000);
+    h.drain();
+    CHECK_TRUE(h.journaled("ORPHAN a1:0 owner u5 replaced, done 1"));
+    CHECK_TRUE(!h.journaled("ORPHAN a2:0"));
+    CHECK_TRUE(h.tko.orphanPending("a1", 0) == true);
+    CHECK_TRUE(h.tko.orphanPending("a2", 0) == false);
+
+    // a peer claims the remaining lanes at once - rank 1, no delay
+    h.tick(1000);
+    CHECK_TRUE(h.publishCount("sys.alloc.claim") == 1);
+    const SvTkoCommand* claim = h.lastPublish("sys.alloc.claim");
+    CHECK_TRUE((*claim).payload["aid"] == "a1");
+    CHECK_TRUE((*claim).payload["part"] == "remaining");
+    CHECK_TRUE((*claim).payload["skip"] == Json::array({0}));
+    CHECK_TRUE(h.cmdCount("activate") == 1);
+}
+
+
 int main ()
 {
     pureTestLaneTags();
@@ -1337,6 +1386,7 @@ int main ()
     smTestDigestOnSelfOnline();
     smTestDigestDoesNotResetThrottle();
     smTestRetakeoverAfterMootSeesUnion();
+    smTestPartyReplacedOrphans();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL")
               << " takeover" << std::endl;

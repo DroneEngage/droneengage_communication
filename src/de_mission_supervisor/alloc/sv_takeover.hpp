@@ -150,6 +150,14 @@ class CSvTakeover
         /// roster LOST — never STALE — orphans the party's sectors
         void onPeerLost (const std::string& party, uint64_t now_ms) noexcept;
 
+        /// MP-0496: a 1094 rebind swapped `party` out of the binding -
+        /// every sector it owned orphans at once with reason "replaced"
+        /// (the GCS said so; no LOST wait). Same guards as onPeerLost:
+        /// our own isolation is not a replacement, and a sector we are
+        /// flying keeps flying as a de-facto orphan.
+        void onPartyReplaced (const std::string& party,
+                              uint64_t now_ms) noexcept;
+
         /// roster BACK — re-check our own sector's claims; a returning
         /// peer may have re-broadcast a takeover claim we missed
         void onPeerBack (const std::string& party, uint64_t now_ms) noexcept;

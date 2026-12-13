@@ -498,6 +498,10 @@ class CSupervisor
         /// sector reassignment (a voluntary sys.alloc.release on the
         /// owner; a by_gcs orphan feed everywhere else)
         void opRelease (const std::string& sender, const Json_de& cmd);
+        /// MP-0496: {a:"rebind", run, role, from, to} - swap one bound
+        /// party for another inside a RUNNING/PAUSED run (LIVE-OPERATIONS
+        /// section 6); idempotent per unit
+        void opRebind (const std::string& sender, const Json_de& cmd);
         void opStatus (const std::string& sender);
         /// a 1094 answer to the requesting GCS party
         void opReply (const std::string& target, const Json_de& ms);
@@ -592,6 +596,9 @@ class CSupervisor
         // package file's "sched" key
         void restoreIoRunState (const Json_de& saved);
         void persistSchedState ();
+        /// MP-0496: the rebind's new party map -> the package file's
+        /// "bind"/"op_run" (same read-modify-write as persistSchedState)
+        void persistOpBinding ();
         void restoreSchedState (const Json_de& stored, const int64_t now);
         /// read + validate de_run_file against the package hash; the
         /// caller then decides (boot only - before READY wipes it)
@@ -769,6 +776,11 @@ class CSupervisor
         bool        m_op_bound = false;
         std::string m_op_run_id;
         std::map<std::string, std::string> m_op_party_roles;
+        // MP-0496: the last applied 1094 rebind {run,role,from,to} - a
+        // retried copy of it answers accept again while any other
+        // from->to naming an already-bound role refuses "party not
+        // bound"/"already bound". Cleared with the binding.
+        Json_de     m_op_last_rebind;
         // a scheduled fleet START: start_fleet_ms (relative=false) fires
         // when the fleet clock reaches t_start; the relative=true
         // fallback fires on the local clock receipt+start_in_ms

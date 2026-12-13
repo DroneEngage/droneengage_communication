@@ -98,8 +98,10 @@ Sits beside `CSvAlloc`, shares its wire envelopes:
   (handler rtl/land, operator stop, fault, activation abort) with the
   conservative done list + reason.
 - Orphans: a claimed sector whose owner is roster-LOST (never merely
-  STALE), or a valid release (owner, or `by_gcs`). Rank-1 claims at
-  once, rank r after its delay, cancelled by any seen claim.
+  STALE), a valid release (owner, or `by_gcs`), or a 1094 `rebind`
+  (MP-0496 — `onPartyReplaced` orphans the swapped-out party's sectors
+  with reason `"replaced"`, no LOST wait). Rank-1 claims at once, rank r
+  after its delay, cancelled by any seen claim.
 - The winner adopts the template: the queued 'activate' command asks
   the supervisor to instantiate with the orphan's alloc preserved and
   `gen.params.skip_lanes = done`; journals "TAKEOVER <aid>:<index>
@@ -113,7 +115,8 @@ bookkeeping: claim, owner, orphan_ms, claimants, resolved, we_claimed),
 pacing).
 
 API: `bind`, `noteProgress`/`noteClaim`/`noteRelease` (wire inputs),
-`onPeerLost`/`onPeerBack`, `onSelfOnline`/`onSelfReturn` (reconnect +
+`onPeerLost`/`onPeerBack`, `onPartyReplaced` (MP-0496 rebind orphan),
+`onSelfOnline`/`onSelfReturn` (reconnect +
 post-restore), `onReached` (lane endpoints), `onTick`,
 `takeCommands()` (the supervisor drains + executes under the lock),
 `sectorDone` (the conservative release snapshot), `orphanPending`,

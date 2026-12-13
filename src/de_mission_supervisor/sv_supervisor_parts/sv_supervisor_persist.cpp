@@ -542,6 +542,41 @@ void CSupervisor::persistSchedState ()
 
 
 /**
+ * @brief MP-0496: a 1094 rebind swaps one bound party for another inside
+ *        a live run - the new party map must survive a de_comm restart
+ *        exactly like a PREPARE binding does (the boot restore reads
+ *        "bind"/"op_run" back into m_op_party_roles/m_op_run_id). Same
+ *        read-modify-write as persistSchedState so pkg/hash/sched stay
+ *        untouched. Caller holds m_lock.
+ */
+void CSupervisor::persistOpBinding ()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_lock);
+    Json_de stored;
+    {
+        std::string text;
+        if (!svReadFileWithFallback(m_package_file_path, text,
+                [](const std::string& s)
+                {
+                    try { const Json_de j = Json_de::parse(s); (void) j; return true; }
+                    catch (...) { return false; }
+                }))
+            return;
+        try { stored = Json_de::parse(text); }
+        catch (...) { return; }
+    }
+    if (!stored.is_object()) return;
+    stored["bind"]   = m_op_party_roles;
+    stored["op_run"] = m_op_run_id;
+    if (!svAtomicWriteFile(m_package_file_path, stored.dump()))
+    {
+        PLOG(plog::error) << "CSupervisor: cannot persist binding to "
+                          << m_package_file_path;
+    }
+}
+
+
+/**
  * @brief the boot restore's half of persistSchedState - called with the
  *        parsed package file after the package and the binding are back.
  *        The absolute (fleet-ms) arm fires on the re-synced fleet clock;

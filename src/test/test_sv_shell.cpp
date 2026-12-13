@@ -31,6 +31,7 @@
 
 #include "../de_mission_supervisor/sv_supervisor.hpp"
 #include "../de_mission_supervisor/sv_package_io.hpp"
+#include "../de_mission_supervisor/expr/de_expr.hpp"
 #include "../comm_server/andruav_unit.hpp"
 #include "fakes/fake_sv_env.hpp"
 
@@ -265,6 +266,30 @@ static const std::string PKG_AMEND_FLIGHT = R"json({
   ],
   "events": {"ev.alert": {}, "ev.park": {}},
   "handlers": {}
+})json";
+
+
+// MP-0522: a 2.4 package (params parse without templates) whose
+// params.surfaces carries a named polygon - the instantiation ctx must
+// expose it as self.world.surfaces.<name> for surface_contains
+static const std::string PKG_SURFACE_TEXT = R"json({
+  "schema": "de.package/2.4", "op": "shell_surface", "role": "solo",
+  "op_hash": "oh_surface", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "params": { "surfaces": { "island_land": [[30.0, 31.0], [30.0, 31.001],
+                                           [30.001, 31.001], [30.001, 31.0]] } },
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
 })json";
 
 
@@ -1030,6 +1055,51 @@ bool test_flight_amend_stack_and_stale_commit ()
 }
 
 
+// MP-0522: params.surfaces rides the package into the instantiation
+// ctx - self.world.surfaces.<name> carries the polygon verbatim and
+// surface_contains resolves it through the real builtin
+bool test_surface_params_reach_world ()
+{
+    std::cout << "Testing: params.surfaces reaches self.world.surfaces..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    sv.onPackageUpload(Json::object({
+        {"pkg", PKG_SURFACE_TEXT}, {"hash", svSha256Hex(PKG_SURFACE_TEXT)}}));
+    ASSERT_TRUE(poll([&sv]() { return sv.isV2(); }, 2000));
+
+    CSvInstCtx inst_ctx;
+    inst_ctx.owner = &sv;
+    const Json_de self = inst_ctx.svInstSelfJson();
+    ASSERT_TRUE(self.is_object());
+    const Json_de surfaces = self["world"]["surfaces"];
+    ASSERT_TRUE(surfaces.is_object());
+    ASSERT_TRUE(surfaces.contains("island_land"));
+    ASSERT_TRUE(surfaces["island_land"].is_array());
+    ASSERT_TRUE(surfaces["island_land"].size() == 4);
+
+    Json_de ctx = Json_de::object();
+    ctx["self"] = self;
+    const de::expr::ExprParseResult pr_in = de::expr::parse(
+        "surface_contains('island_land', [30.0005, 31.0005])");
+    ASSERT_TRUE(pr_in.ok);
+    const de::expr::ExprResult inside = de::expr::eval(pr_in.ast, ctx);
+    ASSERT_TRUE(inside.ok && inside.value.is_boolean() &&
+                inside.value.get<bool>());
+    const de::expr::ExprParseResult pr_out = de::expr::parse(
+        "surface_contains('island_land', [30.01, 31.01])");
+    ASSERT_TRUE(pr_out.ok);
+    const de::expr::ExprResult outside = de::expr::eval(pr_out.ast, ctx);
+    ASSERT_TRUE(outside.ok && outside.value.is_boolean() &&
+                !outside.value.get<bool>());
+    const de::expr::ExprParseResult pr_missing = de::expr::parse(
+        "surface_contains('no_such', [30.0005, 31.0005])");
+    ASSERT_TRUE(pr_missing.ok);
+    const de::expr::ExprResult missing = de::expr::eval(pr_missing.ast, ctx);
+    ASSERT_TRUE(missing.ok && missing.value.is_null());
+    return true;
+}
+
+
 static void setupEnv ()
 {
     sv_fake::reset();
@@ -1272,6 +1342,34 @@ int main (int argc, char** argv)
         std::filesystem::remove_all(g_dir, ec);
 
         std::cout << "sv-shell phase8: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0) return 1;
+        // phase 9 - MP-0522: params.surfaces into self.world.surfaces
+        ::setenv("SV_SHELL_PHASE", "9", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
+    // phase 9 - MP-0522: a package's params.surfaces reaches the
+    // instantiation ctx and surface_contains resolves it
+    if (phase == "9")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_surface_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        test_surface_params_reach_world();
+
+        CSupervisor::getInstance().uninit();
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase9: "
                   << (g_failed == 0 ? "all passed" : "FAILURES")
                   << " (" << g_failed << " failed)" << std::endl;
         return g_failed == 0 ? 0 : 1;

@@ -90,7 +90,23 @@ Json_de CSvInstCtx::svInstSelfJson () const
     Json_de world_targets = Json_de::array();
     for (const world::WmTarget& t : owner->m_world_model.targets())
         world_targets.push_back(svWorldTargetJson(t));
-    self["world"] = Json_de{{"targets", world_targets}};
+    // MP-0522: named polygon surfaces authored in op.params.surfaces
+    // ride the package verbatim (pkg.params) — surface_contains
+    // resolves them from self.world.surfaces.<name>. A malformed entry
+    // passes through untouched: the builtin fails closed on it.
+    Json_de world_surfaces = Json_de::object();
+    if (has_pkg)
+    {
+        const Json_de& pkg_params = owner->m_core.package().params;
+        if (pkg_params.is_object())
+        {
+            const auto sit = pkg_params.find("surfaces");
+            if (sit != pkg_params.end() && sit->is_object())
+                world_surfaces = *sit;
+        }
+    }
+    self["world"] = Json_de{{"targets", world_targets},
+                            {"surfaces", world_surfaces}};
     return self;
 }
 

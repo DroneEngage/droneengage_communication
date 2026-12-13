@@ -41,6 +41,7 @@
 
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "launch/sv_launch_grant.hpp"        // SvLaunchGrantRecord (P4F-05)
+#include "sv_types.hpp"                      // SvMission (MP-0492 amend)
 using Json_de = nlohmann::json;
 
 namespace de
@@ -702,6 +703,26 @@ inline SvAmendMerge svAmendMergePackages (const Json_de& old_j,
     r.doc = doc;
     r.ok = true;
     return r;
+}
+
+/**
+ * MP-0492 section 3/4: the id of a live dynamic (runtime-injected)
+ * instance inside `live_ids`, "" when none. Dynamic missions are never
+ * part of the package document, so `merge.amended` cannot name them -
+ * but a commit erases and re-creates every dynamic segment, which
+ * breaks a live one (dangling sensor pointers, stale resume seqs).
+ * Pending instances are not in `live_ids` and rebase harmlessly.
+ */
+inline std::string svAmendLiveDynamicId (
+    const std::map<std::string, SvMission>& missions,
+    const std::set<std::string>& live_ids)
+{
+    for (const std::string& id : live_ids)
+    {
+        const auto it = missions.find(id);
+        if (it != missions.end() && it->second.is_dynamic) return id;
+    }
+    return std::string();
 }
 
 // ---------------------------------------------------------------------------

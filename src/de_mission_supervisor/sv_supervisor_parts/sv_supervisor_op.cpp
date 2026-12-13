@@ -378,6 +378,10 @@ void CSupervisor::opAbort (const std::string& sender, const Json_de& cmd)
             m_op_prepare = decltype(m_op_prepare){};
             m_op_sched   = decltype(m_op_sched){};
             persistSchedState();            // MP-0440 (D13)
+            // MP-0492: a staged amend belongs to the run it was
+            // validated against - an abort kills it with the run, so a
+            // stale commit can never land under a different live run
+            m_amend_staged = decltype(m_amend_staged){};
             const SvEngineState st = m_core.engineState();
             if (st == SvEngineState::RUNNING || st == SvEngineState::PAUSED)
             {
@@ -718,6 +722,18 @@ void CSupervisor::opAmend (const std::string& sender, const Json_de& cmd)
                               "' is active or on the stack";
                         break;
                     }
+                // section 3/4: a live dynamic instance (active,
+                // ACTIVATING, stacked or mid sensor pass) refuses the
+                // amend outright - the merged doc carries no dynamic
+                // content, so the commit would erase and re-inject it
+                // under the run. Pending instances rebase harmlessly.
+                if (why.empty())
+                {
+                    const std::string dyn = svAmendLiveDynamicId(
+                        m_core.package().missions, blocked);
+                    if (!dyn.empty())
+                        why = "dynamic mission '" + dyn + "' is live";
+                }
             }
         }
 
@@ -780,6 +796,10 @@ void CSupervisor::opCommit (const std::string& sender, const Json_de& cmd)
             const SvEngineState st = m_core.engineState();
             if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
                 why = "engine is " + std::string(svEngineStateName(st));
+            // the staged run must still be the live one - an abort +
+            // new START under a different run id leaves no commit path
+            else if (c.run_id != m_core.runId())
+                why = "wrong run";
             else
             {
                 const std::string old_hash = m_core.package().hash;

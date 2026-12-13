@@ -472,6 +472,31 @@ bool test_amend_merge_refusals ()
     return true;
 }
 
+// MP-0492 section 3/4: a live dynamic instance refuses the amend even
+// though merge.amended can never name it - the commit would erase and
+// re-inject every dynamic segment under the run
+bool test_amend_live_dynamic_id ()
+{
+    std::map<std::string, SvMission> missions;
+    SvMission dyn;
+    dyn.id = "orbit_track|e1";
+    dyn.is_dynamic = true;
+    missions[dyn.id] = dyn;
+    SvMission stat;
+    stat.id = "main";
+    missions[stat.id] = stat;
+
+    // live static ids and unknown ids pass; a live dynamic one refuses
+    ASSERT_EQ(svAmendLiveDynamicId(missions, {"main"}), "");
+    ASSERT_EQ(svAmendLiveDynamicId(missions, {}), "");
+    ASSERT_EQ(svAmendLiveDynamicId(missions, {"ghost"}), "");
+    ASSERT_EQ(svAmendLiveDynamicId(missions, {"orbit_track|e1"}),
+              "orbit_track|e1");
+    ASSERT_EQ(svAmendLiveDynamicId(missions, {"main", "orbit_track|e1"}),
+              "orbit_track|e1");
+    return true;
+}
+
 
 int main ()
 {
@@ -493,6 +518,7 @@ int main ()
         {"amend_merge_appends",        test_amend_merge_appends_and_reanchors},
         {"amend_merge_body_only",      test_amend_merge_body_only_not_appended},
         {"amend_merge_refusals",       test_amend_merge_refusals},
+        {"amend_live_dynamic",         test_amend_live_dynamic_id},
     };
     int passed = 0, total = 0;
     for (const auto& t : tests)

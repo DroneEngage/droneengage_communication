@@ -201,6 +201,73 @@ static const std::string PKG_AMEND_CAND = R"json({
 })json";
 
 
+// MP-0492 phase 8: a flight package (fc_items + manifest, de.package/2.2
+// so a 1094 PREPARE binds) - "main" is the op.start mission, "alert"
+// preempts it on a manual activate (priority 5 > 0) and parks "main" on
+// the preemption stack, "parked" stays dormant and amendable
+static const std::string PKG_AMEND_FLIGHT = R"json({
+  "schema": "de.package/2.2", "op": "shell_flight", "role": "solo",
+  "op_hash": "oh_flight", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [
+    { "c": 22, "ft": 3, "mv": [0,0,0,0,0,0,30] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.1,31.1,50] },
+    { "c": 19, "ft": 3, "mv": [120,0,0,0,30.1,31.1,50] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.1,31.1,50] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.2,31.2,50] },
+    { "c": 19, "ft": 3, "mv": [300,0,0,0,30.2,31.2,50] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,30.2,31.2,50] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,40.1,41.1,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,40.1,41.1,0] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,40.1,41.1,0] },
+    { "c": 16, "ft": 3, "mv": [0,5,0,0,30.4,31.4,50] },
+    { "c": 21, "ft": 3, "mv": [0,0,0,0,40.4,41.4,0] },
+    { "c": 20, "ft": 2, "mv": [0,0,0,0,0,0,0] },
+    { "c": 17, "ft": 3, "mv": [0,0,0,0,40.4,41.4,0] }
+  ],
+  "missions": {
+    "main": {
+      "trigger": {"type": "op.start"}, "priority": 0,
+      "segment": {"start": 1, "end": 8},
+      "end_state": "hold",
+      "end_backstop": {"timeout": 300, "then": "rtl"}
+    },
+    "alert": {
+      "trigger": {"type": "event", "event": "ev.alert"}, "priority": 5,
+      "segment": {"start": 9, "end": 12},
+      "end_state": "hold",
+      "end_backstop": {"timeout": 300, "then": "rtl"}
+    },
+    "parked": {
+      "trigger": {"type": "event", "event": "ev.park"}, "priority": 1,
+      "segment": {"start": 13, "end": 16},
+      "end_state": "hold",
+      "end_backstop": {"timeout": 300, "then": "rtl"}
+    }
+  },
+  "manifest": [
+    { "seq": 1, "mission": "main", "step": "t",  "kind": "nav.takeoff" },
+    { "seq": 2, "mission": "main", "step": "w1", "kind": "nav.wp" },
+    { "seq": 5, "mission": "main", "step": "w2", "kind": "nav.wp" },
+    { "seq": 6, "mission": "main", "step": "end", "kind": "end.hold" },
+    { "seq": 7, "mission": "main", "step": "end", "kind": "end.contingency" },
+    { "seq": 8, "mission": "main", "step": "end", "kind": "end.guard" },
+    { "seq": 9,  "mission": "alert", "step": "w",   "kind": "nav.wp" },
+    { "seq": 10, "mission": "alert", "step": "end", "kind": "end.hold" },
+    { "seq": 11, "mission": "alert", "step": "end", "kind": "end.contingency" },
+    { "seq": 12, "mission": "alert", "step": "end", "kind": "end.guard" },
+    { "seq": 13, "mission": "parked", "step": "w",   "kind": "nav.wp" },
+    { "seq": 14, "mission": "parked", "step": "end", "kind": "end.hold" },
+    { "seq": 15, "mission": "parked", "step": "end", "kind": "end.contingency" },
+    { "seq": 16, "mission": "parked", "step": "end", "kind": "end.guard" }
+  ],
+  "events": {"ev.alert": {}, "ev.park": {}},
+  "handlers": {}
+})json";
+
+
 static const std::string AP_REFUSAL =
     "autopilot PX4 is not supported by mission v2 (ArduPilot only)";
 
@@ -244,6 +311,20 @@ static std::optional<Json_de> findOpReply (const std::string& a)
         if (it->message_type == TYPE_AndruavMessage_DE_OP_CONTROL &&
             it->cmd.is_object() && it->cmd.value("a", "") == a)
             return it->cmd;
+    return std::nullopt;
+}
+
+
+/// the last nav-adapter action the shell sent for <a> ("load", "check",
+/// "goto", ...) - a copy under the fake lock; nav actions ride the
+/// module bus (processIncommingServerMessage -> bus_sends), newest first
+static std::optional<sv_fake::RecordedSend> findNavAction (const std::string& a)
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    for (auto it = sv_fake::bus_sends.rbegin();
+         it != sv_fake::bus_sends.rend(); ++it)
+        if (it->cmd.is_object() && it->cmd.value("a", "") == a)
+            return *it;
     return std::nullopt;
 }
 
@@ -672,6 +753,30 @@ bool test_amend_stage_and_commit ()
     ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
     ASSERT_TRUE(poll([]() { return findInvoke("scan").has_value(); }, 3000));
 
+    // refusal arms: a wrong run id and pkg bytes that do not match the
+    // declared hash both fail before anything stages
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_other"}, {"oh", "oh_shell"},
+        {"base", svSha256Hex(PKG_AMEND_BASE)},
+        {"pkg", PKG_AMEND_CAND},
+        {"hash", svSha256Hex(PKG_AMEND_CAND)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "wrong run";
+    }, 3000));
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_amend"}, {"oh", "oh_shell"},
+        {"base", svSha256Hex(PKG_AMEND_BASE)},
+        {"pkg", PKG_AMEND_CAND}, {"hash", "sha256:deadbeef"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() &&
+               r->value("why", "") == "package hash mismatch";
+    }, 3000));
+    ASSERT_TRUE(sv.isV2Running());
+
     // amend: the candidate passes every check and stages the merge
     sv.onOpControl("gcs1", Json::object({
         {"a", "amend"}, {"run", "r_amend"}, {"oh", "oh_shell"},
@@ -776,6 +881,151 @@ bool test_amend_active_mission_refused ()
                    std::string::npos;
     }, 3000));
     ASSERT_TRUE(sv.isV2Running());
+    return true;
+}
+
+
+// ---- MP-0492 phase 8: amend refusals on a flight run
+
+// PREPARE + START the flight package through the fake nav adapter,
+// preempt "main" with "alert" so main sits on the preemption stack,
+// then prove: an amend touching the stacked mission refuses, a dormant
+// "parked" amend stages, and the staged commit dies with the abort
+bool test_flight_amend_stack_and_stale_commit ()
+{
+    std::cout << "Testing: flight amend - stacked mission refuses, "
+                 "staged amend dies on abort..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+        sv_fake::module_sends.clear();
+        sv_fake::bus_sends.clear();
+    }
+    // a flight package needs the nav adapter hello + an ArduPilot FC
+    de::CAndruavUnitMe::getInstance().getUnitInfo().autopilot = 3;
+    sv.onNavStatus(Json::object({{"e", "hello"}, {"v2", true}}));
+
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "prepare"}, {"op", "shell_flight"}, {"oh", "oh_flight"},
+        {"run", "r_flight"},
+        {"bind", Json::object({{"U_TEST", "solo"}})},
+        {"pkg", PKG_AMEND_FLIGHT},
+        {"hash", svSha256Hex(PKG_AMEND_FLIGHT)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const auto m = findNavAction("load");
+        return m.has_value() && m->cmd.contains("id");
+    }, 3000));
+    {
+        const auto m = findNavAction("load");
+        sv.onNavStatus(Json::object({{"e", "result"},
+                                     {"id", m->cmd["id"]}, {"ok", true}}));
+    }
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("ready");
+        return r.has_value() && r->value("run", "") == "r_flight";
+    }, 3000));
+
+    // the FC must report armed before a flight START
+    sv.onNavStatus(Json::object({{"e", "mode"}, {"armed", true},
+                                 {"flying", false}, {"mode", 4}}));
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "start"}, {"run", "r_flight"}, {"start_in_ms", 0}}));
+    // the pre-start FC check, then the activation goto + current report
+    ASSERT_TRUE(poll([]()
+    {
+        const auto m = findNavAction("check");
+        return m.has_value() && m->cmd.contains("id");
+    }, 3000));
+    {
+        const auto m = findNavAction("check");
+        sv.onNavStatus(Json::object({{"e", "result"},
+                                     {"id", m->cmd["id"]}, {"ok", true}}));
+    }
+    ASSERT_TRUE(poll([]()
+    {
+        const auto m = findNavAction("goto");
+        return m.has_value() && m->cmd.contains("id");
+    }, 3000));
+    {
+        const auto m = findNavAction("goto");
+        sv.onNavStatus(Json::object({{"e", "result"},
+                                     {"id", m->cmd["id"]}, {"ok", true}}));
+        sv.onNavStatus(Json::object({{"e", "current"}, {"seq", 2}}));
+    }
+    ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
+
+    // "alert" (priority 5) preempts "main" - main parks on the stack
+    sv.onSupervisorAction("gcs1", Json::object(
+        {{"a", "activate"}, {"mission", "alert"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        // alert's goto is the latest one (package seq 9)
+        const auto m = findNavAction("goto");
+        return m.has_value() && m->cmd.value("seq", -1) == 9;
+    }, 3000));
+    {
+        const auto m = findNavAction("goto");
+        sv.onNavStatus(Json::object({{"e", "result"},
+                                     {"id", m->cmd["id"]}, {"ok", true}}));
+    }
+
+    // an amend touching the STACKED mission refuses - "main" sits on
+    // the preemption stack under alert (its end_state is the first
+    // "hold" in the doc)
+    const std::string hold = "\"end_state\": \"hold\"";
+    std::string cand_main = PKG_AMEND_FLIGHT;
+    const std::size_t mp = cand_main.find(hold);
+    ASSERT_TRUE(mp != std::string::npos);
+    cand_main.replace(mp, hold.size(), "\"end_state\": \"rtl\"");
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_flight"}, {"oh", "oh_flight"},
+        {"base", svSha256Hex(PKG_AMEND_FLIGHT)},
+        {"pkg", cand_main}, {"hash", svSha256Hex(cand_main)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() &&
+               r->value("why", "").find("active or on the stack") !=
+                   std::string::npos;
+    }, 3000));
+
+    // the dormant "parked" mission amends fine - stage it, then abort:
+    // the staged commit must die with the run (its last "hold" is
+    // parked's end_state)
+    std::string cand_parked = PKG_AMEND_FLIGHT;
+    const std::size_t pp = cand_parked.rfind(hold);
+    ASSERT_TRUE(pp != std::string::npos);
+    cand_parked.replace(pp, hold.size(), "\"end_state\": \"rtl\"");
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_flight"}, {"oh", "oh_flight"},
+        {"base", svSha256Hex(PKG_AMEND_FLIGHT)},
+        {"pkg", cand_parked}, {"hash", svSha256Hex(cand_parked)}}));
+    std::string staged_hash;
+    ASSERT_TRUE(poll([&]()
+    {
+        const std::optional<Json_de> r = findOpReply("amended");
+        if (!r.has_value() || r->value("run", "") != "r_flight")
+            return false;
+        staged_hash = r->value("hash", "");
+        return !staged_hash.empty();
+    }, 3000));
+
+    sv.onOpControl("gcs1", Json::object(
+        {{"a", "abort"}, {"run", "r_flight"}, {"why", "test"}}));
+    ASSERT_TRUE(poll([&sv]() { return !sv.isV2Running(); }, 3000));
+
+    // the staged amend died with the run - the commit refuses
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "commit"}, {"run", "r_flight"}, {"hash", staged_hash}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() &&
+               r->value("why", "") == "no staged amend";
+    }, 3000));
     return true;
 }
 
@@ -994,6 +1244,34 @@ int main (int argc, char** argv)
         std::filesystem::remove_all(g_dir, ec);
 
         std::cout << "sv-shell phase7: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0) return 1;
+        // phase 8 - MP-0492: amend refusals on a flight run
+        ::setenv("SV_SHELL_PHASE", "8", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
+    // phase 8 - MP-0492: amend refusals on a flight run (stacked
+    // mission refused, dormant amend staged, commit dies on abort)
+    if (phase == "8")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_amend_flight_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        test_flight_amend_stack_and_stale_commit();
+
+        CSupervisor::getInstance().uninit();
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase8: "
                   << (g_failed == 0 ? "all passed" : "FAILURES")
                   << " (" << g_failed << " failed)" << std::endl;
         return g_failed == 0 ? 0 : 1;

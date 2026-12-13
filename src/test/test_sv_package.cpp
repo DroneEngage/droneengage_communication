@@ -554,6 +554,48 @@ bool test_classes_package ()
 }
 
 
+// MP-0510: svPackageFromJson accepts every schema in the exported
+// accepted-schema constant (the same list the 1089 report publishes as
+// comm.pkg_schemas) and refuses a schema outside it
+bool test_accepted_schemas ()
+{
+    std::cout << "Testing: every SV_ACCEPTED_PACKAGE_SCHEMAS entry parses, others refused..." << std::endl;
+
+    ASSERT_FALSE(SV_ACCEPTED_PACKAGE_SCHEMAS.empty());
+    for (const std::string& schema : SV_ACCEPTED_PACKAGE_SCHEMAS)
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j["schema"] = schema;
+        // a bare 2.3 package must carry templates - give it the minimal
+        // valid one so the schema (not the template rule) is what parses
+        if (schema == "de.package/2.3")
+        {
+            j["templates"] = {{"t1", {
+                {"trigger", {{"type", "event"}, {"event", "ev.t"}}},
+                {"gen", {{"type", "orbit"}, {"params", Json::object()}}}
+            }}};
+        }
+        SvPackage pkg = svPackageFromJson(j);   // must not throw
+        ASSERT_EQ(pkg.operation_name, "perimeter");
+    }
+
+    for (const char* bad : {"de.package/9", "de.package/2.8", "de.package/2.10"})
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j["schema"] = bad;
+        try
+        {
+            svPackageFromJson(j);
+            ASSERT_TRUE(false);            // did not throw
+        }
+        catch (const std::invalid_argument&) {}
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_persisted_shape ()
 {
     std::cout << "Testing: persisted {pkg,hash} round-trips the loader..." << std::endl;
@@ -793,6 +835,7 @@ int main ()
     if (!test_sensor_package())     return 1;
     if (!test_sensor_package_rejects()) return 1;
     if (!test_classes_package())    return 1;
+    if (!test_accepted_schemas())   return 1;
     if (!test_perceive_package())   return 1;
     if (!test_on_busy_package())    return 1;
     if (!test_persisted_shape())    return 1;

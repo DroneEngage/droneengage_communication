@@ -373,8 +373,10 @@ $(SV_PKG_TEST_OBJECTS): $(SV_PKG_TEST_SOURCES)
 $(CAP_TARGET): $(CAP_OBJECTS) $(CAP_TEST_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^
 
+# MP-0510: includes ../version.h for the comm bridge state - needs the
+# same __APP__VERSION__ stub the other version.h consumers get
 de_capability_registry.o: $(SRCDIR)/de_broker/de_capability_registry.cpp
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<
+	$(CXX) $(CXXFLAGS) -D__APP__VERSION__='"test"' $(INCLUDES) -c -o $@ $<
 
 cap_schema.o: $(SRCDIR)/de_common/de_databus/cap_schema.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c -o $@ $<

@@ -15,6 +15,7 @@
 #include "../de_common/de_databus/messages.hpp"
 #include "../de_common/de_databus/cap_schema.hpp"
 #include "../de_broker/de_capability_registry.hpp"
+#include "../de_mission_supervisor/sv_package_model.hpp"
 
 using Json = nlohmann::json;
 using de::comm::CCapabilityRegistry;
@@ -295,6 +296,19 @@ bool test_gcs_full_snapshot ()
     ASSERT_FALSE(ms["caps"]["telemetry"].contains("advert"));
     // swarm left the bridge stubs in DE-0147 - de_mavlink advertises it
     ASSERT_FALSE(ms["caps"].contains("swarm"));
+
+    // MP-0510: de_comm's own comm state - the accepted package schemas
+    // verbatim (the list js_opDeploy.js reads as state.comm.pkg_schemas)
+    // plus this build's version string
+    ASSERT_TRUE(ms["state"]["comm"]["pkg_schemas"].is_array());
+    ASSERT_EQ(ms["state"]["comm"]["pkg_schemas"].size(),
+              de::mission_supervisor::SV_ACCEPTED_PACKAGE_SCHEMAS.size());
+    for (size_t i = 0; i < de::mission_supervisor::SV_ACCEPTED_PACKAGE_SCHEMAS.size(); ++i)
+    {
+        ASSERT_EQ(ms["state"]["comm"]["pkg_schemas"][i],
+                  de::mission_supervisor::SV_ACCEPTED_PACKAGE_SCHEMAS[i]);
+    }
+    ASSERT_TRUE(ms["state"]["comm"]["de_version"].is_string());
 
     std::cout << "passed" << std::endl;
     return true;

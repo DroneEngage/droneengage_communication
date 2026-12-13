@@ -4,6 +4,8 @@
 #include "de_capability_registry.hpp"
 #include "../de_common/de_databus/cap_schema.hpp"
 #include "../de_common/de_databus/messages.hpp"
+#include "../de_mission_supervisor/sv_package_model.hpp"
+#include "../version.h"
 
 namespace
 {
@@ -27,6 +29,22 @@ namespace
             {"comm",      {{"src", "bridge"}, {"actions", {"set"}}}},
             {"p2p",       {{"src", "bridge"},
                            {"actions", {"pause_telemetry", "resume_telemetry", "make_swarm"}}}},
+        };
+    }
+
+    /**
+     * @brief MP-0510: de_comm's own bridge state - the package schemas
+     * svPackageFromJson accepts plus this build's version string. No
+     * module owns the "comm" namespace, so the state cannot arrive over
+     * 6545; it is merged into the 1089 snapshot here. The GCS reads
+     * state.comm.pkg_schemas to warn before PREPARE when a unit runs an
+     * older supervisor; an older GCS ignores the keys.
+     */
+    Json_de commBridgeState ()
+    {
+        return Json_de {
+            {"pkg_schemas", de::mission_supervisor::SV_ACCEPTED_PACKAGE_SCHEMAS},
+            {"de_version",  version_string},
         };
     }
 
@@ -448,10 +466,15 @@ void de::comm::CCapabilityRegistry::onGcsRequest (const std::string& target_part
     {
         caps[kv.first] = capsEntryReport(kv.second);
     }
+    // MP-0510: merge de_comm's own comm state over the module states -
+    // "comm" is a bridge namespace no module can own, so m_state never
+    // carries it and the merge cannot clobber a module's keys.
+    Json_de state = m_state;
+    state["comm"] = commBridgeState();
     Json_de report = {
         {"full", true},
         {"caps", caps},
-        {"state", m_state},
+        {"state", state},
     };
     fn_sendGcs(target_party_id, report);
 }

@@ -626,14 +626,21 @@ SvPackage de::mission_supervisor::svPackageFromJson (const Json_de& j)
     // when the op uses a fleet feature)
     // MP-0217: 2.6 adds sensor 'track' steps - always fleet (the step's
     // lock resolves through the shared world model on the 1090 bus)
-    if (schema != "de.package/2" && schema != "de.package/2.1" &&
-        schema != "de.package/2.2" && schema != "de.package/2.3" &&
-        schema != "de.package/2.4" && schema != "de.package/2.5" &&
-        schema != "de.package/2.6" && schema != "de.package/2.7")
-        fail("$.schema", "expected 'de.package/2', 'de.package/2.1', "
-             "'de.package/2.2', 'de.package/2.3', 'de.package/2.4', "
-             "'de.package/2.5', 'de.package/2.6' or 'de.package/2.7', got '"
-             + schema + "'");
+    // MP-0510: the accepted set is SV_ACCEPTED_PACKAGE_SCHEMAS - the same
+    // constant the 1089 capability report publishes as comm.pkg_schemas,
+    // so the parser and the advertised list cannot drift.
+    if (std::find(SV_ACCEPTED_PACKAGE_SCHEMAS.begin(),
+                  SV_ACCEPTED_PACKAGE_SCHEMAS.end(), schema)
+        == SV_ACCEPTED_PACKAGE_SCHEMAS.end())
+    {
+        std::string accepted;
+        for (const std::string& s : SV_ACCEPTED_PACKAGE_SCHEMAS)
+        {
+            if (!accepted.empty()) accepted += ", ";
+            accepted += "'" + s + "'";
+        }
+        fail("$.schema", "expected " + accepted + ", got '" + schema + "'");
+    }
 
     SvPackage pkg;
     pkg.operation_name = reqString(j, "$", "op");

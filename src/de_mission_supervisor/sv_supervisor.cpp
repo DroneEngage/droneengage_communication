@@ -646,6 +646,23 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
                                         const std::string& hash,
                                         const bool erase_fences)
 {
+    // MP-0508: the v2 nav path speaks ArduPilot only - a flying-class
+    // package on any other autopilot (PX4, ...) is refused before any
+    // state changes, so the 1085 upload gets the error text and a 1094
+    // PREPARE gets {a:"fail"} with it. A static unit has no FC and skips
+    // the check; GENERIC (0) stays - de_mavlink treats it as ArduPilot.
+    if (svVehicleClassIsFlying(pkg.vehicle_type))
+    {
+        const int autopilot =
+            de::CAndruavUnitMe::getInstance().getUnitInfo().autopilot;
+        if (!svAutopilotSupportsMissionV2(autopilot))
+        {
+            packageLoadFail("autopilot " + svAutopilotName(autopilot) +
+                " is not supported by mission v2 (ArduPilot only)");
+            return;
+        }
+    }
+
     // SU-02: a package with FC segments needs the nav adapter; a
     // sensor-only one never sends an FC command
     const bool needs_fcb = pkg.hasFlightMissions();

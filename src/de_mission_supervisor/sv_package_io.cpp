@@ -15,6 +15,12 @@ constexpr int SV_VEHICLE_TYPE_HELI  = 5;
 constexpr int SV_VEHICLE_TYPE_BOAT  = 6;
 constexpr int SV_VEHICLE_TYPE_GIMBAL = 15;   // SU-02: a fixed payload unit
 
+// mirrors MAV_AUTOPILOT_* (mavlink common) - kept local so this module
+// stays free of mavlink headers (same pattern as the vehicle types)
+constexpr int SV_AUTOPILOT_GENERIC         = 0;   // MAV_AUTOPILOT_GENERIC
+constexpr int SV_AUTOPILOT_ARDUPILOTMEGA   = 3;   // MAV_AUTOPILOT_ARDUPILOTMEGA
+constexpr int SV_AUTOPILOT_PX4             = 12;  // MAV_AUTOPILOT_PX4
+
 std::string de::mission_supervisor::svSha256Hex (const std::string& bytes)
 {
     unsigned char digest[EVP_MAX_MD_SIZE] = {0};
@@ -80,6 +86,35 @@ std::string de::mission_supervisor::svVehicleClassName (const int andruav_vehicl
             return "static";
         default:
             return std::string();
+    }
+}
+
+
+bool de::mission_supervisor::svVehicleClassIsFlying (const std::string& vehicle_class)
+{
+    return vehicle_class == "copter" || vehicle_class == "plane" ||
+           vehicle_class == "rover" || vehicle_class == "vtol";
+}
+
+
+bool de::mission_supervisor::svAutopilotSupportsMissionV2 (const int autopilot)
+{
+    // MP-0508: the v2 nav path selects modes with getArduPilotMode - only
+    // ArduPilot (and GENERIC, which de_mavlink treats as ArduPilot) may
+    // load a flying package until a PX4 nav path exists
+    return autopilot == SV_AUTOPILOT_GENERIC ||
+           autopilot == SV_AUTOPILOT_ARDUPILOTMEGA;
+}
+
+
+std::string de::mission_supervisor::svAutopilotName (const int autopilot)
+{
+    switch (autopilot)
+    {
+        case SV_AUTOPILOT_GENERIC:       return "generic";
+        case SV_AUTOPILOT_ARDUPILOTMEGA: return "ArduPilot";
+        case SV_AUTOPILOT_PX4:           return "PX4";
+        default:                         return "id " + std::to_string(autopilot);
     }
 }
 

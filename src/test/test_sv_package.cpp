@@ -689,12 +689,42 @@ bool test_perceive_package ()
 }
 
 
+// MP-0508: the autopilot gate helpers behind the package-load refusal
+bool test_autopilot_gate ()
+{
+    std::cout << "Testing: flying classes + autopilot v2 support..." << std::endl;
+
+    ASSERT_TRUE(svVehicleClassIsFlying("copter"));
+    ASSERT_TRUE(svVehicleClassIsFlying("plane"));
+    ASSERT_TRUE(svVehicleClassIsFlying("rover"));
+    ASSERT_TRUE(svVehicleClassIsFlying("vtol"));
+    ASSERT_FALSE(svVehicleClassIsFlying("static"));
+    ASSERT_FALSE(svVehicleClassIsFlying(""));
+
+    // GENERIC (0) stays - de_mavlink treats it as ArduPilot; PX4 (12)
+    // and every other autopilot is refused
+    ASSERT_TRUE(svAutopilotSupportsMissionV2(0));
+    ASSERT_TRUE(svAutopilotSupportsMissionV2(3));
+    ASSERT_FALSE(svAutopilotSupportsMissionV2(12));
+    ASSERT_FALSE(svAutopilotSupportsMissionV2(1));
+
+    ASSERT_EQ(svAutopilotName(12), "PX4");
+    ASSERT_EQ(svAutopilotName(3), "ArduPilot");
+    ASSERT_EQ(svAutopilotName(0), "generic");
+    ASSERT_EQ(svAutopilotName(26), "id 26");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor package IO + bridge tests (P2-03/P2-05) ===" << std::endl;
 
     if (!test_sha256())             return 1;
     if (!test_vehicle_class_map())  return 1;
+    if (!test_autopilot_gate())     return 1;
     if (!test_capability_map())     return 1;
     if (!test_event_name_mapping()) return 1;
     if (!test_bridge_actions())     return 1;

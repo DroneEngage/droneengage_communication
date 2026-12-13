@@ -9,10 +9,11 @@
  *        release on an injected event, crash-resume from the run file,
  *        and STOP. Crash-resume execs the binary again (SV_SHELL_PHASE=2)
  *        so the restore path runs in a process that never saw the run.
- *        MP-0496 phases 4/5 cover the 1094 rebind on a bound unit and
- *        the replacement unit's late-join PREPARE+START; MP-0492
- *        phases 6/7 cover the two-phase live amend (amend stages,
- *        commit swaps) and the post-commit reboot restore.
+ *        MP-0508 phase 3 covers the autopilot gate; MP-0496 phases 4/5
+ *        cover the 1094 rebind on a bound unit and the replacement
+ *        unit's late-join PREPARE+START; MP-0492 phases 6/7 cover the
+ *        two-phase live amend (amend stages, commit swaps) and the
+ *        post-commit reboot restore.
  *
  * Build & run:  make -C src/test run-sv-shell
  */
@@ -73,12 +74,31 @@ static const std::string PKG_TEXT = R"json({
 })json";
 
 
-// a fleet package (2.2 + op_hash) so a 1094 PREPARE reaches the
+// MP-0508: a fleet package (2.2 + op_hash) so a 1094 PREPARE reaches the
 // shared load tail; sensor-only so no nav adapter is needed
 static const std::string PKG_FLEET_TEXT = R"json({
   "schema": "de.package/2.2", "op": "shell_fleet", "role": "solo",
   "op_hash": "oh_shell", "fleet": {},
   "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
+})json";
+
+
+// MP-0508: a static-unit package - no FC, so the autopilot gate skips it
+static const std::string PKG_STATIC_TEXT = R"json({
+  "schema": "de.package/2.1", "op": "shell_static", "role": "mast",
+  "vehicle": {"type": "static"}, "requires": [],
   "fc_items": [],
   "missions": {
     "m1": {
@@ -181,6 +201,10 @@ static const std::string PKG_AMEND_CAND = R"json({
 })json";
 
 
+static const std::string AP_REFUSAL =
+    "autopilot PX4 is not supported by mission v2 (ArduPilot only)";
+
+
 static bool poll (const std::function<bool()>& cond, const int timeout_ms)
 {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -244,6 +268,29 @@ static bool fileContains (const std::filesystem::path& p, const std::string& nee
     const std::string text((std::istreambuf_iterator<char>(f)),
                            std::istreambuf_iterator<char>());
     return text.find(needle) != std::string::npos;
+}
+
+
+static std::size_t errorCount ()
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    return sv_fake::errors.size();
+}
+
+
+static bool lastErrorIs (const std::string& needle)
+{
+    std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+    for (auto it = sv_fake::errors.rbegin(); it != sv_fake::errors.rend(); ++it)
+        if (it->find(needle) != std::string::npos) return true;
+    return false;
+}
+
+
+static bool statusIs (const std::string& st)
+{
+    const std::optional<Json_de> s = sv_fake::lastStatus();
+    return s.has_value() && s->value("st", "") == st;
 }
 
 
@@ -356,6 +403,91 @@ bool test_stop ()
         const std::optional<Json_de> st = sv_fake::lastStatus();
         return st.has_value() && st->value("st", "") == "STOPPED";
     }, 2000));
+    return true;
+}
+
+
+// ---- MP-0508 phase 3: the autopilot gate (PX4 refused, AP allowed)
+
+// a copter package on a PX4 unit is refused - the 1085 upload gets the
+// autopilot error text and nothing loads
+bool test_px4_package_refused ()
+{
+    std::cout << "Testing: PX4 autopilot refuses a copter package..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    de::CAndruavUnitMe::getInstance().getUnitInfo().autopilot = 12;  // PX4
+    sv.onPackageUpload(Json::object({
+        {"pkg", PKG_TEXT}, {"hash", svSha256Hex(PKG_TEXT)}}));
+    ASSERT_TRUE(lastErrorIs(AP_REFUSAL));
+    ASSERT_TRUE(!sv.isV2());
+    ASSERT_TRUE(!std::filesystem::exists(g_dir / "de_package.json"));
+    return true;
+}
+
+
+// the same refusal rides a 1094 PREPARE as {a:"fail", why:<text>}
+bool test_prepare_px4_refused ()
+{
+    std::cout << "Testing: PREPARE on PX4 answers fail..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "prepare"}, {"op", "shell_fleet"}, {"oh", "oh_shell"},
+        {"run", "r_px4"},
+        {"bind", Json::object({{"U_TEST", "solo"}})},
+        {"pkg", PKG_FLEET_TEXT}, {"hash", svSha256Hex(PKG_FLEET_TEXT)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        for (const auto& r : sv_fake::server_sends)
+            if (r.message_type == TYPE_AndruavMessage_DE_OP_CONTROL &&
+                r.cmd.is_object() && r.cmd.value("a", "") == "fail")
+                return r.cmd.value("why", "") == AP_REFUSAL;
+        return false;
+    }, 2000));
+    ASSERT_TRUE(!sv.isV2());
+    return true;
+}
+
+
+// MAV_AUTOPILOT_ARDUPILOTMEGA (3) and MAV_AUTOPILOT_GENERIC (0) still
+// load a copter package - the second upload replaces the first while
+// READY, so both values are exercised on the same unit
+bool test_ardupilot_autopilots_load ()
+{
+    std::cout << "Testing: autopilot 3 and 0 load as before..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    for (const int autopilot : {3, 0})
+    {
+        de::CAndruavUnitMe::getInstance().getUnitInfo().autopilot = autopilot;
+        const std::size_t errs_before = errorCount();
+        sv.onPackageUpload(Json::object({
+            {"pkg", PKG_TEXT}, {"hash", svSha256Hex(PKG_TEXT)}}));
+        ASSERT_TRUE(sv.isV2());
+        ASSERT_TRUE(errorCount() == errs_before);
+        ASSERT_TRUE(poll([]() { return statusIs("READY"); }, 2000));
+    }
+    return true;
+}
+
+
+// a static unit has no FC - the autopilot value is never consulted
+bool test_static_skips_autopilot ()
+{
+    std::cout << "Testing: static unit loads with autopilot 12..." << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    auto& info = de::CAndruavUnitMe::getInstance().getUnitInfo();
+    info.vehicle_type = 15;    // GIMBAL -> package class "static"
+    info.autopilot = 12;       // PX4 - irrelevant without an FC
+    const std::size_t errs_before = errorCount();
+    sv.onPackageUpload(Json::object({
+        {"pkg", PKG_STATIC_TEXT}, {"hash", svSha256Hex(PKG_STATIC_TEXT)}}));
+    ASSERT_TRUE(sv.isV2());
+    ASSERT_TRUE(errorCount() == errs_before);
+    ASSERT_TRUE(poll([]() { return statusIs("READY"); }, 2000));
     return true;
 }
 
@@ -714,8 +846,39 @@ int main (int argc, char** argv)
         return 1;
     }
 
+    // phase 3 - MP-0508 autopilot gate in a fresh process and dir, so no
+    // run file from phase 2 restores a package before the tests
+    if (phase == "3")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_ap_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        test_px4_package_refused();
+        test_prepare_px4_refused();
+        test_ardupilot_autopilots_load();
+        test_static_skips_autopilot();
+
+        CSupervisor::getInstance().uninit();
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase3: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0) return 1;
+        // MP-0496 phase 4 - the 1094 rebind on a bound unit
+        ::setenv("SV_SHELL_PHASE", "4", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
     // phase 4 - MP-0496: a 1094 rebind inside a RUNNING operation, in a
-    // fresh process and dir
+    // fresh process and dir (same shape as phase 3)
     if (phase == "4")
     {
         g_dir = std::filesystem::temp_directory_path() /
@@ -853,8 +1016,8 @@ int main (int argc, char** argv)
                   << std::endl;
         return 1;
     }
-    // phase 4 - MP-0496: the 1094 rebind on a bound unit
-    ::setenv("SV_SHELL_PHASE", "4", 1);
+    // phase 3 - the MP-0508 autopilot gate
+    ::setenv("SV_SHELL_PHASE", "3", 1);
     ::execv("/proc/self/exe", argv);
     std::cerr << "exec failed" << std::endl;
     return 1;

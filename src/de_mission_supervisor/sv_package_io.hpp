@@ -39,6 +39,19 @@ std::vector<std::string> svModuleClassesForCapability (const std::string& capabi
 /// type has no v2 vehicle class (gcs/tracker/...).
 std::string svVehicleClassName (const int andruav_vehicle_type);
 
+/// MP-0508: true for the classes that fly with an FC ("copter", "plane",
+/// "rover", and "vtol" once MP-0514 lands it). A "static" unit has no FC
+/// and never gets the autopilot check.
+bool svVehicleClassIsFlying (const std::string& vehicle_class);
+
+/// MP-0508: the v2 nav path is ArduPilot only. MAV_AUTOPILOT_GENERIC (0)
+/// stays allowed - de_mavlink treats it as ArduPilot.
+bool svAutopilotSupportsMissionV2 (const int autopilot);
+
+/// MP-0508: display name for the refusal text ("PX4", "ArduPilot",
+/// "generic", else "id <n>").
+std::string svAutopilotName (const int autopilot);
+
 /// emit wire name: "v1.7" -> "7" ; any other name passes through unchanged.
 std::string svEventWireName (const std::string& event_name);
 

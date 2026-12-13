@@ -502,6 +502,11 @@ class CSupervisor
         /// party for another inside a RUNNING/PAUSED run (LIVE-OPERATIONS
         /// section 6); idempotent per unit
         void opRebind (const std::string& sender, const Json_de& cmd);
+        /// MP-0492: {a:"amend", run, oh, base, pkg, hash} - stage a
+        /// validated package merge; {a:"commit", run, hash} - apply it
+        /// (LIVE-OPERATIONS sections 1/3/5)
+        void opAmend (const std::string& sender, const Json_de& cmd);
+        void opCommit (const std::string& sender, const Json_de& cmd);
         void opStatus (const std::string& sender);
         /// a 1094 answer to the requesting GCS party
         void opReply (const std::string& target, const Json_de& ms);
@@ -578,11 +583,15 @@ class CSupervisor
         std::vector<std::string> missingCapabilities (const SvPackage& pkg) const;
         /// P2-08: wire {"items":[]} for pkg fc_items[first_seq..last_seq]
         Json_de fcItemsJson (const SvPackage& pkg, int first_seq, int last_seq) const;
+        /// MP-0492: last package seq a whole-layout "check" may compare -
+        /// appended amend items sit past the FC-held prefix
+        int fcLayoutLastSeq () const;
         /// P2-08: send a "load" action carrying only mission's segment
         void sendSegmentLoad (const SvPackage& pkg, const SvMission& mission,
                               const std::string& pkg_text, const std::string& hash,
                               const bool erase_fences);
-        void persistPackage (const std::string& pkg_text, const std::string& hash);
+        void persistPackage (const std::string& pkg_text, const std::string& hash,
+                             const int fc_layout = -1);
         void deletePackageFile ();
         void rollbackPackageFile ();
         void loadPackageFileAtBoot ();
@@ -794,6 +803,24 @@ class CSupervisor
             std::string mission;            // "" = the package's op.start
             std::string sender;
         } m_op_sched;
+
+        // MP-0492: the package document text the core currently flies -
+        // the amend merge's "old" side; rewritten on every accepted
+        // package load and on a committed amend
+        std::string      m_package_doc_text;
+        // MP-0492: a staged amend waiting for its {a:"commit"} - the
+        // merged package the unit will fly (doc text + parsed model +
+        // the appended-segment mission ids). Inert until commit: the
+        // live package, hash, FC and run state are untouched.
+        struct {
+            bool        active = false;
+            std::string sender;
+            std::string run_id;
+            std::string pkg_text;        // canonical merged document
+            std::string hash;            // "sha256:<hex>" of pkg_text
+            SvPackage   pkg;
+            std::set<std::string> appended;
+        } m_amend_staged;
 
         // a 1085 upload whose NavLoad is awaiting the adapter result
         struct {

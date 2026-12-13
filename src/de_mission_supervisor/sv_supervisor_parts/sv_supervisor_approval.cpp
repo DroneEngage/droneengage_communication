@@ -298,12 +298,17 @@ void CSupervisor::launchStepLocked (std::vector<SvCommand>& out,
             const SvMission* m = (m_core.hasPackage())
                 ? m_core.package().missionOfSeq(m_launch.pkg_seq)
                 : nullptr;
-            if (m != nullptr && m->is_dynamic && !m_paged)
+            // MP-0492: an amended mission's appended segment flips the
+            // run to paged exactly like a dynamic one
+            if (m != nullptr && !m_paged &&
+                (m->is_dynamic || m_core.isAmendedMission(m->id)))
             {
                 m_paged = true;
                 m_core.setPagedUploads(true);
                 out.push_back(SvCommand::journal(
-                    "first dynamic segment - run is now paged"));
+                    std::string(m->is_dynamic ? "first dynamic"
+                                              : "first amended") +
+                    " segment - run is now paged"));
             }
             // P2-10: like upload_start - the adapter holds LOITER/BRAKE
             // during the write; those mode reports are expected
@@ -408,9 +413,12 @@ void CSupervisor::launchStart (const SvCommand& c)
             // the vehicle armed between the grant and now (the operator
             // did it, or a report raced) - the plain goto path resolves
             // the ACTIVATING wait exactly like NAV_GOTO
+            const bool m_amended = m_core.isAmendedMission(m->id);
             const SvNavPlan plan =
                 m->is_dynamic
                     ? svNavPlanForSeqDynamic(*m, m_loaded_segment, c.seq)
+                    : m_amended
+                    ? svNavPlanForSeqAmended(*m, m_loaded_segment, c.seq)
                     : svNavPlanForSeq(m_core.package(), m_paged,
                                       m_loaded_segment, c.seq);
             if (plan.upload)
@@ -418,17 +426,20 @@ void CSupervisor::launchStart (const SvCommand& c)
                 m_upload_pending = {true, c.nav_id,
                                     svSegmentFor(*plan.mission), c.seq,
                                     now + SV_LOAD_TIMEOUT_MS};
-                if (plan.mission->is_dynamic && !m_paged)
+                if ((plan.mission->is_dynamic || m_amended) && !m_paged)
                 {
                     m_paged = true;
                     m_core.setPagedUploads(true);
                     cmds.push_back(SvCommand::journal(
-                        "first dynamic segment - run is now paged"));
+                        std::string(plan.mission->is_dynamic
+                                    ? "first dynamic" : "first amended") +
+                        " segment - run is now paged"));
                 }
                 m_core.noteUploadStartInFlight();
                 cmds.push_back(SvCommand::journal(
                     "launch: already armed - " +
-                    std::string(plan.mission->is_dynamic ? "dynamic" : "paged") +
+                    std::string(plan.mission->is_dynamic ? "dynamic"
+                              : m_amended ? "amended" : "paged") +
                     " upload_start mission " + plan.mission->id));
                 send = {{"a", "upload_start"}, {"id", c.nav_id},
                         {"items", fcItemsJson(m_core.package(),
@@ -461,9 +472,15 @@ void CSupervisor::launchStart (const SvCommand& c)
             m_launch.grant      = c.payload.is_object() &&
                                   c.payload.value("grant", false);
 
+            // MP-0492: an amended mission's appended segment rides
+            // upload_start exactly like a dynamic one
+            const bool m_amended =
+                !m->is_dynamic && m_core.isAmendedMission(m->id);
             const SvNavPlan plan =
                 m->is_dynamic
                     ? svNavPlanForSeqDynamic(*m, m_loaded_segment, c.seq)
+                    : m_amended
+                    ? svNavPlanForSeqAmended(*m, m_loaded_segment, c.seq)
                     : svNavPlanForSeq(m_core.package(), m_paged,
                                       m_loaded_segment, c.seq);
             if (!plan.upload && plan.fc_seq < 1)

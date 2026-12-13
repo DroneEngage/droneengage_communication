@@ -15,7 +15,8 @@ void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
     // aid:index target inside opRelease. P4F-05: authorize/revoke_launch
     // join the audit line.
     if (a == "prepare" || a == "start" || a == "abort" ||
-        a == "authorize" || a == "revoke_launch" || a == "rebind")
+        a == "authorize" || a == "revoke_launch" || a == "rebind" ||
+        a == "amend" || a == "commit")
         journalAppend("OPERATOR " + a + " by " +
                       (sender.empty() ? std::string("local") : sender));
     if (a == "prepare")            opPrepare(sender, cmd);
@@ -23,6 +24,8 @@ void CSupervisor::onOpControl (const std::string& sender, const Json_de& cmd)
     else if (a == "abort")         opAbort(sender, cmd);
     else if (a == "release")       opRelease(sender, cmd);
     else if (a == "rebind")        opRebind(sender, cmd);      // MP-0496
+    else if (a == "amend")         opAmend(sender, cmd);       // MP-0492
+    else if (a == "commit")        opCommit(sender, cmd);      // MP-0492
     else if (a == "status")        opStatus(sender);
     else if (a == "authorize")     opAuthorize(sender, cmd);   // P4F-05
     else if (a == "revoke_launch") opRevokeLaunch(sender, cmd);// P4F-05
@@ -57,6 +60,9 @@ void CSupervisor::opResetLocked ()
     launchGrantApply(m_launch_grant.voidGrant("re_prepare"));
     m_unattended.active = false;
     m_launch_last_refusal.clear();
+    // MP-0492: a staged amend belongs to the run it was validated
+    // against - a new deploy/unload makes it inert
+    m_amend_staged = decltype(m_amend_staged){};
 }
 
 
@@ -302,7 +308,7 @@ void CSupervisor::opStart (const std::string& sender, const Json_de& cmd)
             // activation - nothing to compare, schedule at once.
             Json_de items;
             if (!m_paged)
-                items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+                items = fcItemsJson(pkg, 1, fcLayoutLastSeq());
             else if (m_loaded_segment.valid)
                 items = fcItemsJson(pkg, m_loaded_segment.start, m_loaded_segment.end);
             if (!items.is_null())
@@ -618,6 +624,190 @@ void CSupervisor::opRebind (const std::string& sender, const Json_de& cmd)
     else if (rebound)
         opReply(sender, svOpReplyRebound(r.run_id, r.role,
                                          r.from_party, r.to_party));
+}
+
+
+void CSupervisor::opAmend (const std::string& sender, const Json_de& cmd)
+{
+    // MP-0492 / LIVE-OPERATIONS.md sections 1+3+5: {a:"amend", run, oh,
+    // base, pkg, hash} validates the candidate against the package the
+    // unit holds and stages the MERGED result; nothing changes until a
+    // matching {a:"commit"} lands. Every refusal leaves package, hash,
+    // FC and run state untouched.
+    const SvOpAmend a = svOpParseAmend(cmd);
+    if (!a.ok)
+    {
+        opReply(sender, svOpReplyFail("", a.why));
+        return;
+    }
+
+    std::string why;
+    std::string staged_hash;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        const SvEngineState st = m_core.engineState();
+        if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
+            why = "engine is " + std::string(svEngineStateName(st));
+        else if (!m_core.hasPackage())
+            why = "no package";
+        else if (a.run_id != m_core.runId())
+            why = "wrong run";
+        else if (a.base_hash != m_core.package().hash)
+            why = "base hash mismatch";
+        else if (svSha256Hex(a.package_json) != a.package_hash)
+            why = "package hash mismatch";
+
+        Json_de new_doc;
+        SvPackage new_pkg;
+        if (why.empty())
+        {
+            try { new_doc = Json_de::parse(a.package_json); }
+            catch (...) { why = "bad package"; }
+        }
+        if (why.empty())
+        {
+            try { new_pkg = svPackageFromJson(new_doc); }
+            catch (...) { why = "bad package"; }
+        }
+        if (why.empty())
+        {
+            new_pkg.hash = a.package_hash;
+            const SvPackage& cur = m_core.package();
+            // check 5: package identity never moves under a live run
+            if (new_pkg.role != cur.role)
+                why = "role cannot be amended";
+            else if (new_pkg.vehicle_type != cur.vehicle_type)
+                why = "vehicle type cannot be amended";
+            // oh restates the operation hash inside pkg (op_hash) -
+            // same consistency PREPARE applies
+            else if (!new_pkg.operation_hash.empty() &&
+                     new_pkg.operation_hash != a.operation_hash)
+                why = "operation hash mismatch";
+        }
+
+        SvAmendMerge merge;
+        if (why.empty())
+        {
+            // check 6: the section-3 safe-subset merge - the unit has
+            // both documents, so it can diff them itself
+            Json_de old_doc;
+            try { old_doc = Json_de::parse(m_package_doc_text); }
+            catch (...) { old_doc = Json_de(); }
+            merge = svAmendMergePackages(old_doc, new_doc);
+            if (!merge.ok)
+                why = merge.why;
+            else
+            {
+                // section-3 eligibility: the active mission (any state,
+                // ACTIVATING included) and every preemption-stack frame
+                // are off-limits - a diff touching one refuses the amend
+                std::set<std::string> blocked;
+                if (!m_core.activeMissionId().empty())
+                    blocked.insert(m_core.activeMissionId());
+                for (const SvFrame& f : m_core.stack())
+                    blocked.insert(f.mission);
+                // a sensor mission mid-pass is live the same way - its
+                // slot walks mission->steps by cursor, so a body swap
+                // under it can strand the cursor
+                for (const SvSensorSlot& s : m_sensor_lane.slots())
+                    if (s.mission != nullptr) blocked.insert(s.mission->id);
+                for (const std::string& id : merge.amended)
+                    if (blocked.count(id) != 0)
+                    {
+                        why = "mission '" + id +
+                              "' is active or on the stack";
+                        break;
+                    }
+            }
+        }
+
+        if (why.empty())
+        {
+            // stage the merged package: canonical text + its hash + the
+            // parsed model the commit will hand to the core
+            const std::string mtext = merge.doc.dump();
+            const std::string mhash = svSha256Hex(mtext);
+            SvPackage mpkg;
+            try { mpkg = svPackageFromJson(merge.doc); }
+            catch (...) { why = "bad package"; }
+            if (why.empty())
+            {
+                mpkg.hash = mhash;
+                m_amend_staged = {true, sender, a.run_id, mtext, mhash,
+                                  mpkg, merge.appended};
+                staged_hash = mhash;
+            }
+        }
+    }
+
+    if (!why.empty())
+    {
+        journalAppend("AMEND " + a.run_id + " refused: " + why);
+        opReply(sender, svOpReplyFail(a.run_id, why));
+        return;
+    }
+    journalAppend("AMEND " + a.run_id + " staged hash " + staged_hash);
+    opReply(sender, svOpReplyAmended(a.run_id, staged_hash));
+}
+
+
+void CSupervisor::opCommit (const std::string& sender, const Json_de& cmd)
+{
+    // MP-0492 / LIVE-OPERATIONS.md section 5: {a:"commit", run, hash} -
+    // the GCS sends it once every bound unit answered "amended"; the
+    // swap then lands atomically per unit. The hash pins the exact
+    // staged merge - a stale or foreign commit refuses.
+    const SvOpCommit c = svOpParseCommit(cmd);
+    if (!c.ok)
+    {
+        opReply(sender, svOpReplyFail("", c.why));
+        return;
+    }
+
+    std::string why;
+    std::vector<SvCommand> cmds;
+    std::string committed_hash;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_lock);
+        if (!m_amend_staged.active)
+            why = "no staged amend";
+        else if (c.run_id != m_amend_staged.run_id)
+            why = "wrong run";
+        else if (c.hash != m_amend_staged.hash)
+            why = "stale amend hash";
+        else
+        {
+            const SvEngineState st = m_core.engineState();
+            if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
+                why = "engine is " + std::string(svEngineStateName(st));
+            else
+            {
+                const std::string old_hash = m_core.package().hash;
+                cmds = m_core.onPackageAmended(m_amend_staged.pkg,
+                                               m_amend_staged.appended);
+                m_package_doc_text = m_amend_staged.pkg_text;
+                // package file and run file move together under the
+                // fsync/.prev rule - readRunFile refuses a pkg_hash
+                // mismatch, so the run file rewrites in the same step
+                persistPackage(m_amend_staged.pkg_text, m_amend_staged.hash,
+                               m_core.fcLayoutCount());
+                m_amend_staged = decltype(m_amend_staged){};
+                m_persist_dirty = true;
+                persistRunFileNow();
+                committed_hash = c.hash;
+                journalAppend("AMEND " + c.run_id + " committed " +
+                              old_hash + " -> " + c.hash);
+            }
+        }
+    }
+    execCommands(cmds);
+    if (!why.empty())
+    {
+        journalAppend("AMEND commit " + c.run_id + " refused: " + why);
+        opReply(sender, svOpReplyFail(c.run_id, why));
+        return;
+    }
+    opReply(sender, svOpReplyCommitted(c.run_id, committed_hash));
 }
 
 

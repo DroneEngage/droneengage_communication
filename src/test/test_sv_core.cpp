@@ -120,6 +120,53 @@ static SvPackage loadTestPackage ()
 }
 
 
+// MP-0492: TEST_PACKAGE with mission "alert" amended - its body changed
+// (end_state) and its segment re-pointed at four appended fc_items
+// (seq 13..16), exactly what svAmendMergePackages produces on commit:
+// the base layout stays verbatim, the amended mission's new items ride
+// the tail, and its manifest rows replace the old ones re-anchored.
+static Json amendedTestPackageJson ()
+{
+    Json j = Json::parse(TEST_PACKAGE);
+    Json_de& alert = j["missions"]["alert"];
+    alert["end_state"] = "rtl";
+    alert["segment"] = {{"start", 13}, {"end", 16}};
+    j["fc_items"].push_back(Json_de{{"c", 16}, {"ft", 3},
+        {"mv", {0, 5, 0, 0, 30.3, 31.3, 50}}});
+    j["fc_items"].push_back(Json_de{{"c", 21}, {"ft", 3},
+        {"mv", {0, 0, 0, 0, 40.3, 41.3, 0}}});
+    j["fc_items"].push_back(Json_de{{"c", 20}, {"ft", 2},
+        {"mv", {0, 0, 0, 0, 0, 0, 0}}});
+    j["fc_items"].push_back(Json_de{{"c", 17}, {"ft", 3},
+        {"mv", {0, 0, 0, 0, 40.3, 41.3, 0}}});
+    Json_de kept = Json_de::array();
+    for (const Json_de& r : j["manifest"])
+        if (r.value("mission", "") != "alert") kept.push_back(r);
+    kept.push_back(Json_de{{"seq", 13}, {"mission", "alert"},
+                            {"step", "w"},   {"kind", "nav.wp"}});
+    kept.push_back(Json_de{{"seq", 14}, {"mission", "alert"},
+                            {"step", "end"}, {"kind", "end.hold"}});
+    kept.push_back(Json_de{{"seq", 15}, {"mission", "alert"},
+                            {"step", "end"}, {"kind", "end.contingency"}});
+    kept.push_back(Json_de{{"seq", 16}, {"mission", "alert"},
+                            {"step", "end"}, {"kind", "end.guard"}});
+    j["manifest"] = kept;
+    j["hash"] = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    return j;
+}
+
+
+// a second amend of the same base: only main's end_state moves, its
+// segment items are identical so nothing new is appended
+static Json amendedMainPackageJson ()
+{
+    Json j = amendedTestPackageJson();
+    j["missions"]["main"]["end_state"] = "land";
+    j["hash"] = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+    return j;
+}
+
+
 bool test_loader_valid ()
 {
     std::cout << "Testing: package loader accepts a valid package..." << std::endl;
@@ -7039,6 +7086,160 @@ bool test_mp0268_shell_refusal_by_sender ()
 }
 
 
+// MP-0492: a committed amend swaps the package under a RUNNING/PAUSED
+// run - run state, the active mission and the FC layout count survive,
+// the amended ids persist in the run file and route their activations
+// through upload_start after a reboot
+bool test_mp0492_amend_swap_preserves_run ()
+{
+    std::cout << "Testing: MP-0492 amend swaps the package under a live run..."
+              << std::endl;
+
+    // READY rejects the swap - an amend only lands on a live run
+    {
+        CSupervisorCore sv;
+        sv.onPackageLoaded(loadTestPackage());
+        const SvPackage amended = svPackageFromJson(amendedTestPackageJson());
+        std::vector<SvCommand> cmds =
+            sv.onPackageAmended(amended, {"alert"});
+        ASSERT_EQ(countKind(cmds, SvCmdKind::ERROR_CMD), 1);
+        ASSERT_EQ(sv.package().hash, loadTestPackage().hash);
+    }
+
+    CSupervisorCore sv;
+    sv.onPackageLoaded(loadTestPackage());
+    std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    sv.onNavResult(nav_id, true, "", 0);
+    sv.onFcCurrent(2, 2000);
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.activeMissionId(), "main");
+
+    // the commit: the merged package replaces the held one
+    const SvPackage amended = svPackageFromJson(amendedTestPackageJson());
+    cmds = sv.onPackageAmended(amended, {"alert"});
+
+    ASSERT_TRUE(sv.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(sv.runId(), "run-1");
+    ASSERT_EQ(sv.activeMissionId(), "main");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVE);
+    ASSERT_EQ(sv.currentSeq(), 2);
+    ASSERT_EQ(sv.package().hash, amended.hash);
+    ASSERT_EQ(sv.package().missions.at("alert").end_state, "rtl");
+    ASSERT_EQ(sv.package().missions.at("alert").seg_start, 13);
+    ASSERT_EQ(sv.package().missions.at("alert").seg_end, 16);
+    ASSERT_EQ(sv.package().fc_items.size(), 16u);
+    ASSERT_EQ(sv.package().rows.size(), 14u);
+    ASSERT_TRUE(sv.isAmendedMission("alert"));
+    ASSERT_FALSE(sv.isAmendedMission("main"));
+    ASSERT_EQ(sv.amendedMissions().size(), 1u);
+    // the FC layout never grew - the appended tail is not on the FC
+    ASSERT_EQ(sv.fcLayoutCount(), 12);
+    ASSERT_TRUE(hasJournalContaining(cmds, "package amended"));
+
+    // a second amend unions the amended set; a body-only amend of main
+    // appends nothing
+    const SvPackage amended2 = svPackageFromJson(amendedMainPackageJson());
+    sv.onPackageAmended(amended2, {"main"});
+    ASSERT_EQ(sv.amendedMissions().size(), 2u);
+    ASSERT_TRUE(sv.isAmendedMission("main"));
+    ASSERT_EQ(sv.package().fc_items.size(), 16u);
+    ASSERT_EQ(sv.fcLayoutCount(), 12);
+
+    // the amended ids ride the run file; a reboot restores them so the
+    // amended mission's next activation still rides upload_start
+    const Json_de saved = sv.serializeRunState(nullptr, 1700000000);
+    ASSERT_TRUE(saved.contains("amended"));
+    ASSERT_EQ(saved["amended"].size(), 2u);
+
+    CSupervisorCore sv2;
+    sv2.onPackageLoaded(amended2);
+    sv2.onRestoreRun(saved, "auto", true, true, 2, "", 400);
+    ASSERT_TRUE(sv2.engineState() == SvEngineState::RUNNING);
+    ASSERT_EQ(sv2.activeMissionId(), "main");
+    ASSERT_TRUE(sv2.isAmendedMission("alert"));
+    ASSERT_TRUE(sv2.isAmendedMission("main"));
+
+    // activating the amended mission jumps to its appended segment start
+    cmds = sv2.onEvent("ev.alert", Json::object(), "gcs", 500);
+    ASSERT_TRUE(hasJournalContaining(cmds, "activating mission alert"));
+    int goto_seq = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) goto_seq = c.seq;
+    ASSERT_EQ(goto_seq, 13);
+    ASSERT_EQ(sv2.activeMissionId(), "alert");
+    ASSERT_EQ(sv2.stack()[0].mission, "main");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0492: the amended mission's nav plan - its appended segment is
+// never on the FC layout, so it rides upload_start unless that exact
+// segment is already loaded (paged mode after the first activation)
+bool test_mp0492_amended_nav_plan ()
+{
+    std::cout << "Testing: MP-0492 amended mission nav plan..." << std::endl;
+
+    const SvPackage pkg = svPackageFromJson(amendedTestPackageJson());
+    const SvMission& alert = pkg.missions.at("alert");
+    ASSERT_EQ(alert.seg_start, 13);
+    ASSERT_EQ(alert.seg_end, 16);
+
+    // nothing loaded -> upload_start, fc seq is segment-relative
+    SvNavPlan plan = svNavPlanForSeqAmended(alert, SvLoadedSegment(), 14);
+    ASSERT_TRUE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, 2);
+    ASSERT_EQ(plan.mission, &alert);
+
+    // its own segment loaded (the run paged) -> plain goto
+    const SvLoadedSegment loaded = svSegmentFor(alert);
+    ASSERT_TRUE(loaded.valid);
+    ASSERT_EQ(loaded.offset, 12);
+    plan = svNavPlanForSeqAmended(alert, loaded, 14);
+    ASSERT_FALSE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, 2);
+    plan = svNavPlanForSeqAmended(alert, loaded, 16);
+    ASSERT_FALSE(plan.upload);
+    ASSERT_EQ(plan.fc_seq, 4);
+
+    // a different mission's segment loaded -> still upload_start
+    const SvLoadedSegment main_seg = svSegmentFor(pkg.missions.at("main"));
+    plan = svNavPlanForSeqAmended(alert, main_seg, 14);
+    ASSERT_TRUE(plan.upload);
+
+    // a dynamic-loaded segment is not the amended one -> upload_start
+    SvLoadedSegment dyn = loaded;
+    dyn.dynamic = true;
+    plan = svNavPlanForSeqAmended(alert, dyn, 14);
+    ASSERT_TRUE(plan.upload);
+
+    // a seq outside the segment maps to no FC seq
+    plan = svNavPlanForSeqAmended(alert, loaded, 12);
+    ASSERT_EQ(plan.fc_seq, -1);
+
+    // svGuidedOnEnd routes an amended resume mission to the amended plan:
+    // the appended segment is not loaded -> rtl backstop
+    const std::set<std::string> amended_ids = {"alert"};
+    std::string note;
+    Json_de on_end = svGuidedOnEnd(pkg, false, SvLoadedSegment(),
+                                   14, note, &amended_ids);
+    ASSERT_TRUE(on_end.is_string());
+    ASSERT_EQ(on_end.get<std::string>(), "rtl");
+    // without the amended set the same seq would plan a plain goto
+    on_end = svGuidedOnEnd(pkg, false, SvLoadedSegment(), 14, note,
+                           nullptr);
+    ASSERT_TRUE(on_end.is_object());
+    ASSERT_EQ(on_end.value("seq", -1), 14);
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 int main ()
 {
     std::cout << "=== Supervisor Core tests (TASK-P2-02) ===" << std::endl;
@@ -7178,6 +7379,8 @@ int main ()
 
     if (!test_mp0268_action_error())              return 1;
     if (!test_mp0268_shell_refusal_by_sender())   return 1;
+    if (!test_mp0492_amend_swap_preserves_run())  return 1;
+    if (!test_mp0492_amended_nav_plan())          return 1;
 
     std::cout << "=== all tests passed ===" << std::endl;
     return 0;

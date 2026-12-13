@@ -65,7 +65,7 @@ GCS ↔ unit (through the comm server):
 | 1091 | DE_EVENT_ACK | ack batches |
 | 1092 | DE_ROSTER | presence/roster beacons |
 | 1093 | DE_WORLD | operator target decisions |
-| 1094 | DE_OP_CONTROL | two-phase fleet deploy (prepare/start/abort/status/release/authorize/revoke_launch) |
+| 1094 | DE_OP_CONTROL | two-phase fleet deploy (prepare/start/abort/status/release/authorize/revoke_launch) + live amend (amend/commit, MP-0492) |
 
 Intermodule (local UDP bus, sender key `de_comm_sv`):
 
@@ -235,7 +235,9 @@ files or FC access; every input returns commands for the IO layer.
 
 Inputs (all → `vector<SvCommand>`):
 
-- package/run lifecycle: `onPackageLoaded`, `onPackageUnloaded`,
+- package/run lifecycle: `onPackageLoaded`, `onPackageAmended` (MP-0492
+  live amend swap - run state preserved, appended-segment missions
+  marked), `onPackageUnloaded`,
   `onStart`, `onStop`, `onPause(hold)`, `onResume`,
   `onActivateMission`, `onMissionEndedByOperator`, `onVehicleDisarmed`,
   `onOpEndLaneDrained`.
@@ -287,6 +289,16 @@ rebase), `svNavPlanForSeq`/`svNavPlanForSeqDynamic` (goto vs upload),
 `svPagedStartMission`, `svSegmentFor`, `svGuidedOnEnd` (behaviour on_end
 policy), `svModeName`/`svModeIsFailsafe`/`svHandlerPolicy` (mode table),
 `svDecideResync` (the boot re-sync decision table).
+
+MP-0492 additions: `onPackageAmended` swaps the package content
+field-by-field under a RUNNING/PAUSED run (missions map updated per
+node so sensor-lane `const SvMission*` stay valid, stale dynamic
+missions re-injected at the new static end); `isAmendedMission`/
+`amendedMissions` mark missions whose appended FC segment rides
+`upload_start` at activation; `fcLayoutCount`/`setFcLayoutCount` bound
+whole-layout `check`s to the FC-held prefix; `svNavPlanForSeqAmended`
+plans their goto/upload like the dynamic path; the run file persists
+the `amended` id list.
 
 Interfaces: `ISvInstCtx` (world-model target + vehicle snapshot +
 peers for instantiation ctx). Value types: `SvHoldDecision`,
@@ -479,8 +491,11 @@ P6-07): `svOpParsePrepare` + `svOpCheckPrepare` (bind/role/hash checks),
 `svOpParseStart` + `svOpStartMission` (per-role mission map),
 `svOpScheduleStart` (t_start on fleet time vs the start_in_ms relative
 fallback; SV_OP_START_MAX_AHEAD_MS/PAST_MS bounds),
-`svOpParseAuthorize`/`svOpParseRevoke` (launch-grant verbs), and the
-reply builders `svOpReplyReady/Fail/Started/Released/Status/Grant`.
+`svOpParseAuthorize`/`svOpParseRevoke` (launch-grant verbs),
+`svOpParseAmend`/`svOpParseCommit` + `svAmendMergePackages` (MP-0492:
+the two-phase live amend - safe-subset diff, append-only
+fc_items/manifest merge), and the reply builders
+`svOpReplyReady/Fail/Started/Released/Status/Grant/Amended/Committed`.
 
 ## sv_roster_rate.hpp
 

@@ -262,6 +262,217 @@ bool test_rebind_reply_shape ()
 }
 
 
+// --------------------------------------------------------------- amend/commit (MP-0492)
+
+bool test_amend_parse ()
+{
+    const SvOpAmend a = svOpParseAmend(Json_de::parse(
+        R"({"a":"amend","run":"r1","oh":"sha256:op2","base":"sha256:old",
+            "pkg":"{}","hash":"sha256:new"})"));
+    ASSERT_TRUE(a.ok);
+    ASSERT_EQ(a.run_id, "r1");
+    ASSERT_EQ(a.operation_hash, "sha256:op2");
+    ASSERT_EQ(a.base_hash, "sha256:old");
+    ASSERT_EQ(a.package_json, "{}");
+    ASSERT_EQ(a.package_hash, "sha256:new");
+    // every field is required - a partial amend is a FAIL reply
+    ASSERT_FALSE(svOpParseAmend(Json_de::parse(
+        R"({"a":"amend","run":"r1","oh":"h","base":"b","pkg":"{}"})")).ok);
+    ASSERT_FALSE(svOpParseAmend(Json_de::parse(
+        R"({"a":"amend","run":"r1","oh":"h","base":"b","pkg":"{}","hash":7})")).ok);
+    return true;
+}
+
+bool test_commit_parse ()
+{
+    const SvOpCommit c = svOpParseCommit(Json_de::parse(
+        R"({"a":"commit","run":"r1","hash":"sha256:merged"})"));
+    ASSERT_TRUE(c.ok);
+    ASSERT_EQ(c.run_id, "r1");
+    ASSERT_EQ(c.hash, "sha256:merged");
+    ASSERT_FALSE(svOpParseCommit(Json_de::parse(
+        R"({"a":"commit","run":"r1"})")).ok);
+    ASSERT_FALSE(svOpParseCommit(Json_de::parse(
+        R"({"a":"commit","hash":"h"})")).ok);
+    return true;
+}
+
+bool test_amend_reply_shapes ()
+{
+    ASSERT_EQ(svOpReplyAmended("r1", "sha256:m").dump(),
+              "{\"a\":\"amended\",\"hash\":\"sha256:m\",\"run\":\"r1\"}");
+    ASSERT_EQ(svOpReplyCommitted("r1", "sha256:m").dump(),
+              "{\"a\":\"committed\",\"hash\":\"sha256:m\",\"run\":\"r1\"}");
+    return true;
+}
+
+// ---- the safe-subset merge fixtures --------------------------------------
+//
+// old: two segment missions - "alpha" owns fc_items 1-2, "beta" owns 3-4.
+// The candidate "nw" grows alpha's segment to 3 items (its first two
+// items identical) and shifts beta's range to 4-5 in NEW-doc space -
+// the merge must append alpha's new items after the base layout and
+// re-anchor beta's rows back into the held seq space.
+
+static Json_de amendOldDoc ()
+{
+    return Json_de::parse(R"({
+        "schema":"de.package/2","op":"rescue","role":"scout",
+        "hash":"sha256:old","vehicle":{"type":"copter"},
+        "requires":[],
+        "fc_items":[{"x":1},{"x":2},{"x":3},{"x":4}],
+        "missions":{
+            "alpha":{"trigger":{"type":"op.start"},"priority":0,
+                     "segment":{"start":1,"end":2},"end_state":"rtl"},
+            "beta":{"trigger":{"type":"event","event":"ev.b"},"priority":1,
+                    "segment":{"start":3,"end":4},"end_state":"hold"}
+        },
+        "manifest":[
+            {"seq":1,"mission":"alpha","step":"w","kind":"nav.wp"},
+            {"seq":3,"mission":"beta","step":"w","kind":"nav.wp"}
+        ],
+        "events":{},"handlers":{}})");
+}
+
+// the candidate: alpha's items changed (3 items now), beta identical -
+// in the candidate's own seq space alpha is 1-3 and beta is 4-5
+static Json_de amendNewDoc ()
+{
+    return Json_de::parse(R"({
+        "schema":"de.package/2","op":"rescue","role":"scout",
+        "hash":"sha256:new","vehicle":{"type":"copter"},
+        "requires":[],
+        "fc_items":[{"x":1},{"x":2},{"x":9},{"x":3},{"x":4}],
+        "missions":{
+            "alpha":{"trigger":{"type":"op.start"},"priority":0,
+                     "segment":{"start":1,"end":3},"end_state":"rtl",
+                     "end_backstop":{"timeout":60,"then":"rtl"}},
+            "beta":{"trigger":{"type":"event","event":"ev.b"},"priority":1,
+                    "segment":{"start":4,"end":5},"end_state":"hold"}
+        },
+        "manifest":[
+            {"seq":1,"mission":"alpha","step":"w","kind":"nav.wp"},
+            {"seq":4,"mission":"beta","step":"w","kind":"nav.wp"}
+        ],
+        "events":{},"handlers":{}})");
+}
+
+bool test_amend_merge_appends_and_reanchors ()
+{
+    const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), amendNewDoc());
+    ASSERT_TRUE(m.ok);
+    ASSERT_EQ(m.amended.size(), 1u);
+    ASSERT_TRUE(m.amended.count("alpha") == 1);
+    ASSERT_EQ(m.appended.size(), 1u);
+    ASSERT_TRUE(m.appended.count("alpha") == 1);
+
+    // merged fc_items = the base layout verbatim + alpha's new items
+    ASSERT_EQ(m.doc["fc_items"].size(), 7u);
+    ASSERT_EQ(m.doc["fc_items"][0]["x"], 1);
+    ASSERT_EQ(m.doc["fc_items"][4]["x"], 1);   // appended alpha item 1
+    ASSERT_EQ(m.doc["fc_items"][6]["x"], 9);   // appended alpha item 3
+
+    // alpha's segment re-points at the appended range; beta keeps the
+    // base-layout range even though the candidate moved it
+    ASSERT_EQ(m.doc["missions"]["alpha"]["segment"]["start"], 5);
+    ASSERT_EQ(m.doc["missions"]["alpha"]["segment"]["end"], 7);
+    ASSERT_EQ(m.doc["missions"]["beta"]["segment"]["start"], 3);
+    ASSERT_EQ(m.doc["missions"]["beta"]["segment"]["end"], 4);
+    // the mutable body field came through
+    ASSERT_EQ(m.doc["missions"]["alpha"]["end_backstop"]["timeout"], 60);
+
+    // manifest rows: alpha's stayed (seq 1 -> +4 = 5? no - the row's seq
+    // is 1 which is inside alpha's NEW range 1-3 -> +4 -> 5), beta's row
+    // shifted -1 back into base space (4 -> 3)
+    ASSERT_EQ(m.doc["manifest"][0]["seq"], 5);
+    ASSERT_EQ(m.doc["manifest"][1]["seq"], 3);
+
+    // top-level mutable passthrough
+    ASSERT_EQ(m.doc["hash"], "sha256:new");
+    return true;
+}
+
+bool test_amend_merge_body_only_not_appended ()
+{
+    // only end_state moves - the mission is "amended" but gains no FC
+    // items, so nothing is appended and its segment is untouched
+    Json_de nw = amendNewDoc();
+    nw["fc_items"] = Json_de::array(
+        {Json_de::object({{"x",1}}), Json_de::object({{"x",2}}),
+         Json_de::object({{"x",3}}), Json_de::object({{"x",4}})});
+    nw["missions"]["alpha"]["segment"] = Json_de{{"start",1},{"end",2}};
+    nw["missions"]["alpha"].erase("end_backstop");
+    nw["missions"]["alpha"]["end_state"] = "hold";
+    nw["missions"]["beta"]["segment"] = Json_de{{"start",3},{"end",4}};
+    nw["manifest"] = amendOldDoc()["manifest"];
+    const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), nw);
+    ASSERT_TRUE(m.ok);
+    ASSERT_TRUE(m.amended.count("alpha") == 1);
+    ASSERT_TRUE(m.appended.empty());
+    ASSERT_EQ(m.doc["fc_items"].size(), 4u);
+    ASSERT_EQ(m.doc["missions"]["alpha"]["end_state"], "hold");
+    ASSERT_EQ(m.doc["missions"]["alpha"]["segment"]["start"], 1);
+    return true;
+}
+
+bool test_amend_merge_refusals ()
+{
+    // an immutable top-level field changed
+    {
+        Json_de nw = amendNewDoc();
+        nw["vehicle"]["type"] = "plane";
+        const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), nw);
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why, "field 'vehicle' cannot be amended");
+    }
+    // a mission removed
+    {
+        Json_de nw = amendNewDoc();
+        nw["missions"].erase("beta");
+        const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), nw);
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why, "mission 'beta' removed");
+    }
+    // a mission added
+    {
+        Json_de nw = amendNewDoc();
+        nw["missions"]["gamma"] = nw["missions"]["beta"];
+        const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), nw);
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why, "mission 'gamma' added");
+    }
+    // an identity mission field changed (trigger is not amendable)
+    {
+        Json_de nw = amendNewDoc();
+        nw["missions"]["beta"]["trigger"]["event"] = "ev.other";
+        const SvAmendMerge m = svAmendMergePackages(amendOldDoc(), nw);
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why,
+                  "mission 'beta' field 'trigger' cannot be amended");
+    }
+    // gaining an FC segment is structural - old alpha is the candidate
+    // mission minus its segment (every other field identical, so the
+    // identity diff passes and the segment check is what refuses)
+    {
+        Json_de old = amendOldDoc();
+        old["missions"]["alpha"] = amendNewDoc()["missions"]["alpha"];
+        old["missions"]["alpha"].erase("segment");
+        const SvAmendMerge m = svAmendMergePackages(old, amendNewDoc());
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why,
+                  "mission 'alpha' cannot gain or lose its segment");
+    }
+    // nothing changed at all
+    {
+        const SvAmendMerge m =
+            svAmendMergePackages(amendOldDoc(), amendOldDoc());
+        ASSERT_FALSE(m.ok);
+        ASSERT_EQ(m.why, "amend changes nothing");
+    }
+    return true;
+}
+
+
 int main ()
 {
     struct { const char* name; bool (*fn)(); } tests[] = {
@@ -276,6 +487,12 @@ int main ()
         {"release_reply_shape",        test_release_reply_shape},
         {"rebind_parse",               test_rebind_parse},
         {"rebind_reply_shape",         test_rebind_reply_shape},
+        {"amend_parse",                test_amend_parse},
+        {"commit_parse",               test_commit_parse},
+        {"amend_reply_shapes",         test_amend_reply_shapes},
+        {"amend_merge_appends",        test_amend_merge_appends_and_reanchors},
+        {"amend_merge_body_only",      test_amend_merge_body_only_not_appended},
+        {"amend_merge_refusals",       test_amend_merge_refusals},
     };
     int passed = 0, total = 0;
     for (const auto& t : tests)

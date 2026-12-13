@@ -271,6 +271,9 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
 
     m_package = pkg;
     m_package_loaded = true;
+    // MP-0492: a fresh package's whole static layout is what a full
+    // "load" puts on the FC - appended amend items never are
+    m_fc_layout_count = (int) pkg.fc_items.size();
     // P4F-05: the launch envelope parses once at load - a package whose
     // launch block is absent/malformed behaves exactly like P4B-09
     // (the grant store's no_envelope reject covers it)
@@ -332,6 +335,9 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
     m_active_trigger_event = Json_de(nullptr);
     m_dyn_fc_base = -1;
     m_dyn_rows_base = -1;
+    // MP-0492: a fresh package upload puts every segment on the FC -
+    // nothing rides upload_start for an amend anymore
+    m_amended_missions.clear();
     // m_comm_offline_since_ms / m_fc_* survive a reload - they are the
     // physical line/vehicle state, not run state
 
@@ -341,6 +347,85 @@ std::vector<SvCommand> CSupervisorCore::onPackageLoaded (const SvPackage& pkg)
                                       " fc_items=" + std::to_string(m_package.fc_items.size()) +
                                       " hash=" + m_package.hash));
     engineTransition(SvEngineState::READY, cmds);
+    return finish(std::move(cmds));
+}
+
+
+std::vector<SvCommand> CSupervisorCore::onPackageAmended (
+        const SvPackage& pkg, const std::set<std::string>& appended_missions)
+{
+    std::vector<SvCommand> cmds;
+
+    if (!m_package_loaded)
+    {
+        cmds.push_back(SvCommand::error("amend rejected: no package"));
+        return finish(std::move(cmds));
+    }
+    const SvEngineState st = m_engine;
+    if (st != SvEngineState::RUNNING && st != SvEngineState::PAUSED)
+    {
+        cmds.push_back(SvCommand::error("amend rejected: engine is " +
+                                        std::string(svEngineStateName(st))));
+        return finish(std::move(cmds));
+    }
+
+    const std::string old_hash = m_package.hash;
+
+    // swap the package content field-by-field. The missions map is
+    // updated per node (operator[] on an existing key keeps the node
+    // address) because the sensor lane holds const SvMission* into it;
+    // dynamic instances are not part of pkg.missions and stay untouched.
+    m_package.hash            = pkg.hash;
+    m_package.operation_name  = pkg.operation_name;
+    m_package.role            = pkg.role;
+    m_package.vehicle_type    = pkg.vehicle_type;
+    m_package.operation_hash  = pkg.operation_hash;
+    m_package.has_fleet       = pkg.has_fleet;
+    m_package.fleet           = pkg.fleet;
+    m_package.phases          = pkg.phases;
+    m_package.op_end          = pkg.op_end;
+    m_package.required_caps   = pkg.required_caps;
+    m_package.fc_items        = pkg.fc_items;
+    m_package.rows            = pkg.rows;
+    m_package.events          = pkg.events;
+    m_package.handlers        = pkg.handlers;
+    m_package.fences          = pkg.fences;
+    m_package.templates       = pkg.templates;
+    m_package.area            = pkg.area;
+    m_package.alt_layers      = pkg.alt_layers;
+    m_package.confirm         = pkg.confirm;
+    m_package.params          = pkg.params;
+    m_package.role_start      = pkg.role_start;
+    m_package.auto_launch     = pkg.auto_launch;
+    m_package.launch          = pkg.launch;
+    m_package.role_layer      = pkg.role_layer;
+    m_package.reserved_layers = pkg.reserved_layers;
+    for (const auto& kv : pkg.missions)
+        m_package.missions[kv.first] = kv.second;
+    // the merged doc has no dynamic content - drop the stale injected
+    // missions (their seg ranges point into the pre-amend seq space);
+    // injectSegment re-creates them at the new static end below
+    for (auto it = m_package.missions.begin(); it != m_package.missions.end();)
+        it = it->second.is_dynamic ? m_package.missions.erase(it)
+                                   : std::next(it);
+    m_package.buildIndexes();
+
+    // the appended amend items sit between the base layout and the
+    // dynamic suffix: re-inject every dynamic segment at the new static
+    // end so the package seq space matches what the run file persists
+    m_dyn_fc_base = -1;
+    m_dyn_rows_base = -1;
+    for (SvDynamicSegment& seg : m_dyn_segments)
+        injectSegment(seg);
+
+    // run-scoped: appended segments stay off the FC layout until the run
+    // ends or a fresh package load replaces them (a second amend unions)
+    m_amended_missions.insert(appended_missions.begin(),
+                              appended_missions.end());
+
+    cmds.push_back(SvCommand::journal(
+        "package amended " + old_hash + " -> " + pkg.hash +
+        " (run " + m_run_id + ")"));
     return finish(std::move(cmds));
 }
 
@@ -359,6 +444,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
 
     m_package = SvPackage();
     m_package_loaded = false;
+    m_fc_layout_count = -1;                 // MP-0492
     m_launch_env = SvLaunchEnvelope();      // P4F-05
     m_launch_env_ok = false;
     m_run_id.clear();
@@ -409,6 +495,7 @@ std::vector<SvCommand> CSupervisorCore::onPackageUnloaded ()
     m_active_trigger_event = Json_de(nullptr);
     m_dyn_fc_base = -1;
     m_dyn_rows_base = -1;
+    m_amended_missions.clear();              // MP-0492
 
     SvCommand un; un.kind = SvCmdKind::NAV_UNLOAD; un.nav_id = nextNavId();
     cmds.push_back(un);
@@ -3356,13 +3443,15 @@ void CSupervisorCore::completeActiveMission (const int64_t now_ms,
         m_pending_nav_id = go.nav_id;
         m_awaiting_start_seq = f.resume_seq;
         // a dynamic resume always rides upload_start (P4B-04) - paged
-        // deadline even if the flag was somehow lost
+        // deadline even if the flag was somehow lost; MP-0492: an
+        // amended mission's appended segment does too
         const auto rm = m_package.missions.find(f.mission);
         const bool resume_dynamic =
             (rm != m_package.missions.end() && rm->second.is_dynamic);
         m_activation_deadline_ms = now_ms +
-            ((m_paged_uploads || resume_dynamic) ? pagedActivationTimeoutMs()
-                                                 : SV_ACTIVATION_TIMEOUT_MS);
+            ((m_paged_uploads || resume_dynamic ||
+              isAmendedMission(f.mission)) ? pagedActivationTimeoutMs()
+                                           : SV_ACTIVATION_TIMEOUT_MS);
         cmds.push_back(go);
         cmds.push_back(SvCommand::status());
         return;
@@ -3685,12 +3774,36 @@ SvNavPlan de::mission_supervisor::svNavPlanForSeqDynamic (const SvMission& missi
 }
 
 
+// MP-0492: same plan for an amended mission - its segment was appended
+// by a live amend and is never part of the on-FC layout, so it always
+// rides upload_start UNLESS that exact segment is already loaded (the
+// run is paged by then). FC seq = segment-relative seq.
+SvNavPlan de::mission_supervisor::svNavPlanForSeqAmended (
+        const SvMission& mission, const SvLoadedSegment& loaded,
+        const int pkg_seq)
+{
+    SvNavPlan plan;
+    plan.fc_seq = pkg_seq - (mission.seg_start - 1);
+    if (plan.fc_seq < 1) { plan.fc_seq = -1; return plan; }
+    if (loaded.valid && !loaded.dynamic &&
+        loaded.mission == mission.id &&
+        pkg_seq >= loaded.start && pkg_seq <= loaded.end)
+    {
+        return plan;    // in-segment: plain goto
+    }
+    plan.upload  = true;
+    plan.mission = &mission;
+    return plan;
+}
+
+
 // P2-09: see sv_core.hpp - the on_end policy for a guided behaviour
 Json_de de::mission_supervisor::svGuidedOnEnd (const SvPackage& pkg,
                                                const bool paged,
                                                const SvLoadedSegment& loaded,
                                                const int resume_pkg_seq,
-                                               std::string& note)
+                                               std::string& note,
+                                               const std::set<std::string>* amended)
 {
     if (resume_pkg_seq < 1)
     {
@@ -3701,6 +3814,9 @@ Json_de de::mission_supervisor::svGuidedOnEnd (const SvPackage& pkg,
     const SvNavPlan plan =
         (rm != nullptr && rm->is_dynamic)
       ? svNavPlanForSeqDynamic(*rm, loaded, resume_pkg_seq)
+      : (rm != nullptr && amended != nullptr &&
+         amended->count(rm->id) != 0)
+      ? svNavPlanForSeqAmended(*rm, loaded, resume_pkg_seq)
       : svNavPlanForSeq(pkg, paged, loaded, resume_pkg_seq);
     if (plan.upload)
     {
@@ -4059,7 +4175,10 @@ void CSupervisorCore::beginActivation (const SvMission& mission, const int64_t n
     // A dynamic segment ALWAYS rides upload_start (it is never part of
     // the on-FC layout) - its deadline is the paged one even before the
     // IO layer flips m_paged_uploads for the first dynamic segment.
-    const bool will_upload = m_paged_uploads || mission.is_dynamic;
+    // MP-0492: an amended mission's appended segment is off the FC
+    // layout the same way.
+    const bool will_upload = m_paged_uploads || mission.is_dynamic ||
+                             isAmendedMission(mission.id);
 
     // P4B-09: the granted controlled launch - only reachable through a
     // granted "launch" approval (approved_kind) on a start:ground+
@@ -4648,6 +4767,9 @@ std::vector<SvCommand> CSupervisorCore::onRestoreRun (
         // whose declared base no longer matches is recorded in
         // m_last_error so the FC check can fail it.
         m_once_keys = svJsonStrSet(saved, "once");
+        // MP-0492: the amended (appended-segment) mission ids - their
+        // activations keep riding upload_start after the reboot
+        m_amended_missions = svJsonStrSet(saved, "amended");
         // no m_dyn_segments.clear() here: the boot resync already
         // re-injected these segments into the package (bootResync), and
         // clearing the list made this second call inject them AGAIN at
@@ -5029,6 +5151,14 @@ Json_de CSupervisorCore::serializeRunState (const SvLoadedSegment* paged,
         Json_de once = Json_de::array();
         for (const std::string& k : m_once_keys) once.push_back(k);
         j["once"] = once;
+    }
+    // MP-0492: appended amend segments stay off the FC layout - the
+    // restore keeps their activations on upload_start
+    if (!m_amended_missions.empty())
+    {
+        Json_de amd = Json_de::array();
+        for (const std::string& id : m_amended_missions) amd.push_back(id);
+        j["amended"] = amd;
     }
     j["guided"] = m_guided_active ? Json_de{{"k", m_guided_kind}}
                                   : Json_de(nullptr);

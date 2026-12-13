@@ -8,9 +8,15 @@
 
 #include "sv_supervisor_internal.hpp"
 
-void CSupervisor::persistPackage (const std::string& pkg_text, const std::string& hash)
+void CSupervisor::persistPackage (const std::string& pkg_text, const std::string& hash,
+                                  const int fc_layout)
 {
     Json_de stored = {{"pkg", pkg_text}, {"hash", hash}};
+    // MP-0492: appended amend items are never on the FC - fc_base keeps
+    // the count of leading fc_items a whole-layout "load" put there, so
+    // a boot restore bounds every full-layout check to the FC-held
+    // prefix even though the persisted package is larger
+    if (fc_layout >= 0) stored["fc_base"] = fc_layout;
     {
         // P4A-09: the fleet binding rides the package file - a reboot
         // mid-deploy restores it so a GCS STATUS rebuilds its matrix
@@ -203,7 +209,7 @@ void CSupervisor::resyncOnHello ()
         const SvPackage& pkg = m_core.package();
         items = m_resync.paged
               ? fcItemsJson(pkg, m_resync.segment.start, m_resync.segment.end)
-              : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+              : fcItemsJson(pkg, 1, fcLayoutLastSeq());
     }
     sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
     journalAppend("resync: checking FC mission (" +
@@ -233,7 +239,7 @@ void CSupervisor::navRestartRecheck (const Json_de& hello)
         items = (m_paged && m_loaded_segment.valid)
               ? fcItemsJson(pkg, m_loaded_segment.start,
                             m_loaded_segment.end)
-              : fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+              : fcItemsJson(pkg, 1, fcLayoutLastSeq());
     }
     sendNavAction({{"a", "check"}, {"id", nav_id}, {"items", items}});
     journalAppend("resync: de_mavlink restarted - checking FC mission");

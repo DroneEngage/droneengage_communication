@@ -510,7 +510,7 @@ static const char* TEST_PKG_CLASSES = R"json(
 
 bool test_classes_package ()
 {
-    std::cout << "Testing: de.package/2.4 + 2.6 accepted, 2.7 refused..." << std::endl;
+    std::cout << "Testing: de.package/2.4 + 2.6 accepted, 2.8 refused..." << std::endl;
 
     SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG_CLASSES));
     ASSERT_TRUE(pkg.has_fleet);
@@ -528,11 +528,12 @@ bool test_classes_package ()
         ASSERT_EQ(pkg26.operation_hash, "oh_abc");
     }
 
-    // 2.7 is above the supported range - refused with a clear schema error
+    // 2.8 is above the supported range - refused with a clear schema error
+    // (2.7 joined the accepted range with MP-0519)
     try
     {
         Json j = Json::parse(TEST_PKG_CLASSES);
-        j["schema"] = "de.package/2.7";
+        j["schema"] = "de.package/2.8";
         svPackageFromJson(j);
         ASSERT_TRUE(false);            // did not throw
     }

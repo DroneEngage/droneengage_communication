@@ -10,7 +10,9 @@
  *        and STOP. Crash-resume execs the binary again (SV_SHELL_PHASE=2)
  *        so the restore path runs in a process that never saw the run.
  *        MP-0496 phases 4/5 cover the 1094 rebind on a bound unit and
- *        the replacement unit's late-join PREPARE+START.
+ *        the replacement unit's late-join PREPARE+START; MP-0492
+ *        phases 6/7 cover the two-phase live amend (amend stages,
+ *        commit swaps) and the post-commit reboot restore.
  *
  * Build & run:  make -C src/test run-sv-shell
  */
@@ -71,8 +73,8 @@ static const std::string PKG_TEXT = R"json({
 })json";
 
 
-// a fleet package (2.2 + op_hash) so a 1094 PREPARE reaches the shared
-// load tail; sensor-only so no nav adapter is needed
+// a fleet package (2.2 + op_hash) so a 1094 PREPARE reaches the
+// shared load tail; sensor-only so no nav adapter is needed
 static const std::string PKG_FLEET_TEXT = R"json({
   "schema": "de.package/2.2", "op": "shell_fleet", "role": "solo",
   "op_hash": "oh_shell", "fleet": {},
@@ -113,6 +115,72 @@ static const std::string PKG_FLEET_CAM_TEXT = R"json({
 })json";
 
 
+// MP-0492 phase 6: a fleet package whose second mission "m2" is a
+// dormant manual sensor lane - amendable while m1 runs (the active
+// mission is the only off-limits one). The candidate differs only in
+// m2's steps, the amend-mutable body.
+static const std::string PKG_AMEND_BASE = R"json({
+  "schema": "de.package/2.2", "op": "shell_amend", "role": "solo",
+  "op_hash": "oh_shell", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"},
+        {"id": "wait",   "k": "gate", "event": "sdr.signal",
+         "timeout": 600, "on_timeout": "end"},
+        {"id": "report", "k": "do",   "do": "sdr.report",
+         "timeout": 10, "on_error": "end"}
+      ]
+    },
+    "m2": {
+      "trigger": {"type": "manual"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan2",  "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
+})json";
+
+
+static const std::string PKG_AMEND_CAND = R"json({
+  "schema": "de.package/2.2", "op": "shell_amend", "role": "solo",
+  "op_hash": "oh_shell", "fleet": {},
+  "vehicle": {"type": "copter"}, "requires": [],
+  "fc_items": [],
+  "missions": {
+    "m1": {
+      "trigger": {"type": "op.start"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan",   "k": "do",   "do": "sdr.scan",
+         "with": {"f": 868000000}, "timeout": 10, "on_error": "end"},
+        {"id": "wait",   "k": "gate", "event": "sdr.signal",
+         "timeout": 600, "on_timeout": "end"},
+        {"id": "report", "k": "do",   "do": "sdr.report",
+         "timeout": 10, "on_error": "end"}
+      ]
+    },
+    "m2": {
+      "trigger": {"type": "manual"}, "sensor": true,
+      "end_state": "hold", "claims": [], "on_exit": [],
+      "steps": [
+        {"id": "scan2",  "k": "do",   "do": "sdr.scan",
+         "with": {"f": 915000000}, "timeout": 10, "on_error": "end"}
+      ]
+    }
+  },
+  "manifest": [], "events": {}, "handlers": {}
+})json";
+
+
 static bool poll (const std::function<bool()>& cond, const int timeout_ms)
 {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -136,16 +204,6 @@ static std::optional<sv_fake::RecordedSend> findInvoke (const std::string& act)
         if (it->cmd.is_object() && it->cmd.value("act", "") == act)
             return *it;
     return std::nullopt;
-}
-
-
-static bool fileContains (const std::filesystem::path& p, const std::string& needle)
-{
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    const std::string text((std::istreambuf_iterator<char>(f)),
-                           std::istreambuf_iterator<char>());
-    return text.find(needle) != std::string::npos;
 }
 
 
@@ -176,6 +234,16 @@ static Json_de packageBind ()
         (std::istreambuf_iterator<char>(f)),
         std::istreambuf_iterator<char>())); }
     catch (...) { return Json_de(); }
+}
+
+
+static bool fileContains (const std::filesystem::path& p, const std::string& needle)
+{
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    return text.find(needle) != std::string::npos;
 }
 
 
@@ -441,6 +509,145 @@ bool test_late_join_unit ()
 }
 
 
+// ---- MP-0492 phase 6: two-phase live amend on a RUNNING run
+
+// PREPARE + START the amend package, then {a:"amend"} stages the merge
+// of the dormant m2 and {a:"commit"} swaps it in - the run never leaves
+// RUNNING, a wrong commit hash refuses, and the persisted package file
+// carries the amended body afterwards
+bool test_amend_stage_and_commit ()
+{
+    std::cout << "Testing: amend stages, commit swaps a live run..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "prepare"}, {"op", "shell_amend"}, {"oh", "oh_shell"},
+        {"run", "r_amend"},
+        {"bind", Json::object({{"U_TEST", "solo"}})},
+        {"pkg", PKG_AMEND_BASE},
+        {"hash", svSha256Hex(PKG_AMEND_BASE)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("ready");
+        return r.has_value() && r->value("run", "") == "r_amend";
+    }, 3000));
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "start"}, {"run", "r_amend"}, {"start_in_ms", 0}}));
+    ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
+    ASSERT_TRUE(poll([]() { return findInvoke("scan").has_value(); }, 3000));
+
+    // amend: the candidate passes every check and stages the merge
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_amend"}, {"oh", "oh_shell"},
+        {"base", svSha256Hex(PKG_AMEND_BASE)},
+        {"pkg", PKG_AMEND_CAND},
+        {"hash", svSha256Hex(PKG_AMEND_CAND)}}));
+    std::string staged_hash;
+    ASSERT_TRUE(poll([&]()
+    {
+        const std::optional<Json_de> r = findOpReply("amended");
+        if (!r.has_value() || r->value("run", "") != "r_amend")
+            return false;
+        staged_hash = r->value("hash", "");
+        return !staged_hash.empty();
+    }, 3000));
+    // staging changed nothing - still RUNNING on the base package
+    ASSERT_TRUE(sv.isV2Running());
+    ASSERT_TRUE(!fileContains(g_dir / "de_package.json", "915000000"));
+
+    // a commit with a foreign hash refuses; the run is untouched
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "commit"}, {"run", "r_amend"}, {"hash", "sha256:bad"}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() && r->value("why", "") == "stale amend hash";
+    }, 3000));
+    ASSERT_TRUE(sv.isV2Running());
+
+    // the matching commit lands the swap
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "commit"}, {"run", "r_amend"}, {"hash", staged_hash}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("committed");
+        return r.has_value() && r->value("run", "") == "r_amend";
+    }, 3000));
+    ASSERT_TRUE(sv.isV2Running());
+    // the persisted package is the merged doc - m2 carries the new freq
+    ASSERT_TRUE(poll([]()
+    {
+        return fileContains(g_dir / "de_package.json", "915000000");
+    }, 3000));
+
+    // the package hash moved - a replay of the same amend now fails the
+    // base check, proving the swap (not just the reply) landed
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_amend"}, {"oh", "oh_shell"},
+        {"base", svSha256Hex(PKG_AMEND_BASE)},
+        {"pkg", PKG_AMEND_CAND},
+        {"hash", svSha256Hex(PKG_AMEND_CAND)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() &&
+               r->value("why", "") == "base hash mismatch";
+    }, 3000));
+    ASSERT_TRUE(sv.isV2Running());
+    return true;
+}
+
+
+// amending the ACTIVE mission refuses at the eligibility check - m1 is
+// running, so a candidate that touches it fails and stages nothing
+bool test_amend_active_mission_refused ()
+{
+    std::cout << "Testing: amend of the active mission refuses..."
+              << std::endl;
+    CSupervisor& sv = CSupervisor::getInstance();
+    {
+        std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+        sv_fake::server_sends.clear();
+    }
+    // ask STATUS for the live package hash - the commit moved it to the
+    // merged doc's hash, which is not any wire hash we sent
+    sv.onOpControl("gcs1", Json::object({{"a", "status"}}));
+    std::string cur_hash;
+    ASSERT_TRUE(poll([&]()
+    {
+        const std::optional<Json_de> r = findOpReply("status");
+        if (!r.has_value() || r->value("run", "") != "r_amend")
+            return false;
+        cur_hash = r->value("hash", "");
+        return !cur_hash.empty() && cur_hash != svSha256Hex(PKG_AMEND_BASE);
+    }, 3000));
+    // m1's scan step timeout 10 -> 20: the diff touches the active lane
+    std::string cand = PKG_AMEND_CAND;
+    const std::size_t p = cand.find("\"id\": \"scan\"");
+    ASSERT_TRUE(p != std::string::npos);
+    const std::size_t t = cand.find("\"timeout\": 10", p);
+    ASSERT_TRUE(t != std::string::npos);
+    cand.replace(t, 13, "\"timeout\": 20");
+    sv.onOpControl("gcs1", Json::object({
+        {"a", "amend"}, {"run", "r_amend"}, {"oh", "oh_shell"},
+        {"base", cur_hash},
+        {"pkg", cand}, {"hash", svSha256Hex(cand)}}));
+    ASSERT_TRUE(poll([]()
+    {
+        const std::optional<Json_de> r = findOpReply("fail");
+        return r.has_value() &&
+               r->value("why", "").find("active or on the stack") !=
+                   std::string::npos;
+    }, 3000));
+    ASSERT_TRUE(sv.isV2Running());
+    return true;
+}
+
+
 static void setupEnv ()
 {
     sv_fake::reset();
@@ -559,6 +766,73 @@ int main (int argc, char** argv)
         std::cout << "sv-shell phase5: "
                   << (g_failed == 0 ? "all passed" : "FAILURES")
                   << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0) return 1;
+        // MP-0492 phase 6 - the two-phase live amend on a RUNNING run
+        ::setenv("SV_SHELL_PHASE", "6", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
+    // phase 6 - MP-0492: amend stages the merge, commit swaps the
+    // package under a live run, refusals leave everything untouched
+    if (phase == "6")
+    {
+        g_dir = std::filesystem::temp_directory_path() /
+                ("sv_shell_amend_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::filesystem::create_directories(g_dir);
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        test_amend_stage_and_commit();
+        test_amend_active_mission_refused();
+
+        CSupervisor::getInstance().uninit();
+
+        std::cout << "sv-shell phase6: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
+        if (g_failed != 0)
+        {
+            std::filesystem::remove_all(g_dir, ec);
+            return 1;
+        }
+        // phase 7 - a de_comm restart restores the AMENDED package and
+        // the still-running run (the run file's pkg_hash must match the
+        // committed package hash or readRunFile refuses it)
+        ::setenv("SV_SHELL_DIR", g_dir.string().c_str(), 1);
+        ::setenv("SV_SHELL_PHASE", "7", 1);
+        ::execv("/proc/self/exe", argv);
+        std::cerr << "exec failed" << std::endl;
+        return 1;
+    }
+
+    // phase 7 - MP-0492: boot restore after the amend commit
+    if (phase == "7")
+    {
+        setupEnv();
+        CSupervisor::getInstance().init();
+
+        CSupervisor& sv = CSupervisor::getInstance();
+        ASSERT_TRUE(sv.isV2());
+        ASSERT_TRUE(poll([&sv]() { return sv.isV2Running(); }, 3000));
+        // the persisted package is the merged doc - the amended m2 body
+        // survived the restart, and the run file matched its hash
+        ASSERT_TRUE(fileContains(g_dir / "de_package.json", "915000000"));
+        {
+            std::lock_guard<std::mutex> lock(sv_fake::g_lock);
+            ASSERT_TRUE(sv_fake::errors.empty());
+        }
+
+        CSupervisor::getInstance().uninit();
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+
+        std::cout << "sv-shell phase7: "
+                  << (g_failed == 0 ? "all passed" : "FAILURES")
+                  << " (" << g_failed << " failed)" << std::endl;
         return g_failed == 0 ? 0 : 1;
     }
 
@@ -570,20 +844,18 @@ int main (int argc, char** argv)
     test_gate_release();
     test_stop();
 
-    if (g_failed == 0)
+    if (g_failed != 0)
     {
-        // MP-0496 phase 4 - the 1094 rebind on a bound unit
-        ::setenv("SV_SHELL_PHASE", "4", 1);
-        ::execv("/proc/self/exe", argv);
-        std::cerr << "exec failed" << std::endl;
+        CSupervisor::getInstance().uninit();
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        std::cout << "sv-shell: FAILURES (" << g_failed << " failed)"
+                  << std::endl;
         return 1;
     }
-
-    CSupervisor::getInstance().uninit();
-    std::error_code ec;
-    std::filesystem::remove_all(g_dir, ec);
-
-    std::cout << "sv-shell: " << (g_failed == 0 ? "all passed" : "FAILURES")
-              << " (" << g_failed << " failed)" << std::endl;
-    return g_failed == 0 ? 0 : 1;
+    // phase 4 - MP-0496: the 1094 rebind on a bound unit
+    ::setenv("SV_SHELL_PHASE", "4", 1);
+    ::execv("/proc/self/exe", argv);
+    std::cerr << "exec failed" << std::endl;
+    return 1;
 }

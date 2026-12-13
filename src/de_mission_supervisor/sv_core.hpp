@@ -115,6 +115,13 @@ SvNavPlan svNavPlanForSeq (const SvPackage& pkg, bool paged,
 SvNavPlan svNavPlanForSeqDynamic (const SvMission& mission,
                                   const SvLoadedSegment& loaded, int pkg_seq);
 
+/// MP-0492: the plan for an amended mission - its segment was appended
+/// by a live amend and is not on the FC layout, so it rides upload_start
+/// unless that exact segment is already loaded (paged mode after the
+/// first amended activation). fc_seq is the segment-relative seq.
+SvNavPlan svNavPlanForSeqAmended (const SvMission& mission,
+                                  const SvLoadedSegment& loaded, int pkg_seq);
+
 /// the mission whose segment gets loaded first in paged mode: the
 /// op.start mission, else the lowest-seg_start mission with a segment.
 const SvMission* svPagedStartMission (const SvPackage& pkg);
@@ -131,7 +138,8 @@ SvLoadedSegment svSegmentFor (const SvMission& mission);
  */
 Json_de svGuidedOnEnd (const SvPackage& pkg, bool paged,
                        const SvLoadedSegment& loaded, int resume_pkg_seq,
-                       std::string& note);
+                       std::string& note,
+                       const std::set<std::string>* amended = nullptr);
 
 
 // ------------------------------------------------------------------ P2-10
@@ -248,6 +256,18 @@ class CSupervisorCore
         /// NO_PACKAGE/READY/COMPLETED/STOPPED/FAULT -> READY.
         /// RUNNING/PAUSED -> rejected with an Error command.
         std::vector<SvCommand> onPackageLoaded (const SvPackage& pkg);
+
+        /// MP-0492 (LIVE-OPERATIONS §1/§4): a committed amend swaps the
+        /// package content in place while a run is live. Every run-state
+        /// field survives - run id, active mission, pause stack, latched
+        /// events, once keys, evidence; the dynamic segments re-inject at
+        /// the new static end. `appended_missions` are the ids whose FC
+        /// segment is not on the FC layout - their activations ride
+        /// upload_start for the rest of the run (m_amended_missions).
+        /// RUNNING/PAUSED only; any other engine is an Error command.
+        std::vector<SvCommand> onPackageAmended (
+                const SvPackage& pkg,
+                const std::set<std::string>& appended_missions);
 
         /// drop the package: READY/COMPLETED/STOPPED/FAULT -> NO_PACKAGE.
         std::vector<SvCommand> onPackageUnloaded ();
@@ -482,6 +502,20 @@ class CSupervisorCore
         /// status cursor resends the whole log on a new epoch
         inline uint64_t seenEpoch() const { return m_seen_epoch; }
         inline const std::vector<SvFrame>& stack() const    { return m_preemption_stack; }
+        /// MP-0492: this mission's segment is not on the FC layout - its
+        /// activation (and resume) rides upload_start for the run
+        inline bool isAmendedMission (const std::string& id) const
+        { return m_amended_missions.count(id) != 0; }
+        /// MP-0492: every amended mission id (persisted in the run file)
+        inline const std::set<std::string>& amendedMissions () const
+        { return m_amended_missions; }
+        /// MP-0492: how many leading fc_items a full-layout "load" put
+        /// on the FC - the amended tail is never part of it, so every
+        /// whole-layout "check" compares only this prefix. -1 = no
+        /// package; the boot restore overrides it from the package
+        /// file's "fc_base" (an amended package's own size is larger).
+        inline int fcLayoutCount () const { return m_fc_layout_count; }
+        inline void setFcLayoutCount (const int n) { m_fc_layout_count = n; }
         /// P2-09: a lease-guarded guided behaviour is in flight
         inline bool guidedActive() const            { return m_guided_active; }
         inline const std::string& guidedKind() const { return m_guided_kind; }
@@ -968,6 +1002,18 @@ class CSupervisorCore
         // this run - stripDynamicFromPackage() truncates back to them
         int             m_dyn_fc_base = -1;
         int             m_dyn_rows_base = -1;
+
+        // MP-0492: mission ids whose FC segment was appended by a live
+        // amend - not on the FC layout, so their activations ride
+        // upload_start (the run flips to paged on the first one). Run
+        // scoped: survives STOP/START on the same package (the FC still
+        // lacks the appended items), cleared by a package load/unload.
+        std::set<std::string> m_amended_missions;
+        // MP-0492: count of leading fc_items the FC physically holds
+        // from the last full layout load - appended amend items sit
+        // after it. Preserved across onPackageAmended, reset on
+        // load/unload, restored from the package file's "fc_base".
+        int             m_fc_layout_count = -1;
 
         std::set<std::string> m_latched_events; // D5: latched for the run
         // P4F-02: the fact store. Every accepted event lands here;

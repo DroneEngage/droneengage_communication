@@ -21,18 +21,23 @@
  *                               valid_for_s,max_launches,by,gcs}} (P4F-05)
  *   {a:"revoke_launch", run, grant:"<id>"}             (P4F-05)
  *   {a:"rebind",  run, role, from, to}                 (MP-0496 unit replace)
+ *   {a:"amend",  run, oh, base, pkg, hash}             (MP-0492 stage)
+ *   {a:"commit", run, hash}                            (MP-0492 apply)
  * Wire (unit -> GCS):
  *   {a:"ready", run, hash}   {a:"fail", run, why}   {a:"started", run}
  *   {a:"released", run, aid, index}                    (P6-07)
  *   {a:"rebound", run, role, from, to}                 (MP-0496)
  *   {a:"status", run, st, role, hash, armed}
  *   {a:"grant", run, grant:"<id>", st, why?, left_s?, uses_left?} (P4F-05)
+ *   {a:"amended", run, hash}   {a:"committed", run, hash}        (MP-0492)
  */
 
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "../de_common/helpers/json_nlohmann.hpp"
 #include "launch/sv_launch_grant.hpp"        // SvLaunchGrantRecord (P4F-05)
@@ -353,6 +358,353 @@ inline SvOpRevoke svOpParseRevoke (const Json_de& cmd)
 }
 
 // ---------------------------------------------------------------------------
+// AMEND / COMMIT (MP-0492 - LIVE-OPERATIONS.md §1/§3/§5, D-0223)
+// ---------------------------------------------------------------------------
+
+/**
+ * Two-phase live amend of a RUNNING/PAUSED run. `amend` validates the
+ * candidate package against the loaded one and stages the merged result;
+ * `commit` performs the swap. The wire `pkg` is a fresh compile of the
+ * whole operation - the unit merges it onto the package it holds
+ * (append-only fc_items/manifest, section 3) so every existing FC seq
+ * stays valid.
+ */
+struct SvOpAmend
+{
+    bool        ok = false;
+    std::string why;
+    std::string run_id;              // wire "run" - the live run id
+    std::string operation_hash;      // wire "oh" - the NEW op hash
+    std::string base_hash;           // wire "base" - package hash held now
+    std::string package_json;        // wire "pkg" - canonical package text
+    std::string package_hash;        // wire "hash" - sha256 hex of pkg bytes
+};
+
+inline SvOpAmend svOpParseAmend (const Json_de& cmd)
+{
+    SvOpAmend r;
+    const auto req = [&](const char* k) -> bool {
+        return cmd.contains(k) && cmd[k].is_string() &&
+               !cmd[k].get<std::string>().empty();
+    };
+    if (!req("run") || !req("oh") || !req("base") ||
+        !req("pkg") || !req("hash"))
+    {
+        r.why = "amend needs run, oh, base, pkg and hash";
+        return r;
+    }
+    r.run_id         = cmd["run"].get<std::string>();
+    r.operation_hash = cmd["oh"].get<std::string>();
+    r.base_hash      = cmd["base"].get<std::string>();
+    r.package_json   = cmd["pkg"].get<std::string>();
+    r.package_hash   = cmd["hash"].get<std::string>();
+    r.ok = true;
+    return r;
+}
+
+struct SvOpCommit
+{
+    bool        ok = false;
+    std::string why;
+    std::string run_id;              // wire "run"
+    std::string hash;                // wire "hash" - the staged merged hash
+};
+
+inline SvOpCommit svOpParseCommit (const Json_de& cmd)
+{
+    SvOpCommit r;
+    const auto req = [&](const char* k) -> bool {
+        return cmd.contains(k) && cmd[k].is_string() &&
+               !cmd[k].get<std::string>().empty();
+    };
+    if (!req("run") || !req("hash"))
+    {
+        r.why = "commit needs run and hash";
+        return r;
+    }
+    r.run_id = cmd["run"].get<std::string>();
+    r.hash   = cmd["hash"].get<std::string>();
+    r.ok = true;
+    return r;
+}
+
+// ---- the safe-subset merge (section 3) ------------------------------------
+//
+// Top-level keys an amend may differ on; every other key must be
+// value-identical between the held package and the candidate.
+inline bool svAmendTopKeyMutable (const std::string& k)
+{
+    return k == "op" || k == "hash" || k == "op_hash" ||
+           k == "missions" || k == "manifest" || k == "fc_items";
+}
+
+// mission keys an amend may differ on (body/end_state/backstop/sensor
+// steps); trigger/priority/once_per/sensor and anything unknown is
+// identity - a change there is refused for EVERY mission, live or not.
+inline bool svAmendMissionKeyMutable (const std::string& k)
+{
+    return k == "segment" || k == "end_state" || k == "end_backstop" ||
+           k == "repeat_min_s" || k == "claims" || k == "on_exit" ||
+           k == "steps";
+}
+
+inline const Json_de svAmendJsonMember (const Json_de& j, const std::string& k)
+{
+    return (j.is_object() && j.contains(k)) ? j[k] : Json_de(nullptr);
+}
+
+// a mission's FC segment as {start,end}; false when absent/malformed
+inline bool svAmendSegRange (const Json_de& m, int& start, int& end)
+{
+    start = end = -1;
+    if (!m.is_object()) return false;
+    const Json_de s = svAmendJsonMember(m, "segment");
+    if (!s.is_object()) return false;
+    const Json_de js = svAmendJsonMember(s, "start");
+    const Json_de je = svAmendJsonMember(s, "end");
+    if (!js.is_number_integer() || !je.is_number_integer()) return false;
+    start = js.get<int>();
+    end   = je.get<int>();
+    return start >= 1 && end >= start;
+}
+
+// fc_items are 0-based; package seq s is fc_items[s-1]
+inline Json_de svAmendFcSlice (const Json_de& fc_items, const int start,
+                              const int end)
+{
+    Json_de out = Json_de::array();
+    if (!fc_items.is_array() || start < 1) return out;
+    for (int s = start; s <= end && s <= (int) fc_items.size(); ++s)
+        out.push_back(fc_items[s - 1]);
+    return out;
+}
+
+struct SvAmendMerge
+{
+    bool        ok = false;
+    std::string why;
+    Json_de     doc;                       // the merged package document
+    std::set<std::string> amended;         // missions whose content changed
+    std::set<std::string> appended;        // subset that gained appended FC items
+};
+
+/**
+ * Merge the candidate package `new_j` onto the held package `old_j`
+ * (both already parsed package documents). The result keeps every
+ * base-layout fc_items/manifest entry valid: unchanged missions keep
+ * their segment range and rows are re-anchored, amended missions get
+ * their new items appended at the tail with seg_start/seg_end repointed
+ * and their manifest rows remapped. Anything outside the section-3 safe
+ * subset is a refusal - the caller replies {a:"fail"} and nothing changes.
+ */
+inline SvAmendMerge svAmendMergePackages (const Json_de& old_j,
+                                          const Json_de& new_j)
+{
+    SvAmendMerge r;
+    auto refuse = [&r](const std::string& why) { r.why = why; return r; };
+
+    if (!old_j.is_object() || !new_j.is_object())
+        return refuse("packages must be JSON objects");
+    const Json_de old_fc = svAmendJsonMember(old_j, "fc_items");
+    const Json_de new_fc = svAmendJsonMember(new_j, "fc_items");
+    const Json_de old_mf = svAmendJsonMember(old_j, "missions");
+    const Json_de new_mf = svAmendJsonMember(new_j, "missions");
+    const Json_de old_mn = svAmendJsonMember(old_j, "manifest");
+    const Json_de new_mn = svAmendJsonMember(new_j, "manifest");
+    if (!old_fc.is_array() || !new_fc.is_array() ||
+        !old_mf.is_object() || !new_mf.is_object() ||
+        !old_mn.is_array() || !new_mn.is_array())
+        return refuse("package is missing fc_items/missions/manifest");
+
+    // 1. refused top-level fields must be value-identical
+    {
+        std::set<std::string> keys;
+        for (auto it = old_j.begin(); it != old_j.end(); ++it) keys.insert(it.key());
+        for (auto it = new_j.begin(); it != new_j.end(); ++it) keys.insert(it.key());
+        for (const std::string& k : keys)
+        {
+            if (svAmendTopKeyMutable(k)) continue;
+            if (svAmendJsonMember(old_j, k) != svAmendJsonMember(new_j, k))
+                return refuse("field '" + k + "' cannot be amended");
+        }
+    }
+
+    // 2. the mission id set is fixed - add/remove/rename is refused
+    for (auto it = old_mf.begin(); it != old_mf.end(); ++it)
+        if (!new_mf.contains(it.key()))
+            return refuse("mission '" + it.key() + "' removed");
+    for (auto it = new_mf.begin(); it != new_mf.end(); ++it)
+        if (!old_mf.contains(it.key()))
+            return refuse("mission '" + it.key() + "' added");
+
+    // 3. per-mission diff + appended-range assignment (new-doc order)
+    struct MissionPlan
+    {
+        bool body_changed  = false;
+        bool items_changed = false;
+        int  new_seg_start = -1, new_seg_end = -1;    // range in new_j
+        int  merged_seg_start = -1, merged_seg_end = -1;
+    };
+    std::map<std::string, MissionPlan> plans;
+    int append_next = (int) old_fc.size() + 1;
+    for (auto it = new_mf.begin(); it != new_mf.end(); ++it)
+    {
+        const std::string& id = it.key();
+        const Json_de& om = old_mf[id];
+        const Json_de& nm = it.value();
+        if (!om.is_object() || !nm.is_object())
+            return refuse("mission '" + id + "' is not an object");
+        MissionPlan& pl = plans[id];
+
+        // identity fields: every key but the amend-mutable ones
+        {
+            std::set<std::string> keys;
+            for (auto k = om.begin(); k != om.end(); ++k) keys.insert(k.key());
+            for (auto k = nm.begin(); k != nm.end(); ++k) keys.insert(k.key());
+            for (const std::string& k : keys)
+            {
+                if (svAmendMissionKeyMutable(k)) continue;
+                if (svAmendJsonMember(om, k) != svAmendJsonMember(nm, k))
+                    return refuse("mission '" + id + "' field '" + k +
+                                  "' cannot be amended");
+            }
+        }
+
+        int os = -1, oe = -1, ns = -1, ne = -1;
+        const bool oseg = svAmendSegRange(om, os, oe);
+        const bool nseg = svAmendSegRange(nm, ns, ne);
+        // gaining or losing the FC segment is structural - the safe
+        // subset only re-points an existing segment's items
+        if (oseg != nseg)
+            return refuse("mission '" + id +
+                          "' cannot gain or lose its segment");
+        pl.new_seg_start = ns;
+        pl.new_seg_end   = ne;
+        const Json_de oitems = oseg ? svAmendFcSlice(old_fc, os, oe)
+                                    : Json_de::array();
+        const Json_de nitems = nseg ? svAmendFcSlice(new_fc, ns, ne)
+                                    : Json_de::array();
+        pl.items_changed = (oitems != nitems);
+        for (const char* k : {"end_state", "end_backstop", "repeat_min_s",
+                              "claims", "on_exit", "steps"})
+        {
+            if (svAmendJsonMember(om, k) != svAmendJsonMember(nm, k))
+            {
+                pl.body_changed = true;
+                break;
+            }
+        }
+        if (pl.items_changed && nseg)
+        {
+            pl.merged_seg_start = append_next;
+            pl.merged_seg_end   = append_next + (int) nitems.size() - 1;
+            append_next += (int) nitems.size();
+        }
+        else if (oseg)
+        {
+            // identical items keep the base-layout range
+            pl.merged_seg_start = os;
+            pl.merged_seg_end   = oe;
+        }
+        else if (nseg)
+        {
+            return refuse("mission '" + id + "' segment cannot be mapped");
+        }
+    }
+
+    // 4. merged fc_items: the base layout verbatim, then each amended
+    //    mission's new segment items in new-doc mission order
+    Json_de merged_fc = old_fc;
+    Json_de merged_missions = Json_de::object();
+    for (auto it = new_mf.begin(); it != new_mf.end(); ++it)
+    {
+        const std::string& id = it.key();
+        const Json_de& nm = it.value();
+        const Json_de& om = old_mf[id];
+        const MissionPlan& pl = plans[id];
+        Json_de mm = nm;
+        if (pl.items_changed && pl.merged_seg_start >= 1)
+        {
+            for (const Json_de& item :
+                 svAmendFcSlice(new_fc, pl.new_seg_start, pl.new_seg_end))
+                merged_fc.push_back(item);
+            mm["segment"] = {{"start", pl.merged_seg_start},
+                             {"end",   pl.merged_seg_end}};
+        }
+        else if (om.contains("segment"))
+        {
+            mm["segment"] = om["segment"];
+        }
+        else
+        {
+            mm.erase("segment");
+        }
+        merged_missions[id] = mm;
+    }
+
+    // 5. manifest rows: the candidate's rows re-anchored into merged seq
+    //    space (new-doc seq -> merged-doc seq per owning mission)
+    std::map<std::string, int> row_delta;
+    for (const auto& kv : plans)
+    {
+        int d = 0;
+        if (kv.second.merged_seg_start >= 1 && kv.second.new_seg_start >= 1)
+            d = kv.second.merged_seg_start - kv.second.new_seg_start;
+        row_delta[kv.first] = d;
+    }
+    Json_de merged_manifest = Json_de::array();
+    for (const Json_de& row : new_mn)
+    {
+        if (!row.is_object()) { merged_manifest.push_back(row); continue; }
+        Json_de rr = row;
+        const int d = row_delta.count(rr.value("mission", ""))
+                    ? row_delta[rr.value("mission", "")] : 0;
+        if (d != 0)
+        {
+            if (rr.contains("seq") && rr["seq"].is_number_integer())
+                rr["seq"] = rr["seq"].get<int>() + d;
+            if (rr.contains("at_seq") && rr["at_seq"].is_number_integer())
+                rr["at_seq"] = rr["at_seq"].get<int>() + d;
+        }
+        merged_manifest.push_back(rr);
+    }
+
+    // 6. a row-level change marks the mission amended too (gate timeouts
+    //    and action rows live in the manifest, not the mission body)
+    std::map<std::string, std::vector<std::string>> old_rows, new_rows;
+    for (const Json_de& row : old_mn)
+        if (row.is_object())
+            old_rows[row.value("mission", "")].push_back(row.dump());
+    for (const Json_de& row : merged_manifest)
+        if (row.is_object())
+            new_rows[row.value("mission", "")].push_back(row.dump());
+    for (auto& kv : old_rows) std::sort(kv.second.begin(), kv.second.end());
+    for (auto& kv : new_rows) std::sort(kv.second.begin(), kv.second.end());
+
+    for (const auto& kv : plans)
+    {
+        const std::string& id = kv.first;
+        const MissionPlan& pl = kv.second;
+        if (!(pl.body_changed || pl.items_changed ||
+              old_rows[id] != new_rows[id]))
+            continue;
+        r.amended.insert(id);
+        if (pl.items_changed && pl.merged_seg_start >= 1)
+            r.appended.insert(id);
+    }
+    if (r.amended.empty())
+        return refuse("amend changes nothing");
+
+    Json_de doc = new_j;
+    doc["fc_items"] = merged_fc;
+    doc["missions"] = merged_missions;
+    doc["manifest"] = merged_manifest;
+    r.doc = doc;
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
 // MP-0496: rebind - replace one bound party inside a live run
 // ---------------------------------------------------------------------------
 
@@ -482,6 +834,21 @@ inline Json_de svOpReplyGrant (const std::string& run,
     if (left_s >= 0)  j["left_s"] = left_s;
     if (uses_left >= 0) j["uses_left"] = uses_left;
     return j;
+}
+
+/**
+ * MP-0492: `hash` on "amended"/"committed" is the MERGED package hash
+ * (sha256 of the merged document the unit will fly) - the GCS echoes it
+ * back in {a:"commit", run, hash}.
+ */
+inline Json_de svOpReplyAmended (const std::string& run, const std::string& hash)
+{
+    return Json_de{{"a", "amended"}, {"run", run}, {"hash", hash}};
+}
+
+inline Json_de svOpReplyCommitted (const std::string& run, const std::string& hash)
+{
+    return Json_de{{"a", "committed"}, {"run", run}, {"hash", hash}};
 }
 
 } // namespace mission_supervisor

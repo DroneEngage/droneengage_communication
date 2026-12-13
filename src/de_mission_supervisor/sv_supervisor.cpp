@@ -409,6 +409,12 @@ void CSupervisor::loadPackageFileAtBoot ()
                 m_core.setPagedUploads(true);
             }
             cmds = m_core.onPackageLoaded(pkg);
+            // MP-0492: the persisted doc is the amend merge's "old"
+            // side; fc_base bounds whole-layout checks to the FC-held
+            // prefix (an amended package is larger than what the FC has)
+            m_package_doc_text = pkg_text;
+            if (stored.contains("fc_base") && stored["fc_base"].is_number())
+                m_core.setFcLayoutCount(stored["fc_base"].get<int>());
             bindSensorLane();
             // P4A-04: fresh bus for the package; a live run file's
             // bus_seq survives so a reboot never reuses sequence numbers
@@ -683,7 +689,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
         std::lock_guard<std::recursive_mutex> lock(m_lock);
         m_package_file_guard.begin(m_core.hasPackage());
     }
-    persistPackage(pkg_text, hash);
+    persistPackage(pkg_text, hash, (int) pkg.fc_items.size());
     {
         // P2-11: a new package replaces the run context - an armed boot
         // re-sync is stale now (a pending restart re-check is too)
@@ -716,6 +722,7 @@ void CSupervisor::loadPackageValidated (SvPackage& pkg, const std::string& pkg_t
         {
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             cmds = m_core.onPackageLoaded(pkg);
+            m_package_doc_text = pkg_text;      // MP-0492
             m_package_file_guard.commit();
             bindSensorLane();
             m_bus.resetAll();       // P4A-04: fresh bus for a new package
@@ -783,6 +790,17 @@ Json_de CSupervisor::fcItemsJson (const SvPackage& pkg, const int first_seq,
                                                 it.params[4], it.params[5], it.params[6]})}});
     }
     return items;
+}
+
+
+int CSupervisor::fcLayoutLastSeq () const
+{
+    // MP-0492: the FC holds only the prefix a full "load" wrote -
+    // appended amend items (and dynamic segments) sit past it. A
+    // whole-layout "check" must not compare them.
+    const int n = (int) m_core.package().fc_items.size();
+    const int l = m_core.fcLayoutCount();
+    return (l > 0 && l < n) ? l : n;
 }
 
 
@@ -962,7 +980,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             std::lock_guard<std::recursive_mutex> lock(m_lock);
             const SvPackage& pkg = m_core.package();
             if (!m_paged)
-                items = fcItemsJson(pkg, 1, (int) pkg.fc_items.size());
+                items = fcItemsJson(pkg, 1, fcLayoutLastSeq());
             else if (m_loaded_segment.valid)
                 items = fcItemsJson(pkg, m_loaded_segment.start, m_loaded_segment.end);
         }
@@ -1087,6 +1105,7 @@ void CSupervisor::onSupervisorAction (const std::string& sender, const Json_de& 
             factsResetLocked();         // P4F-03: coverage + sync too
             approvalResetLocked();      // P4B-09 pending approvals die with it
             opResetLocked();            // P4A-09: the binding/sched too
+            m_package_doc_text.clear(); // MP-0492
         }
         // don't drop the persisted package if the unload was rejected -
         // a RUNNING engine still owns it and expects it back after reboot.
@@ -1322,6 +1341,7 @@ void CSupervisor::onFcMissionChanged (const Json_de& ms)
             factsResetLocked();         // P4F-03: coverage + sync too
             approvalResetLocked();      // P4B-09 pending approvals die with it
                 opResetLocked();            // P4A-09: binding/sched too
+                m_package_doc_text.clear(); // MP-0492
                 m_resync.active = false;
                 m_nav_recheck.active = false;
                 unloaded = true;
@@ -1538,6 +1558,7 @@ void CSupervisor::onNavStatus (const Json_de& ms)
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     cmds = m_core.onPackageLoaded(pkg);
+                    m_package_doc_text = pkg_text;  // MP-0492
                     m_package_file_guard.commit();
                     bindSensorLane();
                     m_bus.resetAll();   // P4A-04: fresh bus for a new package
@@ -2202,6 +2223,7 @@ bool CSupervisor::shouldBlockServerMessage (const int message_type,
         factsResetLocked();         // P4F-03: coverage + sync too
         approvalResetLocked();      // P4B-09 pending approvals die with it
         opResetLocked();            // P4A-09: binding/sched die with it
+        m_package_doc_text.clear(); // MP-0492
         m_resync.active = false;    // P2-11
         m_nav_recheck.active = false;
     }
@@ -2578,12 +2600,21 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     // P4B-04: a dynamic mission never lives on the FC
                     // layout - it rides upload_start unless that exact
-                    // instance is already loaded
+                    // instance is already loaded. MP-0492: an amended
+                    // mission's appended segment is off the FC layout
+                    // the same way.
                     const SvMission* tgt_m =
                         m_core.package().missionOfSeq(c.seq);
+                    const bool tgt_dynamic =
+                        (tgt_m != nullptr && tgt_m->is_dynamic);
+                    const bool tgt_amended =
+                        (tgt_m != nullptr && !tgt_dynamic &&
+                         m_core.isAmendedMission(tgt_m->id));
                     const SvNavPlan plan =
-                        (tgt_m != nullptr && tgt_m->is_dynamic)
+                        tgt_dynamic
                       ? svNavPlanForSeqDynamic(*tgt_m, m_loaded_segment, c.seq)
+                      : tgt_amended
+                      ? svNavPlanForSeqAmended(*tgt_m, m_loaded_segment, c.seq)
                       : svNavPlanForSeq(m_core.package(), m_paged,
                                         m_loaded_segment, c.seq);
                     if (plan.upload)
@@ -2593,18 +2624,26 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                                             nowMs() + SV_LOAD_TIMEOUT_MS};
                         // P4B-04 §5: the first dynamic segment flips the
                         // run to paged mode - every later activation
-                        // (static or dynamic) rides upload_start too
-                        if (plan.mission->is_dynamic && !m_paged)
+                        // (static or dynamic) rides upload_start too.
+                        // MP-0492: the first amended activation does the
+                        // same - the FC then holds only that segment.
+                        if ((plan.mission->is_dynamic || tgt_amended) &&
+                            !m_paged)
                         {
                             m_paged = true;
                             m_core.setPagedUploads(true);
-                            journalAppend("first dynamic segment - run is now paged");
+                            journalAppend(std::string(
+                                plan.mission->is_dynamic ? "first dynamic"
+                                : "first amended") +
+                                " segment - run is now paged");
                         }
                         // P2-10: the adapter holds LOITER/BRAKE during the
                         // upload - those mode reports are expected
                         m_core.noteUploadStartInFlight();
                         journalAppend(std::string(plan.mission->is_dynamic
-                                                  ? "dynamic" : "paged") +
+                                                  ? "dynamic"
+                                                  : tgt_amended ? "amended"
+                                                  : "paged") +
                                       " upload_start: mission " +
                                       plan.mission->id + " seqs " +
                                       std::to_string(plan.mission->seg_start) + "-" +
@@ -2686,7 +2725,8 @@ void CSupervisor::execCommands (const std::vector<SvCommand>& cmds)
                     std::lock_guard<std::recursive_mutex> lock(m_lock);
                     std::string note;
                     Json_de on_end = svGuidedOnEnd(m_core.package(), m_paged,
-                                                   m_loaded_segment, c.on_end_seq, note);
+                                                   m_loaded_segment, c.on_end_seq, note,
+                                                   &m_core.amendedMissions());
                     if (!note.empty())
                         journalAppend("guided on_end: " + note);
                     if (!on_end.is_object())

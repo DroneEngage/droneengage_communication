@@ -238,6 +238,9 @@ struct SvKeptTrigger
 {
     bool        manual = false;   ///< cause is a mission/template id
     std::string cause;            ///< event name, or mission/template id
+    std::string mission;          ///< MP-0500: the candidate id (mission
+                                  ///< or template) the trigger was kept
+                                  ///< for - the on_busy 'replace' match
     SvEventSeen seen;             ///< the detection (has_seen only)
     bool        has_seen = false;
 };
@@ -759,10 +762,13 @@ class CSupervisorCore
         /// next drain. Runs only while the engine is RUNNING.
         void drainKeptTriggers (const int64_t now_ms, std::vector<SvCommand>& cmds);
         /// MP-0466 (D11b): keep a suppressed trigger for the next
-        /// lane-free re-evaluation (bounded: SV_KEPT_TRIGGER_MAX, FIFO)
+        /// lane-free re-evaluation (bounded: SV_KEPT_TRIGGER_MAX, FIFO).
+        /// MP-0500: the candidate's on_busy policy gates the keep -
+        /// DROP journals and returns, REPLACE supersedes the kept
+        /// entries of the same mission/template id first
         void keepTrigger (const std::string& cause, const bool manual,
                           const Json_de& ctx, const std::string& cand_id,
-                          const std::string& why,
+                          const SvOnBusy on_busy, const std::string& why,
                           std::vector<SvCommand>& cmds);
         /// the FC reported current == the awaited segment start: the
         /// activation is confirmed (clears the deadline; a guided-end

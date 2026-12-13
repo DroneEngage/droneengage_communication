@@ -55,6 +55,16 @@ enum class SvTriggerType
     EVENT
 };
 
+/// MP-0500: the package mission's optional on_busy field - what a
+/// trigger for this mission does while the mission lane is busy
+/// (the MP-0466 kept-trigger path). Absent parses as QUEUE.
+enum class SvOnBusy
+{
+    QUEUE,      // keep it in the bounded FIFO (today's behaviour)
+    DROP,       // discard it, journal the drop
+    REPLACE     // keep only the newest kept trigger for this mission
+};
+
 inline const char* svEngineStateName (const SvEngineState s)
 {
     switch (s)
@@ -285,6 +295,7 @@ struct SvMission
     std::string id;
     SvTrigger trigger;
     int priority = 0;
+    SvOnBusy on_busy = SvOnBusy::QUEUE;   // MP-0500: busy-lane policy
     // inclusive seq range; -1/-1 when the mission has no FC segment
     // (upload-on-activate, P2-08)
     int seg_start = -1;
@@ -337,6 +348,7 @@ struct SvTemplate
     std::string id;
     SvTrigger   trigger;            // event trigger (+when/once_per)
     int         priority = 0;
+    SvOnBusy    on_busy = SvOnBusy::QUEUE;  // MP-0500: busy-lane policy
     std::vector<std::string> precheck;   // "${…}" expressions, all must be true
     Json_de     approval;           // "auto" | "operator" | {auto_with_veto}
     Json_de     allocate;           // verbatim (P4B-05 - unused here)

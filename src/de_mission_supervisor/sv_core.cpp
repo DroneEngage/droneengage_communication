@@ -3093,13 +3093,41 @@ static bool svEventSeenFromCtx (const Json_de& ctx, SvEventSeen& out)
 
 void CSupervisorCore::keepTrigger (const std::string& cause, const bool manual,
                                    const Json_de& ctx, const std::string& cand_id,
+                                   const SvOnBusy on_busy,
                                    const std::string& why,
                                    std::vector<SvCommand>& cmds)
 {
+    // MP-0500: the candidate's on_busy policy gates the keep. 'drop'
+    // discards the trigger while the lane is busy; 'replace' keeps only
+    // the newest kept trigger for this mission/template id - an older
+    // kept entry for it is superseded before the new one queues.
+    if (on_busy == SvOnBusy::DROP)
+    {
+        cmds.push_back(SvCommand::journal("trigger " + cause + " for " +
+                                          cand_id + " dropped (on_busy drop)"));
+        return;
+    }
     SvKeptTrigger k;
     k.manual   = manual;
     k.cause    = cause;
+    k.mission  = cand_id;
     k.has_seen = !manual && svEventSeenFromCtx(ctx, k.seen);
+    if (on_busy == SvOnBusy::REPLACE)
+    {
+        for (auto it = m_kept_triggers.begin(); it != m_kept_triggers.end(); )
+        {
+            if (it->mission == cand_id)
+            {
+                cmds.push_back(SvCommand::journal("replaced kept trigger " +
+                                                  it->cause + " for " +
+                                                  cand_id +
+                                                  " (on_busy replace)"));
+                it = m_kept_triggers.erase(it);
+            }
+            else
+                ++it;
+        }
+    }
     // a resend of a detection that is already queued adds nothing - same
     // cause, same envelope id. An entry without an envelope id cannot be
     // proven the same detection, so it always keeps (the queue cap is
@@ -3177,6 +3205,9 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     const char* reason = manual ? "manual" : "trigger";
     const std::string cand_id = (cand.mission != nullptr) ? cand.mission->id
                                                           : cand.tmpl->id;
+    // MP-0500: the candidate's on_busy policy gates every keep below
+    const SvOnBusy cand_on_busy = (cand.mission != nullptr)
+                                ? cand.mission->on_busy : cand.tmpl->on_busy;
 
     // P4B-07: sep_policy "block_new" - a fresh SEP_ALERT refuses new
     // activations for 30 s; the trigger is refused, never consumed (it
@@ -3250,7 +3281,7 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // second trigger)
     if (m_mission_state == SvMissionState::ACTIVATING)
     {
-        keepTrigger(cause, manual, ctx, cand_id,
+        keepTrigger(cause, manual, ctx, cand_id, cand_on_busy,
                     "activation in progress", cmds);
         return;
     }
@@ -3330,7 +3361,7 @@ void CSupervisorCore::maybeActivate (const SvTrigCandidate& cand, const std::str
     // active mission ends or a higher winner frees the lane
     if (cand.priority <= cur_prio)
     {
-        keepTrigger(cause, manual, ctx, cand_id,
+        keepTrigger(cause, manual, ctx, cand_id, cand_on_busy,
                     "priority " + std::to_string(cand.priority) +
                     " <= active " + std::to_string(cur_prio), cmds);
         return;

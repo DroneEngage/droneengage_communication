@@ -689,6 +689,66 @@ bool test_perceive_package ()
 }
 
 
+// MP-0500: the optional mission/template on_busy field - absent is
+// 'queue', the three known values parse, anything else fails with the
+// mission path
+bool test_on_busy_package ()
+{
+    std::cout << "Testing: on_busy parses on missions and templates..."
+              << std::endl;
+
+    // absent -> QUEUE (today's behaviour, packages unchanged)
+    SvPackage pkg = svPackageFromJson(Json::parse(TEST_PKG));
+    ASSERT_TRUE(pkg.missions.at("m").on_busy == SvOnBusy::QUEUE);
+
+    for (const char* v : {"queue", "drop", "replace"})
+    {
+        Json j = Json::parse(TEST_PKG);
+        j["missions"]["m"]["on_busy"] = v;
+        SvPackage p = svPackageFromJson(j);
+        const SvOnBusy want = std::string(v) == "drop"    ? SvOnBusy::DROP
+                           : std::string(v) == "replace" ? SvOnBusy::REPLACE
+                                                        : SvOnBusy::QUEUE;
+        ASSERT_TRUE(p.missions.at("m").on_busy == want);
+    }
+
+    // a template carries the same field (2.4 allows a templates object)
+    {
+        Json j = Json::parse(TEST_PKG_CLASSES);
+        j["templates"] = {{"t1", {
+            {"trigger", {{"type", "event"}, {"event", "ev.t"}}},
+            {"on_busy", "replace"},
+            {"gen", {{"type", "orbit"}, {"params", Json::object()}}}
+        }}};
+        SvPackage p = svPackageFromJson(j);
+        ASSERT_TRUE(p.templates.at("t1").on_busy == SvOnBusy::REPLACE);
+    }
+
+    // an unknown value fails the parse naming the mission path
+    for (const char* mut : {"bad_value", "not_string"})
+    {
+        try
+        {
+            Json j = Json::parse(TEST_PKG);
+            if (std::string(mut) == "bad_value")
+                j["missions"]["m"]["on_busy"] = "shout";
+            else
+                j["missions"]["m"]["on_busy"] = 7;
+            svPackageFromJson(j);
+            ASSERT_TRUE(false);          // did not throw
+        }
+        catch (const std::invalid_argument& e)
+        {
+            ASSERT_TRUE(std::string(e.what()).find("missions.m")
+                        != std::string::npos);
+        }
+    }
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 // MP-0508: the autopilot gate helpers behind the package-load refusal
 bool test_autopilot_gate ()
 {
@@ -734,6 +794,7 @@ int main ()
     if (!test_sensor_package_rejects()) return 1;
     if (!test_classes_package())    return 1;
     if (!test_perceive_package())   return 1;
+    if (!test_on_busy_package())    return 1;
     if (!test_persisted_shape())    return 1;
     if (!test_launch_envelope_fixture()) return 1;
 

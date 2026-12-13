@@ -55,6 +55,21 @@ std::string optString (const Json_de& j, const char* key, const std::string& dfl
     return j[key].get<std::string>();
 }
 
+// MP-0500: the optional on_busy field - absent is 'queue'; an unknown
+// value fails the parse with the mission/template path
+SvOnBusy optOnBusy (const Json_de& j, const std::string& path)
+{
+    if (!j.contains("on_busy")) return SvOnBusy::QUEUE;
+    if (!j["on_busy"].is_string())
+        fail(path, "'on_busy' must be a string");
+    const std::string v = j["on_busy"].get<std::string>();
+    if (v == "queue")    return SvOnBusy::QUEUE;
+    if (v == "drop")     return SvOnBusy::DROP;
+    if (v == "replace")  return SvOnBusy::REPLACE;
+    fail(path, "unknown on_busy '" + v + "'");
+    return SvOnBusy::QUEUE;
+}
+
 } // namespace
 
 
@@ -389,6 +404,7 @@ static SvMission parseMission (const Json_de& j, const std::string& id)
         fail(path, "missing object 'trigger'");
     m.trigger = parseTrigger(j["trigger"], path + ".trigger");
     m.priority = optInt(j, "priority", 0);
+    m.on_busy = optOnBusy(j, path);
     if (j.contains("segment") && j["segment"].is_object())
     {
         const Json_de& s = j["segment"];
@@ -512,6 +528,7 @@ static SvTemplate parseTemplate (const Json_de& j, const std::string& id)
         fail(path, "missing object 'trigger'");
     t.trigger = parseTrigger(j["trigger"], path + ".trigger");
     t.priority = optInt(j, "priority", 0);
+    t.on_busy = optOnBusy(j, path);
     if (j.contains("precheck") && j["precheck"].is_array())
         for (const Json_de& e : j["precheck"])
         {

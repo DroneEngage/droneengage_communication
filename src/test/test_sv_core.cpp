@@ -2202,6 +2202,121 @@ bool test_d11b_kept_dedup_same_envelope ()
 }
 
 
+// MP-0500: start a P207 run with one mission's on_busy field set
+static int startOnBusyRun (CSupervisorCore& sv, const char* mission_id,
+                           const char* on_busy)
+{
+    Json j = Json::parse(TEST_PACKAGE_P207);
+    j["missions"][mission_id]["on_busy"] = on_busy;
+    sv.onPackageLoaded(svPackageFromJson(j));
+    const std::vector<SvCommand> cmds = sv.onStart("run-1", 1000);
+    int nav_id = -1;
+    for (const SvCommand& c : cmds)
+        if (c.kind == SvCmdKind::NAV_GOTO) nav_id = c.nav_id;
+    return nav_id;
+}
+
+
+// MP-0500: on_busy 'drop' - a trigger for the mission while the lane is
+// busy is discarded with one journal line; it is not kept and never
+// runs. Other missions keep today's queue behaviour.
+bool test_mp0500_on_busy_drop ()
+{
+    std::cout << "Testing: on_busy drop discards a busy-lane trigger..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startOnBusyRun(sv, "lo", "drop");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    // while ACTIVATING: lo drops, hi (queue default) still keeps
+    std::vector<SvCommand> cmds = sv.onEvent("ev.lo", Json::object(), "", 100);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds,
+                "trigger ev.lo for lo dropped (on_busy drop)"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "for lo kept"));
+
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 110);
+    ASSERT_TRUE(hasJournalContaining(cmds, "for hi kept (activation in progress)"));
+
+    // the kept hi wins the lane on the activation result; the dropped
+    // lo trigger leaves no trace in the drain
+    cmds = sv.onNavResult(nav_id, true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "by hi"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "ev.lo"));
+
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    cmds = sv.onNavResult(go->nav_id, true, "", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi active"));
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+
+    // the priority-keep path drops it too: lo (5) does not outrank the
+    // active hi (20), and on_busy drop refuses the keep
+    cmds = sv.onEvent("ev.lo", Json::object(), "", 500);
+    ASSERT_EQ(countKind(cmds, SvCmdKind::NAV_GOTO), 0);
+    ASSERT_TRUE(hasJournalContaining(cmds,
+                "trigger ev.lo for lo dropped (on_busy drop)"));
+    ASSERT_FALSE(hasJournalContaining(cmds, "for lo kept"));
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
+// MP-0500: on_busy 'replace' - while the lane is busy only the newest
+// kept trigger for the mission survives; the older detection's envelope
+// id is superseded and the newer one is what runs.
+bool test_mp0500_on_busy_replace ()
+{
+    std::cout << "Testing: on_busy replace keeps only the newest trigger..."
+              << std::endl;
+
+    CSupervisorCore sv;
+    const int nav_id = startOnBusyRun(sv, "hi", "replace");
+    ASSERT_TRUE(sv.missionState() == SvMissionState::ACTIVATING);
+
+    SvEventMeta m1;  m1.id = "env-1";
+    SvEventMeta m2;  m2.id = "env-2";
+
+    std::vector<SvCommand> cmds =
+        sv.onEvent("ev.hi", Json::object(), "", 100, m1);
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+
+    // the second detection of the same mission replaces the first
+    cmds = sv.onEvent("ev.hi", Json::object(), "", 110, m2);
+    ASSERT_TRUE(hasJournalContaining(cmds,
+                "replaced kept trigger ev.hi for hi (on_busy replace)"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "kept (activation in progress)"));
+
+    // main's goto lands -> the drain re-evaluates the single kept entry:
+    // hi wins and the firing envelope is env-2, never env-1
+    cmds = sv.onNavResult(nav_id, true, "", 300);
+    ASSERT_TRUE(hasJournalContaining(cmds, "preempted main"));
+    ASSERT_TRUE(hasJournalContaining(cmds, "by hi"));
+    int n_env1 = 0, n_env2 = 0;
+    for (const SvCommand& c : cmds)
+    {
+        if (c.kind != SvCmdKind::JOURNAL) continue;
+        if (c.text.find("env-1") != std::string::npos) ++n_env1;
+        if (c.text.find("env-2") != std::string::npos) ++n_env2;
+    }
+    ASSERT_EQ(n_env1, 0);
+    ASSERT_TRUE(n_env2 > 0);
+
+    const SvCommand* go = findCmd(cmds, SvCmdKind::NAV_GOTO);
+    ASSERT_TRUE(go != nullptr);
+    ASSERT_EQ(go->seq, 11);                  // hi's segment start
+    cmds = sv.onNavResult(go->nav_id, true, "", 400);
+    ASSERT_TRUE(hasJournalContaining(cmds, "mission hi active"));
+    ASSERT_EQ(sv.activeMissionId(), "hi");
+
+    std::cout << "passed" << std::endl;
+    return true;
+}
+
+
 bool test_p207_contingency_clears_stack ()
 {
     std::cout << "Testing: preempting mission ends in contingency -> stack cleared..." << std::endl;
@@ -7286,6 +7401,8 @@ int main ()
     if (!test_d11b_kept_queue_overflow())          return 1;
     if (!test_d11b_end_state_skipped_when_kept_wins()) return 1;
     if (!test_d11b_kept_dedup_same_envelope())     return 1;
+    if (!test_mp0500_on_busy_drop())               return 1;
+    if (!test_mp0500_on_busy_replace())            return 1;
     if (!test_p207_contingency_clears_stack())   return 1;
     if (!test_p207_stack_overflow())             return 1;
     if (!test_p207_paused_queue())               return 1;

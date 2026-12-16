@@ -18,6 +18,7 @@
 #include <vector>
 #include <thread>
 #include <filesystem>
+#include <unistd.h>
 
 #include <getopt.h>
 
@@ -26,11 +27,11 @@
 #include "version.h"
 #include "./de_common/helpers/colors.hpp"
 #include "./de_common/helpers/helpers.hpp"
-#include "./de_common/helpers/de_clock.hpp"
+#include "./de_common/de_platform/de_clock.hpp"
 #include "./de_common/helpers/shutdown_signal.hpp"
 #include "./de_common/helpers/util_rpi.hpp"
 #include "./de_common/helpers/getopt_cpp.hpp"
-#include "./de_common/helpers/de_sim_gate.hpp"
+#include "./de_common/de_platform/de_sim_gate.hpp"
 
 #include "global.hpp"
 #include "./de_common/de_databus/messages.hpp"
@@ -901,8 +902,18 @@ void uninit ()
         std::cout <<__PRETTY_FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG: Unint_after Stop" << _NORMAL_CONSOLE_TEXT_ << std::endl;
     #endif
     
-    // end program here
+    // end program here. plog's file appender writes with write(2), so the
+    // C/C++ stream flush below covers the buffered output paths.
+#ifdef DE_ANDROID
+    std::cout.flush();
+    std::cerr.flush();
+    std::clog.flush();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(0);
+#else
 	exit(0);
+#endif
 }
 
 

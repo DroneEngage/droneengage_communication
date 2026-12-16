@@ -26,6 +26,7 @@ using Json = nlohmann::json;
 #include "unixDgramCommunicator.hpp"
 #include "andruav_message_buffer.hpp"
 #include "de_capability_registry.hpp"
+#include "de_module_stop.hpp"
 #include "../de_common/de_databus/de_cpu_aggregator.hpp"
 #include "../de_geo/de_geo_projector.hpp"
 
@@ -88,6 +89,7 @@ typedef struct MODULE_ITEM_TYPE_TAG
     int hardware_type;
     uint64_t module_last_access_time = 0;
     bool is_dead = false;
+    de::comm::ModuleStopState stop_state;
     ENUM_LICENCE licence_status = ENUM_LICENCE::LICENSE_NO_DATA;
     TRANSPORT_TYPE transport = TRANSPORT_TYPE::UDP;
     std::unique_ptr<struct sockaddr_in> m_module_address;
@@ -334,6 +336,8 @@ namespace comm
             void forwardMessageToModule (const char * message, const std::size_t datalength, const MODULE_ITEM_TYPE * module_item);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UDP);
             bool handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_un* ssock, TRANSPORT_TYPE transport = TRANSPORT_TYPE::UNIX_DGRAM);
+            bool handleModuleStop (const Json& msg_cmd, const uint64_t& now);
+            void applyModuleDeadCleanup (MODULE_ITEM_TYPE * module_item);
 
             /**
              * @brief called by handleModuleRegistration to update subscribed messages for a module.

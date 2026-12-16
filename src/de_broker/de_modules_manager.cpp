@@ -21,7 +21,7 @@
 
 #include "../de_common/helpers/colors.hpp"
 #include "../de_common/helpers/helpers.hpp"
-#include "../de_common/helpers/de_sim_gate.hpp"
+#include "../de_common/de_platform/de_sim_gate.hpp"
 
 
 #include "../de_common/de_databus/messages.hpp"
@@ -41,6 +41,7 @@
 #include "andruav_message.hpp"
 #include "de_capability_registry.hpp"
 #include "de_module_advert.hpp"
+#include "de_module_stop.hpp"
 #include "de_static_location_policy.hpp"
 #include "../comm_server/andruav_permission_map.hpp"
 
@@ -862,6 +863,106 @@ void de::comm::CUavosModulesManager::refuseSimModule (const std::string& module_
         NOTIFICATION_TYPE_ALERT, warn_text);
 }
 
+
+/**
+* @brief the dead-module cleanup shared by the timeout path and a clean
+* stop: capability ownership ends, and the class latches that no other
+* live module of the same class owns are cleared.
+*/
+void de::comm::CUavosModulesManager::applyModuleDeadCleanup (MODULE_ITEM_TYPE * module_item)
+{
+    CCapabilityRegistry::getInstance().onModuleRemoved(module_item->module_id);
+
+    if (module_item->module_class.find(MODULE_CLASS_FCB)==0)
+    {
+        if (!hasAliveModuleOfClass(MODULE_CLASS_FCB, module_item->module_id))
+        {
+            CAndruavUnitMe& andruav_unit_me = CAndruavUnitMe::getInstance();
+            ANDRUAV_UNIT_INFO& andruav_unit_info = andruav_unit_me.getUnitInfo();
+            andruav_unit_info.use_fcb = false;
+            m_status.is_fcb_module_connected(false);
+            andruav_unit_info.telemetry_protocol = TelemetryProtocol_No_Telemetry;
+        }
+    }
+    else if (module_item->module_class.find(MODULE_CLASS_VIDEO)==0)
+    {
+        if (!hasAliveModuleOfClass(MODULE_CLASS_VIDEO, module_item->module_id))
+        {
+            m_status.is_camera_module_connected(false);
+        }
+    }
+    else if (module_item->module_class.find(MODULE_CLASS_SDR)==0)
+    {
+        if (!hasAliveModuleOfClass(MODULE_CLASS_SDR, module_item->module_id))
+        {
+            m_status.is_sdr_module_connected(false);
+        }
+    }
+    else if (module_item->module_class.find(MODULE_CLASS_SOUND)==0)
+    {
+        if (!hasAliveModuleOfClass(MODULE_CLASS_SOUND, module_item->module_id))
+        {
+            m_status.is_sound_module_connected(false);
+        }
+    }
+}
+
+
+/**
+* @brief a module intentionally stopped. This is death without the fault
+* alarm: same cleanup as the timeout path, one NOTICE when the server link
+* is online, and no resurrection by handleDeadModules(). An unknown module
+* is not registered by its stop advert.
+*/
+bool de::comm::CUavosModulesManager::handleModuleStop (const Json& msg_cmd, const uint64_t& now)
+{
+    const std::string module_id = msg_cmd[JSON_INTERMODULE_MODULE_ID].get<std::string>();
+    auto module_entry = m_modules_list.find(module_id);
+    const bool module_known = (module_entry != m_modules_list.end());
+    MODULE_ITEM_TYPE * module_item = module_known ? module_entry->second.get() : nullptr;
+
+    ModuleStopState unknown_module_state;
+    ModuleStopState& stop_state = module_known ? module_item->stop_state : unknown_module_state;
+    const ModuleStopEvaluation evaluation = evaluateModuleStop(
+        module_known,
+        module_known ? module_item->time_stamp : 0,
+        msg_cmd,
+        stop_state,
+        m_status.is_online());
+
+    if (!evaluation.known_module)
+    {
+        PLOG(plog::info) << "stop advert ignored for unknown module: " << module_id;
+        return false;
+    }
+
+    if (evaluation.stale_instance)
+    {
+        PLOG(plog::info) << "stop advert ignored for a previous instance of module: " << module_id;
+        return true;
+    }
+
+    const ModuleStopDecision decision = evaluation.decision;
+
+    module_item->is_dead = true;
+    module_item->module_last_access_time = now;
+    applyModuleDeadCleanup(module_item);
+
+    const std::string log_msg = std::string("Module " + module_item->module_id + " stopped.");
+    if (decision.first_stop)
+    {
+        PLOG(plog::info) << log_msg;
+    }
+    if (decision.send_notice)
+    {
+        andruav_servers::CAndruavFacade::getInstance().API_sendErrorMessage(
+            std::string(), 0, ERROR_TYPE_ERROR_MODULE,
+            NOTIFICATION_TYPE_NOTICE, log_msg);
+    }
+
+    return true;
+}
+
 bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_cmd, const struct sockaddr_in* ssock, TRANSPORT_TYPE transport)
 {
 
@@ -904,6 +1005,12 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         snprintf(src, sizeof(src), "%s:%u",
                  inet_ntoa(ssock->sin_addr), ntohs(ssock->sin_port));
         refuseSimModule(module_id, src);
+        return updated;
+    }
+
+    if (moduleAdvertRequestsStop(msg_cmd))
+    {
+        handleModuleStop(msg_cmd, now);
         return updated;
     }
 
@@ -981,6 +1088,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     {
         // Module exists - update transport and address (handles transport switching)
         module_item = module_entry->second.get();
+        clearModuleStopState(module_item->stop_state);
         module_item->is_dead = false;
         if (module_item->transport != transport)
         {
@@ -1175,6 +1283,12 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
         return updated;
     }
 
+    if (moduleAdvertRequestsStop(msg_cmd))
+    {
+        handleModuleStop(msg_cmd, now);
+        return updated;
+    }
+
     auto module_entry = m_modules_list.find(module_id);
     if (module_entry == m_modules_list.end())
     {
@@ -1246,6 +1360,7 @@ bool de::comm::CUavosModulesManager::handleModuleRegistration (const Json& msg_c
     {
         // Module exists - update transport and address (handles transport switching)
         module_item = module_entry->second.get();
+        clearModuleStopState(module_item->stop_state);
         module_item->is_dead = false;
         if (module_item->transport != transport)
         {
@@ -2445,6 +2560,11 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
     for (it = m_modules_list.begin(); it != m_modules_list.end(); it++)
     {
         MODULE_ITEM_TYPE * module_item = it->second.get();
+        if (moduleStopKeepsDead(module_item->stop_state))
+        {
+            continue;
+        }
+
         const uint64_t diff =  (now - module_item->module_last_access_time);
 
         if (diff > MODULE_TIME_OUT)
@@ -2455,8 +2575,6 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
                 //TODO Event Module Warning
                 module_item->is_dead = true;
                 dead_found = true;
-                // P3-02: drop its capability registry entries + state
-                CCapabilityRegistry::getInstance().onModuleRemoved(module_item->module_id);
                 if (m_status.is_online())
                 {
                     std::string log_msg = std::string("Module " + module_item->module_id + " is not responding.");
@@ -2465,39 +2583,7 @@ bool de::comm::CUavosModulesManager::handleDeadModules ()
                 }
 
                 // Only set status to false if no other alive module of the same class exists
-                if (module_item->module_class.find(MODULE_CLASS_FCB)==0)
-                {
-                    if (!hasAliveModuleOfClass(MODULE_CLASS_FCB, module_item->module_id))
-                    {
-                        CAndruavUnitMe& andruav_unit_me = CAndruavUnitMe::getInstance();
-                        ANDRUAV_UNIT_INFO& andruav_unit_info = andruav_unit_me.getUnitInfo();
-                        andruav_unit_info.use_fcb = false;
-                        m_status.is_fcb_module_connected(false);
-                        // DE-0145: no fcb module -> no FC telemetry owns the GPS report
-                        andruav_unit_info.telemetry_protocol = TelemetryProtocol_No_Telemetry;
-                    }
-                }
-                else if (module_item->module_class.find(MODULE_CLASS_VIDEO)==0)
-                {
-                    if (!hasAliveModuleOfClass(MODULE_CLASS_VIDEO, module_item->module_id))
-                    {
-                        m_status.is_camera_module_connected(false);
-                    }
-                }
-                else if (module_item->module_class.find(MODULE_CLASS_SDR)==0)
-                {
-                    if (!hasAliveModuleOfClass(MODULE_CLASS_SDR, module_item->module_id))
-                    {
-                        m_status.is_sdr_module_connected(false);
-                    }
-                }
-                else if (module_item->module_class.find(MODULE_CLASS_SOUND)==0)
-                {
-                    if (!hasAliveModuleOfClass(MODULE_CLASS_SOUND, module_item->module_id))
-                    {
-                        m_status.is_sound_module_connected(false);
-                    }
-                }
+                applyModuleDeadCleanup(module_item);
             }
         }
         else

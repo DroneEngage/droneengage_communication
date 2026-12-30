@@ -370,6 +370,10 @@ std::string de::andruav_servers::CAndruavCommServer::API_sendCMDDummy (const std
 {
     return std::string();
 }
+std::string de::andruav_servers::CAndruavCommServer::API_sendCMDDummyBus (const std::string&, const int, const Json_de&)
+{
+    return std::string();
+}
 void de::andruav_servers::CAndruavCommServer::API_sendBinaryCMD (const std::string&, const int, const char*, const uint64_t, const Json_de&) {}
 void de::andruav_servers::CAndruavCommServer::sendMessageToCommunicationServer (const char*, const std::size_t, const bool&, const bool&, const std::string&, const int, const Json_de&) {}
 void de::andruav_servers::CAndruavCommServer::startWatchDogThread () {}

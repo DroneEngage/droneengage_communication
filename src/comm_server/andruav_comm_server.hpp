@@ -55,6 +55,10 @@ namespace andruav_servers
         /// (the bus's deferred build arrives through this overload)
         void API_sendCMD(const std::string& target_name, const int command_type, const Json_de& msg, const COutMeta& meta);
         std::string API_sendCMDDummy(const std::string& target_name, const int command_type, const Json_de& msg) override;
+        // AN-0301: the same frame for the module bus while no server link is
+        // registered - stamped with the unit's own party id, which exists
+        // before any login (de_comm.local).
+        std::string API_sendCMDDummyBus(const std::string& target_name, const int command_type, const Json_de& msg);
         void API_sendBinaryCMD(const std::string& target_party_id, const int command_type, const char* bmsg, const uint64_t bmsg_length, const Json_de& message_cmd) override;
         void sendMessageToCommunicationServer(const char* full_message, const std::size_t full_message_length, const bool& is_system, const bool& is_binary, const std::string& target_id, const int msg_type, const Json_de& msg_cmd) override;
 

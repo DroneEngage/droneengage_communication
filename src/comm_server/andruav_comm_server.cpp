@@ -808,6 +808,27 @@ std::string CAndruavCommServer::API_sendCMDDummy (const std::string& target_name
 
 
 /**
+ * @brief AN-0301: build the frame for the local module bus while no server
+ * link is registered. m_party_id is set only by connectToCommServer, so
+ * before the first login it is empty; the unit's own party id (defineMe,
+ * de_comm.local) exists from start. Without this the app gets an empty
+ * 1004 offline and never shows its own flight controller.
+ */
+std::string CAndruavCommServer::API_sendCMDDummyBus (const std::string& target_name, const int command_type, const Json_de& msg)
+{
+    static std::mutex g_bus_mutex;
+    const std::lock_guard<std::mutex> lock(g_bus_mutex);
+
+    const std::string message_routing = target_name.empty() ? CMD_COMM_GROUP : CMD_COMM_INDIVIDUAL;
+    const std::string& party_id = de::CAndruavUnitMe::getInstance().getUnitInfo().party_id;
+    if (party_id.empty()) return "";
+
+    Json_de json_msg = m_andruav_message.generateJSONMessage (message_routing, party_id, target_name, command_type, msg);
+    return json_msg.dump();
+}
+
+
+/**
  * @details Sends Andruav Command to Communication Server
  *  *_GCS_: broadcast to GCS.
  *  *_AGN_: broadcast to vehicles only.

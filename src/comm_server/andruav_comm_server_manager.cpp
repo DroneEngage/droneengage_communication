@@ -131,6 +131,13 @@ const std::string CAndruavCommServerManager::API_sendCMDDummy (const std::string
     std::string str1 = CAndruavCommServer::getInstance().API_sendCMDDummy (target_party_id, command_type, msg);
     std::string str2 = CAndruavCommServerLocal::getInstance().API_sendCMDDummy (target_party_id, command_type, msg);
     
+    if (str1.empty() && str2.empty())
+    {
+        // AN-0301: no link registered (server line off, or not logged in
+        // yet) - the modules still need this unit's frame.
+        return CAndruavCommServer::getInstance().API_sendCMDDummyBus (target_party_id, command_type, msg);
+    }
+
     if (str1.empty() )
     {
         return str2;

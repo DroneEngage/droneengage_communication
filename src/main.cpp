@@ -41,6 +41,7 @@
 #include "./comm_server/andruav_unit.hpp"
 #include "./comm_server/andruav_comm_server_manager.hpp"
 #include "./comm_server/andruav_facade.hpp"
+#include "./comm_server/server_line.hpp"
 #include "./de_broker/de_modules_manager.hpp"
 #include "./de_common/de_databus/de_module_health.hpp"
 #include "./hal/gpio.hpp"
@@ -127,6 +128,7 @@ void _usage(void)
     std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--auth_ip HOST  --auth_port N  --auth_verify_ssl true|false" << _NORMAL_CONSOLE_TEXT_ << std::ends;
     std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--use_local_comm_server true|false  --local_comm_server_ip HOST  --local_comm_server_port N" << _NORMAL_CONSOLE_TEXT_ << std::ends;
     std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--userName EMAIL  --accessCode CODE  --unitID NAME  --groupID GROUP  --unitDescription TEXT" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+    std::cout << std::endl << _INFO_CONSOLE_TEXT "\t--server_line true|false   false: run the module bus only, never connect to a server" << _NORMAL_CONSOLE_TEXT_ << std::endl;
 }
 
 static bool parseBoolArg(const char* v)
@@ -686,11 +688,12 @@ void initArguments (int argc, char *argv[])
         {"unitID",                  true, 0, 'N'},
         {"groupID",                 true, 0, 'G'},
         {"unitDescription",         true, 0, 'D'},
+        {"server_line",             true, 0, 'W'},
         {0, false, 0, 0}
     };
     cliOverrides = Json_de::object();
     // adding ':' means there is extra parameter needed
-    GetOptLong gopt(argc, argv, "c:b:vohA:P:S:L:I:T:U:K:N:G:D:",
+    GetOptLong gopt(argc, argv, "c:b:vohA:P:S:L:I:T:U:K:N:G:D:W:",
                     options);
 
     /*
@@ -726,6 +729,7 @@ void initArguments (int argc, char *argv[])
         case 'N': cliOverrides["unitID"] = std::string(gopt.optarg); break;
         case 'G': cliOverrides["groupID"] = std::string(gopt.optarg); break;
         case 'D': cliOverrides["unitDescription"] = std::string(gopt.optarg); break;
+        case 'W': cliOverrides[de::andruav_servers::SERVER_LINE_FIELD] = parseBoolArg(gopt.optarg); break;
         default:
             printf("Unknown option '%c'\n", (char)opt);
             exit(1);
@@ -826,7 +830,17 @@ void loop() {
 
     const bool connect_local = use_local_comm_server && has_local_comm_fields;
 
-    if (connect_local)
+    // AN-0301: "server_line": false runs the module bus only - no Auth
+    // login and no comm-server socket. The broker keeps serving the
+    // modules, so a phone shows its flight controller with no server.
+    const bool server_line = de::andruav_servers::serverLineEnabled(jsonConfig);
+    if (!server_line)
+    {
+        std::cout << _INFO_CONSOLE_BOLD_TEXT << "Server line is OFF (server_line=false): modules only, no server connection." << _NORMAL_CONSOLE_TEXT_ << std::endl;
+        PLOG(plog::info) << "server line off - no server connection";
+    }
+
+    if (server_line && connect_local)
     {
         andruav_server_local.isLocalCommServer(true);
         m_local_comm_server_ip = jsonConfig["local_comm_server_ip"].get<std::string>();
@@ -834,14 +848,18 @@ void loop() {
 
         andruav_server_local.start(m_local_comm_server_ip, m_local_comm_server_port, "my_key");
     }
-    else if (use_local_comm_server && !has_local_comm_fields)
+    else if (server_line && use_local_comm_server && !has_local_comm_fields)
     {
         std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING:: use_local_comm_server is true but \"local_comm_server_ip\"/\"local_comm_server_port\" are missing. Falling back to Auth server." << _NORMAL_CONSOLE_TEXT_ << std::endl;
     }
 
     while (!de::STATUS::getInstance().m_exit_me && !de::shutdown::requested()) {
 
-        if (connect_local)
+        if (!server_line)
+        {
+            // AN-0301: module bus only - nothing to connect.
+        }
+        else if (connect_local)
         {
             // Direct connection to the local comm server. Auth server is NOT used.
             andruav_server_local.start();
